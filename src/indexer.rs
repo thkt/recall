@@ -125,7 +125,22 @@ struct IndexContext<'a> {
     tx: &'a Transaction<'a>,
     existing: &'a HashMap<String, SessionEntry>,
     force: bool,
-    embedded_sessions: Option<HashSet<String>>,
+    embedded_sessions: EmbeddedSessions,
+}
+
+enum EmbeddedSessions {
+    Reembeddable,
+    Preserved(HashSet<String>),
+}
+
+impl EmbeddedSessions {
+    fn preserves(&self, session_id: &str) -> bool {
+        matches!(self, Self::Preserved(ids) if ids.contains(session_id))
+    }
+
+    fn leaves_only_unembedded_sessions(&self) -> bool {
+        matches!(self, Self::Preserved(_))
+    }
 }
 
 pub(crate) struct IndexOptions<'a> {
@@ -251,7 +266,7 @@ fn upsert_session(
             .find(|m| matches!(m.role, Role::User))
             .map(|m| m.text.as_str())
             .unwrap_or(""),
-        parsed.origin.automated,
+        parsed.origin.automated(),
     )
     .as_str();
 
@@ -301,7 +316,7 @@ fn upsert_session(
             session_id,
             &messages,
             parsed.metadata.timestamp,
-            ctx.embedded_sessions.is_some(),
+            ctx.embedded_sessions.leaves_only_unembedded_sessions(),
         )?
     } else {
         ReuseStats::default()
@@ -409,9 +424,8 @@ fn index_file_with_parser(
         return Ok(IndexOutcome::Unchanged);
     }
 
-    if let Some(embedded) = &ctx.embedded_sessions
-        && let Some(entry) = ctx.existing.get(fpath_str)
-        && embedded.contains(&entry.session_id)
+    if let Some(entry) = ctx.existing.get(fpath_str)
+        && ctx.embedded_sessions.preserves(&entry.session_id)
     {
         return Ok(IndexOutcome::Preserved(entry.session_id.clone()));
     }
@@ -442,9 +456,7 @@ fn index_file_with_parser(
         parsed.metadata.session_id.clone_from(&entry.session_id);
     }
 
-    if let Some(embedded) = &ctx.embedded_sessions
-        && embedded.contains(&parsed.metadata.session_id)
-    {
+    if ctx.embedded_sessions.preserves(&parsed.metadata.session_id) {
         return Ok(IndexOutcome::Preserved(parsed.metadata.session_id));
     }
 
@@ -583,9 +595,9 @@ pub(crate) fn index_from_dirs_observed(
     let preparation = observer.stage("index_prepare");
     let existing = load_existing_sessions(&tx)?;
     let embedded_sessions = if embed_capable {
-        None
+        EmbeddedSessions::Reembeddable
     } else {
-        Some(embedded_session_ids(&tx)?)
+        EmbeddedSessions::Preserved(embedded_session_ids(&tx)?)
     };
     preparation.finish("complete");
 

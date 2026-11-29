@@ -30,7 +30,7 @@ fn log_holding_only_record_at_reads_as_automated(relative: &str, record: &Value)
         .unwrap()
         .unwrap()
         .origin
-        .automated
+        .automated()
 }
 
 #[test]
@@ -255,13 +255,13 @@ fn an_agent_log_is_automated_only_under_its_parent_subagents_directory() {
         .unwrap();
 
     assert_eq!(
-        (alone.origin.automated, alone.origin.identity_conflict),
+        (alone.origin.automated(), alone.origin.identity_conflict),
         (false, true)
     );
     assert_eq!(alone.metadata.session_id, "agent-example");
     assert_eq!(alone.messages.len(), 1);
     assert_eq!(
-        (nested.origin.automated, nested.origin.identity_conflict),
+        (nested.origin.automated(), nested.origin.identity_conflict),
         (true, false)
     );
     assert_eq!(nested.metadata.session_id, "agent-example");
@@ -285,7 +285,7 @@ fn an_agent_record_in_a_file_that_is_not_its_own_subagents_log_is_not_automated(
         let parsed = parse_claude_session_checking_classification(&path)
             .unwrap()
             .unwrap();
-        assert!(!parsed.origin.automated, "{relative}");
+        assert!(!parsed.origin.automated(), "{relative}");
         assert!(parsed.origin.identity_conflict, "{relative}");
     }
 }
@@ -313,6 +313,6 @@ fn the_record_type_alone_decides_the_role_and_only_boolean_flags_count() {
     assert_eq!(parsed.metadata.slug, "from-progress");
     assert_eq!(parsed.metadata.timestamp, Some(1_772_323_200_000));
     assert!(parsed.origin.has_records);
-    assert!(!parsed.origin.automated);
+    assert!(!parsed.origin.automated());
     assert!(parsed.diagnostics.is_empty());
 }

@@ -35,7 +35,7 @@ pub(crate) fn read_classification_origin(
     if !parsed.diagnostics.is_empty() || !parsed.origin.has_records {
         return Err("invalid format");
     }
-    Ok(parsed.origin.automated)
+    Ok(parsed.origin.automated())
 }
 
 #[derive(Debug, PartialEq, Eq)]

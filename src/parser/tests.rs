@@ -233,7 +233,7 @@ fn origin_checking_classification_after_an_automated_first_line(
     let d = full.diagnostics;
     (
         full.origin.identity_conflict,
-        full.origin.automated,
+        full.origin.automated(),
         [
             d.invalid_json_lines,
             d.invalid_utf8_lines,

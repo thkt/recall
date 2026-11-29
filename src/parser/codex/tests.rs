@@ -49,7 +49,7 @@ fn only_session_meta_reads_as_automated(mut payload: Value) -> bool {
         .unwrap()
         .unwrap()
         .origin
-        .automated
+        .automated()
 }
 
 #[test]
@@ -276,7 +276,7 @@ fn provenance_words_inside_a_message_do_not_mark_the_session_automated() {
             .unwrap()
             .unwrap()
             .origin
-            .automated
+            .automated()
     );
 }
 
@@ -305,7 +305,7 @@ fn only_response_items_carry_messages_and_only_session_metadata_sets_the_project
     );
     assert_eq!(parsed.metadata.project, "");
     assert!(parsed.origin.has_records);
-    assert!(!parsed.origin.automated);
+    assert!(!parsed.origin.automated());
     assert!(parsed.diagnostics.is_empty());
 }
 
