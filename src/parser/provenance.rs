@@ -7,9 +7,15 @@ use super::codex::CodexEntry;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SessionOrigin {
-    pub automated: bool,
+    automation_observed: bool,
     pub identity_conflict: bool,
     pub has_records: bool,
+}
+
+impl SessionOrigin {
+    pub fn automated(&self) -> bool {
+        self.automation_observed && !self.identity_conflict
+    }
 }
 
 pub(super) fn is_uuid(s: &str) -> bool {
@@ -95,7 +101,7 @@ impl<'a> ClaudeOrigin<'a> {
             session_id,
             parent,
             origin: SessionOrigin {
-                automated: parent.is_some(),
+                automation_observed: parent.is_some(),
                 ..Default::default()
             },
         }
@@ -107,15 +113,14 @@ impl<'a> ClaudeOrigin<'a> {
         }
         if !entry.is_meta {
             self.origin.has_records = true;
-            self.origin.automated |= entry.sidechain;
+            self.origin.automation_observed |= entry.sidechain;
         }
         if let Some(id) = entry.session_id {
             self.origin.identity_conflict |= id != self.session_id && Some(id) != self.parent;
         }
     }
 
-    pub fn finish(mut self) -> SessionOrigin {
-        self.origin.automated &= !self.origin.identity_conflict;
+    pub fn finish(self) -> SessionOrigin {
         self.origin
     }
 }
@@ -143,7 +148,7 @@ impl CodexOrigin {
                 ..
             } => {
                 self.origin.has_records = true;
-                self.origin.automated |= automated;
+                self.origin.automation_observed |= automated;
                 self.origin.identity_conflict |=
                     self.metadata_id.as_deref().is_some_and(|prev| prev != *id);
                 self.metadata_id = Some((*id).to_owned());
@@ -161,7 +166,6 @@ impl CodexOrigin {
             .metadata_id
             .as_deref()
             .is_some_and(|id| id != self.session_id);
-        self.origin.automated &= !self.origin.identity_conflict;
         (self.session_id, self.origin)
     }
 }

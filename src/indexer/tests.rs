@@ -616,7 +616,7 @@ fn index_claude_log_with_parser<'c>(
         tx: &tx,
         existing: &existing,
         force: false,
-        embedded_sessions: None,
+        embedded_sessions: EmbeddedSessions::Reembeddable,
     };
     index_file_with_parser(&ctx, file, &Source::Claude, parse).unwrap();
     tx
@@ -3170,7 +3170,7 @@ fn colliding_display_paths_keep_independent_diagnostics_until_each_file_is_resol
             tx: &tx,
             existing: &existing,
             force: false,
-            embedded_sessions: None,
+            embedded_sessions: EmbeddedSessions::Reembeddable,
         };
         let sources: Vec<_> = paths.iter().cloned().map(|p| (p, Source::Claude)).collect();
         index_all(&ctx, &sources, &Observer::default()).unwrap();
