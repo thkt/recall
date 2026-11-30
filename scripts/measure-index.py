@@ -2,7 +2,7 @@
 """Host-only synthetic index measurements; never reads private session roots.
 
 Usage: python3 scripts/measure-index.py /path/to/recall /path/to/new-results-dir
-See docs/index-observability.md for comparison conditions and interpretation.
+See scripts/README.md for measurement conditions.
 """
 import argparse
 from contextlib import closing

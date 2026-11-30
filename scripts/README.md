@@ -31,7 +31,7 @@ RECALL_GEMMA_TEST_ARTIFACT_DIR=/absolute/test/gemma-model \
 Use an existing parent directory for the manifest. These tests do not read real
 session logs. Hosted runners can lack a usable GPU: CLI tests check honest FTS
 fallback on a production probe failure or timeout, separately from native inference.
-See [CI verification](../docs/gemma-model-updates.md#ci-verification) for coverage scope.
+Check the CLI log for `index degraded=false` and `search degraded=false` when verifying semantic search. The [coverage workflow](../.github/workflows/ci.yml) selects which tests to run.
 
 ## Independent model update and rollback
 
@@ -55,13 +55,22 @@ the document prefix; passing proves that simulated update's identity separation
 and rollback behavior, not the quality of a new set of weights. A fully working
 GPU probe is required; degraded results fail this check.
 
+Before changing models, save the current manifest with `recall model manifest` and keep its model, tokenizer, matching index and binary. Evaluate the candidate on synthetic logs in a separate index. Compare nDCG@10 and useful-session and useful-excerpt Success@5 against the current model on the same queries and on new independent intents. Use paired intervals and the two-point tolerance, including identifier, filter and long-text cases.
+
+To roll back, run the saved binary with the original artifacts and index.
+
+```sh
+RECALL_MODEL_DIR=/absolute/previous/model \
+  /absolute/previous/recall --model-manifest /absolute/previous/manifest.json \
+  --db-path /absolute/previous/index.db search 'query'
+```
+
 ## Synthetic measurements
 
-For index cases and comparison conditions, use the
-[index measurement procedure](../docs/index-observability.md). Each invocation
-requires explicit binary, output, model identity and machine/cache conditions.
-Keep before/after encoder and model settings identical for code comparisons;
-measure a model change separately.
+Each invocation requires an explicit binary, output directory, model identity and machine/cache conditions.
+Use the same encoder and model settings for both builds when comparing code changes.
+The `fts_transaction` time includes `parse`. Remaining chunk counts refer to the work
+selected at the start of the embedding pass.
 
 ```sh
 python3 scripts/measure-index.py /absolute/path/to/recall /absolute/test/new-measurement \
