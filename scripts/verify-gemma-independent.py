@@ -7,14 +7,12 @@ default data directory, real session roots, or production index is used.
 import argparse
 import hashlib
 import json
-import math
 import os
 import random
 import string
 from pathlib import Path
 import shutil
 import sqlite3
-import struct
 import subprocess
 import time
 
@@ -54,7 +52,9 @@ def digest(path):
     return h.hexdigest()
 
 def invoke(name, command, db, manifest=None, expected=0, extra_env=None):
-    cmd = [str(binary), '--json', '--db-path', str(db)]
+    cmd = [str(binary), '--json']
+    if db is not None:
+        cmd += ['--db-path', str(db)]
     if manifest is not None:
         cmd += ['--model-manifest', str(manifest)]
     start = time.monotonic()
@@ -115,12 +115,12 @@ assert status['data']['sessions'] == 6
 assert status['data']['qa_chunks'] == status['data']['embedded'] > 0
 with connect(old_db) as conn:
     current_identity = conn.execute('SELECT fingerprint FROM embedding_identity').fetchone()[0]
-    windows = conn.execute('SELECT embedding,chunk_id,sub_idx FROM vec_chunks').fetchall()
+    windows = conn.execute('SELECT vec_type(embedding), embedding, sub_idx FROM vec_chunks').fetchall()
     assert any(sub > 0 for _, _, sub in windows), 'long-document token splitting must occur'
-    for vector, _, _ in windows:
-        values = struct.unpack('<768f', vector)
-        assert all(math.isfinite(x) for x in values)
-        assert abs(math.sqrt(sum(x*x for x in values))-1) < 1e-5
+    for storage, vector, _ in windows:
+        assert storage == 'int8' and len(vector) == 768, 'expected 768 signed int8 components'
+        components = memoryview(vector).cast('b')
+        assert any(components) and min(components) >= -127, 'invalid quantized embedding'
     conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
 
 query = ['search', '旧モデルへ戻す手順', '--limit', '5']
@@ -158,12 +158,11 @@ with connect(new_db) as conn:
     candidate_identity = conn.execute('SELECT fingerprint FROM embedding_identity').fetchone()[0]
 assert candidate_identity != current_identity
 for name, manifest, identity in [('current',old_manifest,current_identity), ('candidate',new_manifest,candidate_identity)]:
-    run = subprocess.run([str(binary),'--model-manifest',str(manifest),'--json','--verbose','status'], env=env, capture_output=True, timeout=30)
-    assert run.returncode == 0
+    call = f'{name}-default-namespace'
+    invoke(call, ['--verbose', 'status'], None, manifest)
     expected_path = root/'default-data'/'recall'/'indexes'/identity/'recall.db'
-    assert str(expected_path).encode() in run.stderr
+    assert str(expected_path).encode() in (logs/f'{call}.stderr').read_bytes()
     assert not expected_path.exists(), 'read-only status must not create a default index'
-    (logs/f'{name}-default-namespace.stderr').write_bytes(run.stderr)
 assert digest(old_db) == old_hash
 after = invoke('rollback-current-search', query, old_db, old_manifest)
 assert after['data']['results'] == before['data']['results'] and not after['degraded']
@@ -182,7 +181,7 @@ invoke('pinned-artifacts-download-no-network',['model','download'],old_db,old_ma
 
 summary = {'status': 'complete', 'binary_sha256': digest(binary), 'sessions': 6,
            'QA_documents': status['data']['qa_chunks'], 'windows': len(windows),
-           'all_vectors_finite_768_and_unit_norm': True,
+           'stored_vectors_int8_768_nonzero': True,
            'current_identity': current_identity, 'candidate_identity': candidate_identity,
            'candidate_is_simulated_prefix_update': True,
            'default_model_namespaces_separate': True,

@@ -32,9 +32,9 @@ def summarize(seconds, failed, degraded, limit_seconds):
     ordered = sorted(seconds)
     return {
         "runs": len(ordered),
-        "p50_seconds": round(statistics.median(ordered), 3),
-        "p95_seconds": round(percentile(ordered, 0.95), 3),
-        "max_seconds": round(ordered[-1], 3),
+        "p50_seconds": statistics.median(ordered),
+        "p95_seconds": percentile(ordered, 0.95),
+        "max_seconds": ordered[-1],
         "over_limit": sum(1 for value in ordered if value > limit_seconds),
         "failed": failed,
         "degraded": degraded,
@@ -76,7 +76,8 @@ def fraction_in_memory(path):
     def count(libc, address, size):
         pages = -(-size // mmap.PAGESIZE)
         in_memory = ctypes.create_string_buffer(pages)
-        libc.mincore(address, size, in_memory)
+        if libc.mincore(address, size, in_memory) != 0:
+            sys.exit(f"mincore failed for {path.name}: {os.strerror(ctypes.get_errno())}")
         return sum(1 for page in in_memory.raw if page & 1) / pages
 
     return map_read_only(path, count)
@@ -84,7 +85,11 @@ def fraction_in_memory(path):
 
 def drop_from_memory(paths):
     for path in paths:
-        map_read_only(path, lambda libc, address, size: libc.msync(address, size, MS_INVALIDATE))
+        def invalidate(libc, address, size):
+            if libc.msync(address, size, MS_INVALIDATE) != 0:
+                sys.exit(f"msync failed for {path.name}: {os.strerror(ctypes.get_errno())}")
+
+        map_read_only(path, invalidate)
     return max(fraction_in_memory(path) for path in paths)
 
 
@@ -113,7 +118,7 @@ def measure(binary, queries, runs, env, limit_seconds, drop_before_each_search=(
             degraded += was_degraded
     summary = summarize(seconds, failed, degraded, limit_seconds)
     if drop_before_each_search:
-        summary["left_in_memory_fraction"] = round(left_in_memory, 3)
+        summary["left_in_memory_fraction"] = left_in_memory
     return summary
 
 

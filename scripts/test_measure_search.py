@@ -1,10 +1,36 @@
+import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+from unittest.mock import Mock
+
+import pytest
 
 SCRIPT = Path(__file__).with_name("measure-search.py")
+
+spec = importlib.util.spec_from_file_location("measure_search", SCRIPT)
+measure_search = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(measure_search)
+
+
+@pytest.mark.parametrize(("seconds", "expected"), [(2.0, True), (2.0004, False)])
+def test_p95_limit_uses_the_measured_precision(seconds, expected):
+    mode = measure_search.summarize([seconds] * 3, 0, 0, 2.0)
+    assert mode["p95_seconds"] == seconds
+    assert measure_search.passes({"limit_seconds": 2.0, "modes": {"hybrid": mode}}) is expected
+
+
+@pytest.mark.parametrize("failed_call", ["msync", "mincore"])
+def test_cache_measurement_stops_on_syscall_failure(monkeypatch, failed_call):
+    libc = Mock()
+    libc.msync.return_value = 0
+    getattr(libc, failed_call).return_value = -1
+    monkeypatch.setattr(measure_search, "map_read_only", lambda path, use: use(libc, 1, 4096))
+    with pytest.raises(SystemExit, match=f"{failed_call} failed for index.db"):
+        measure_search.drop_from_memory([Path("index.db")])
+
 
 STUB = """#!/usr/bin/env python3
 import json, os, sys, time
