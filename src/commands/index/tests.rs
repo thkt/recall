@@ -510,138 +510,94 @@ fn model_absent_rebuild_reindexes_cached_session_without_embeddings() {
 }
 
 #[test]
-fn index_whose_embedding_batch_fails_reports_the_failed_chunks_and_embeds_them_on_the_next_run() {
-    let index = SessionIndex::new();
-    let failed = index.run(false, || {
-        Ok(Arc::new(embedder::MockEmbedder::failing_after(1)))
-    });
-    let mut expected = one_embedded_report(ONE_SESSION_EMBEDDED);
-    let counts = &mut expected["data"]["observations"]["counts"];
-    counts["chunks_saved"] = 0.into();
-    counts["chunks_failed"] = 1.into();
-    counts["chunks_remaining_snapshot"] = 1.into();
-    expected["data"]["embedded"] = 0.into();
-    expected["data"]["failed_count"] = 1.into();
-    expected["degraded"] = true.into();
-    expected["notes"] = serde_json::json!([
-        "1 chunk(s) failed to embed (batch inference failed); rerun `recall index` to retry"
-    ]);
-    assert_eq!(printed_json_without_stage_timings(&failed), expected);
-    // Text search is already usable when inference fails.
-    assert_eq!(index.hits("quokka"), 1);
-    assert_eq!(vec_chunk_count(&index.db()), 0);
-
-    let retried = index.run(false, mock_loader);
-    assert_eq!(
-        printed_json_without_stage_timings(&retried),
-        one_embedded_report(&[
-            ("chunks_pending_snapshot", 1),
-            ("chunks_saved", 1),
+fn index_reports_failed_inference_keeps_searchable_text_and_retries_only_the_pending_chunk() {
+    for (saved, batches, metadata_bytes) in [(0, 1, 96), (128, 2, 6144)] {
+        let index = SessionIndex::empty();
+        fs::create_dir(&index.claude).unwrap();
+        let turn = |text| {
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "user", "cwd": "/proj", "message": {"role": "user", "content": text},
+                    "timestamp": "2026-03-01T00:00:00Z",
+                })
+            )
+        };
+        let pending = "quokka rebuild probe";
+        let preceding = "wombat batch";
+        let mut log = turn(preceding).repeat(saved);
+        log.push_str(&turn(pending));
+        fs::write(index.claude.join("s1.jsonl"), log).unwrap();
+        let embedder = Arc::new(embedder::MockEmbedder::failing_on_text(pending));
+        let failed = index_and_report_observed(
+            &Some(index.db_path()),
+            &index.opts(false),
+            || Ok(embedder.clone()),
+            embed_options_from_flags(Some(2048), Some(700)),
+            &index_observer::Observer::default(),
+        )
+        .unwrap();
+        let flags = embedder::EmbedOptions {
+            token_budget: Some(2048),
+            forward_pause: Some(Duration::from_millis(700)),
+        };
+        assert_eq!(embedder.captured_batch_options(), vec![flags; batches]);
+        let saved = saved as u64;
+        let counts = index_counts(&[
+            ("chunks_created_committed", saved + 1),
+            ("chunks_pending_snapshot", saved + 1),
+            ("chunks_saved", saved),
+            ("chunks_failed", 1),
+            ("chunks_remaining_snapshot", 1),
             ("files_discovered", 1),
-            ("files_unchanged", 1),
-            ("inference_batches", 1),
-            ("inference_chunks", 1),
-            ("pending_body_bytes_peak", 20),
-            ("pending_metadata_bytes", 96),
-            ("pending_page_chunks_peak", 1),
+            ("files_updated", 1),
+            ("files_updated_committed", 1),
+            ("inference_batches", batches as u64),
+            ("inference_chunks", saved + 1),
+            (
+                "pending_body_bytes_peak",
+                preceding.len() as u64 * saved + pending.len() as u64,
+            ),
+            ("pending_metadata_bytes", metadata_bytes),
+            ("pending_page_chunks_peak", saved + 1),
             ("pending_pages", 1),
+            ("sessions_chunk_pending", 1),
+            ("sessions_chunked_committed", 1),
             ("sessions_stored", 1),
-        ])
-    );
-    assert_eq!(vec_chunk_count(&index.db()), 1);
-    assert_eq!(index.hits("quokka"), 1);
-}
+        ]);
+        assert_eq!(
+            printed_json_without_stage_timings(&failed),
+            serde_json::json!({
+                "data": {"embedded": saved, "failed_count": 1, "observations": {"counts": counts},
+                         "parse_diagnostics": [], "preserved_embedded": 0, "skipped_roots": []},
+                "degraded": true, "notes": [
+                    "1 chunk(s) failed to embed (batch inference failed); rerun `recall index` to retry"
+                ],
+            })
+        );
+        assert_eq!(vec_chunk_count(&index.db()) as u64, saved);
+        assert_eq!(index.hits("quokka"), 1);
 
-fn user_turn_line(text: &str) -> String {
-    let turn = serde_json::json!({
-        "type": "user",
-        "cwd": "/proj",
-        "message": {"role": "user", "content": text},
-        "timestamp": "2026-03-01T00:00:00Z"
-    });
-    format!("{turn}\n")
-}
-
-#[test]
-fn index_whose_second_embedding_batch_fails_keeps_the_first_batch_and_hands_the_flags_to_both_batches()
- {
-    let src = tempfile::TempDir::new().unwrap();
-    let claude_dir = src.path().join("claude");
-    let codex_dir = src.path().join("no_codex");
-    fs::create_dir_all(&claude_dir).unwrap();
-    let longest_turn_embedded_alone_in_the_last_batch = "wombat batch, the longest turn";
-    fs::write(
-        claude_dir.join("s1.jsonl"),
-        format!(
-            "{}{}",
-            user_turn_line("wombat batch").repeat(128),
-            user_turn_line(longest_turn_embedded_alone_in_the_last_batch)
-        ),
-    )
-    .unwrap();
-
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = db_dir.path().join("recall.db");
-    let opts = indexer::IndexOptions::incremental(&claude_dir, &codex_dir);
-    let embedder = Arc::new(embedder::MockEmbedder::failing_on_text(
-        longest_turn_embedded_alone_in_the_last_batch,
-    ));
-
-    let outcome = index_and_report_observed(
-        &Some(db_path),
-        &opts,
-        || Ok(embedder.clone()),
-        embed_options_from_flags(Some(2048), Some(700)),
-        &index_observer::Observer::stderr(),
-    )
-    .unwrap();
-
-    assert_eq!(
-        printed_json_without_stage_timings(&outcome),
-        serde_json::json!({
-            "data": {
-                "embedded": 128,
-                "failed_count": 1,
-                "observations": {
-                    "counts": index_counts(&[
-                        ("chunks_created_committed", 129),
-                        ("chunks_failed", 1),
-                        ("chunks_pending_snapshot", 129),
-                        ("chunks_remaining_snapshot", 1),
-                        ("chunks_saved", 128),
-                        ("files_discovered", 1),
-                        ("files_updated", 1),
-                        ("files_updated_committed", 1),
-                        ("inference_batches", 2),
-                        ("inference_chunks", 129),
-                        ("pending_body_bytes_peak", 1566),
-                        ("pending_metadata_bytes", 6144),
-                        ("pending_page_chunks_peak", 129),
-                        ("pending_pages", 1),
-                        ("sessions_chunk_pending", 1),
-                        ("sessions_chunked_committed", 1),
-                        ("sessions_stored", 1),
-                    ]),
-                },
-                "parse_diagnostics": [],
-                "preserved_embedded": 0,
-                "skipped_roots": [],
-            },
-            "degraded": true,
-            "notes": [
-                "1 chunk(s) failed to embed (batch inference failed); rerun `recall index` to retry",
-            ],
-        })
-    );
-    let flags = embedder::EmbedOptions {
-        token_budget: Some(2048),
-        forward_pause: Some(Duration::from_millis(700)),
-    };
-    assert_eq!(
-        embedder.captured_batch_options(),
-        vec![flags, flags],
-        "--token-budget 2048 --forward-pause-ms 700 reach both the saved and the failed batch"
-    );
+        let retried = index.run(false, mock_loader);
+        assert_eq!(
+            printed_json_without_stage_timings(&retried),
+            one_embedded_report(&[
+                ("chunks_pending_snapshot", 1),
+                ("chunks_saved", 1),
+                ("files_discovered", 1),
+                ("files_unchanged", 1),
+                ("inference_batches", 1),
+                ("inference_chunks", 1),
+                ("pending_body_bytes_peak", 20),
+                ("pending_metadata_bytes", 96),
+                ("pending_page_chunks_peak", 1),
+                ("pending_pages", 1),
+                ("sessions_stored", 1),
+            ])
+        );
+        assert_eq!(vec_chunk_count(&index.db()) as u64, saved + 1);
+        assert_eq!(index.hits("quokka"), 1);
+    }
 }
 
 #[test]
