@@ -185,7 +185,7 @@ fn alternatives(terms: &[&str]) -> MatchSegment<'static> {
 }
 
 fn numbered_terms(prefix: &str, count: usize) -> MatchSegment<'static> {
-    MatchSegment::Alternatives((0..count).map(|i| format!("{prefix}{i:02}")).collect())
+    MatchSegment::Alternatives(Vec::from_fn(count, |i| format!("{prefix}{i:02}")))
 }
 
 #[test]

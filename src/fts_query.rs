@@ -212,7 +212,7 @@ fn segment_script_boundaries(query: &str) -> String {
     let mut prev: Option<Script> = None;
     for c in query.chars() {
         if c == '"' {
-            in_quotes = !in_quotes;
+            in_quotes.toggle();
             out.push(c);
             prev = None;
             continue;
