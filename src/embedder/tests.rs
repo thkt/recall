@@ -23,6 +23,7 @@ pub(crate) fn embed_pending(conn: &mut Connection, embedder: &dyn Embed) -> Resu
 pub(crate) struct MockEmbedder {
     call_count: AtomicUsize,
     fail_after: Option<usize>,
+    max_batch: usize,
     fail_on_texts: Vec<String>,
     captured_options: Mutex<Vec<EmbedOptions>>,
     vectors_per_text: usize,
@@ -33,6 +34,7 @@ impl MockEmbedder {
         Self {
             call_count: AtomicUsize::new(0),
             fail_after: None,
+            max_batch: usize::MAX,
             fail_on_texts: Vec::new(),
             captured_options: Mutex::new(Vec::new()),
             vectors_per_text: 1,
@@ -125,6 +127,9 @@ impl Embed for MockEmbedder {
         options: &EmbedOptions,
     ) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
         self.captured_options.lock().unwrap().push(*options);
+        if texts.len() > self.max_batch {
+            return Err(Self::inference_error("batch too large".to_owned()));
+        }
         if let Some(poison) = self
             .fail_on_texts
             .iter()
@@ -214,14 +219,25 @@ fn successful_batches_survive_a_poison_batch_and_failed_chunks_retry() {
 }
 
 #[test]
-fn a_failed_singleton_or_two_failed_halves_stay_pending_for_retry() {
-    for (size, broken, calls) in [
-        (1, MockEmbedder::failing_after(0), 1),
-        (128, MockEmbedder::failing_after(0), 3),
+fn batch_splitting_stops_after_two_failures_and_retries_only_the_failing_half() {
+    for (size, broken, batches, failed) in [
+        (1, MockEmbedder::failing_after(0), 1, 1),
+        (128, MockEmbedder::failing_after(0), 3, 128),
         (
             128,
             MockEmbedder::failing_on_texts(&["content_0001", "content_0128"]),
             3,
+            128,
+        ),
+        (128, MockEmbedder::failing_on_text("content_0128"), 15, 1),
+        (
+            128,
+            MockEmbedder {
+                max_batch: 64,
+                ..MockEmbedder::new()
+            },
+            3,
+            0,
         ),
     ] {
         let (_dir, mut conn) = setup_test_db();
@@ -235,16 +251,19 @@ fn a_failed_singleton_or_two_failed_halves_stay_pending_for_retry() {
             &observer,
         )
         .unwrap();
-        assert_eq!(observer.snapshot()["counts"]["inference_batches"], calls);
-        assert_eq!((result.embedded, result.failed_count), (0, size));
-        assert_eq!(vec_chunk_count(&conn), 0);
-        assert_eq!(pending_count(&conn).unwrap(), size);
+        assert_eq!(observer.snapshot()["counts"]["inference_batches"], batches);
+        assert_eq!(
+            (result.embedded, result.failed_count),
+            (size - failed, failed)
+        );
+        assert_eq!(vec_chunk_count(&conn), (size - failed) as i64);
+        assert_eq!(pending_count(&conn).unwrap(), failed);
     }
 }
 
-struct InterruptedEmbedder<F>(F);
+struct AfterInference<F: Fn(&mut [ChunkedEmbedding])>(F);
 
-impl<F: Fn() + Send + Sync> Embed for InterruptedEmbedder<F> {
+impl<F: Fn(&mut [ChunkedEmbedding]) + Send + Sync> Embed for AfterInference<F> {
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
         MockEmbedder::new().embed_query(text)
     }
@@ -258,8 +277,8 @@ impl<F: Fn() + Send + Sync> Embed for InterruptedEmbedder<F> {
         texts: &[&str],
         options: &EmbedOptions,
     ) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
-        let result = MockEmbedder::new().embed_documents_batch(texts, options)?;
-        (self.0)();
+        let mut result = MockEmbedder::new().embed_documents_batch(texts, options)?;
+        (self.0)(&mut result);
         Ok(result)
     }
 }
@@ -301,7 +320,7 @@ fn interrupted_inference_saves_only_unchanged_generations_and_preserves_newer_ve
         }
     });
     let other_saved = Mutex::new(None);
-    let embedder = InterruptedEmbedder(|| {
+    let embedder = AfterInference(|_| {
         let mut other = open_db(&dir.path().join("test.db")).unwrap();
         let tx = other.transaction().unwrap();
         tx.execute_batch(
@@ -429,7 +448,7 @@ fn overlapping_index_processes_keep_vectors_for_the_replacement_text() {
         let root = Path::new(&root);
         let pause = env::var("RECALL_EMBED_RACE_ROLE").unwrap() == "old";
         let owned_root = root.to_path_buf();
-        let embedder = InterruptedEmbedder(move || {
+        let embedder = AfterInference(move |_| {
             if pause {
                 fs::write(owned_root.join("inference-ready"), b"ready").unwrap();
                 wait_until(|| owned_root.join("resume").exists());
@@ -518,29 +537,6 @@ fn overlapping_index_processes_keep_vectors_for_the_replacement_text() {
 
 #[test]
 fn later_page_database_save_failure_preserves_other_batches_and_retries_only_failed_chunks() {
-    struct InvalidLaterBatch(AtomicUsize);
-    impl Embed for InvalidLaterBatch {
-        fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
-            MockEmbedder::new().embed_query(text)
-        }
-
-        fn embed_document(&self, text: &str) -> Result<ChunkedEmbedding, EmbedError> {
-            MockEmbedder::new().embed_document(text)
-        }
-
-        fn embed_documents_batch(
-            &self,
-            texts: &[&str],
-            options: &EmbedOptions,
-        ) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
-            let mut vectors = MockEmbedder::new().embed_documents_batch(texts, options)?;
-            if self.0.fetch_add(1, Ordering::SeqCst) == 8 {
-                vectors[1] = ChunkedEmbedding::try_new(vec![vec![0.0; 1]])?;
-            }
-            Ok(vectors)
-        }
-    }
-
     let (dir, mut conn) = setup_test_db();
     seed_chunks(&conn, 1153, |id| format!("private input {id:04}"));
     let reader = open_db(&dir.path().join("test.db")).unwrap();
@@ -553,7 +549,12 @@ fn later_page_database_save_failure_preserves_other_batches_and_retries_only_fai
             .collect::<SqlResult<Vec<_>>>()
             .unwrap()
     };
-    let embedder = InvalidLaterBatch(AtomicUsize::new(0));
+    let batches = AtomicUsize::new(0);
+    let embedder = AfterInference(|vectors| {
+        if batches.fetch_add(1, Ordering::SeqCst) == 8 {
+            vectors[1] = ChunkedEmbedding::try_new(vec![vec![0.0; 1]]).unwrap();
+        }
+    });
     let (observer, lines) = recording();
     let commits = Mutex::new(Vec::new());
     let error = embed_pending_observed(
@@ -576,7 +577,7 @@ fn later_page_database_save_failure_preserves_other_batches_and_retries_only_fai
         error.to_string().contains("Dimension mismatch"),
         "must reach the failing vector INSERT: {error}"
     );
-    assert_eq!(embedder.0.load(Ordering::SeqCst), 10);
+    assert_eq!(batches.load(Ordering::SeqCst), 10);
     assert_eq!(
         *commits.lock().unwrap(),
         (1..=8)

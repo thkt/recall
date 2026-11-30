@@ -74,28 +74,22 @@ impl BatchEmbedder<'_> {
         result
     }
 
-    fn retry_halves(&mut self, failed: &[PendingChunk]) {
-        if failed.len() < 2 {
-            self.record_failed(failed.len());
-            return;
+    fn retry_halves(&mut self, mut failed: &[PendingChunk]) {
+        while failed.len() > 1 {
+            let (left, right) = failed.split_at(failed.len() / 2);
+            let inferred = [left, right].map(|half| {
+                self.infer(half)
+                    .map(|embeddings| self.save(half, &embeddings))
+                    .is_ok()
+            });
+            failed = match inferred {
+                [true, true] => return,
+                [true, false] => right,
+                [false, true] => left,
+                [false, false] => break,
+            };
         }
-        let (front, back) = failed.split_at(failed.len() / 2);
-        let mut still_failing = Vec::new();
-        for half in [front, back] {
-            match self.infer(half) {
-                Ok(embeddings) => self.save(half, &embeddings),
-                Err(_) => still_failing.push(half),
-            }
-        }
-        match still_failing.as_slice() {
-            [] => {}
-            [half] => self.retry_halves(half),
-            _ => self.record_failed(failed.len()),
-        }
-    }
-
-    fn record_failed(&mut self, count: usize) {
-        self.result.failed_count += count;
+        self.result.failed_count += failed.len();
         self.observer
             .count("chunks_failed", self.result.failed_count);
     }
