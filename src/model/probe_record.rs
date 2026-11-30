@@ -1,13 +1,13 @@
-use super::digest_hex;
-use sha2::{Digest, Sha256};
+use super::record::{
+    host_state_dir, next_nonce, owner_only_new_file, record_key, write_atomically,
+};
 use std::{
     env,
-    ffi::{CStr, OsStr, OsString},
-    fs::{self, File, OpenOptions, TryLockError},
-    io::{self, ErrorKind, Write},
+    ffi::{CStr, OsString},
+    fs::{self, File, TryLockError},
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
     process, ptr,
-    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -41,23 +41,20 @@ impl Snapshot {
     }
 
     pub(super) fn key(&self) -> String {
-        let mut hash = Sha256::new();
-        let mut length_prefixed_field = |bytes: &[u8]| {
-            hash.update(bytes.len().to_le_bytes());
-            hash.update(bytes);
-        };
-        length_prefixed_field(b"recall-probe-record-v1");
-        length_prefixed_field(&self.binary_len.to_le_bytes());
-        length_prefixed_field(&self.binary_modified_ns.to_le_bytes());
-        length_prefixed_field(self.model_identity.as_bytes());
-        length_prefixed_field(self.os_build.as_bytes());
-        length_prefixed_field(self.hardware_model.as_bytes());
-        length_prefixed_field(&self.ggml_vars.len().to_le_bytes());
-        for (name, value) in &self.ggml_vars {
-            length_prefixed_field(name.as_encoded_bytes());
-            length_prefixed_field(value.as_encoded_bytes());
-        }
-        digest_hex(&hash.finalize())
+        let fields: [&[u8]; 7] = [
+            b"recall-probe-record-v1",
+            &self.binary_len.to_le_bytes(),
+            &self.binary_modified_ns.to_le_bytes(),
+            self.model_identity.as_bytes(),
+            self.os_build.as_bytes(),
+            self.hardware_model.as_bytes(),
+            &self.ggml_vars.len().to_le_bytes(),
+        ];
+        let vars = self
+            .ggml_vars
+            .iter()
+            .flat_map(|(name, value)| [name.as_encoded_bytes(), value.as_encoded_bytes()]);
+        record_key(fields.into_iter().chain(vars))
     }
 }
 
@@ -108,75 +105,6 @@ fn sysctl_string(name: &CStr) -> io::Result<String> {
         .to_owned())
 }
 
-pub(super) fn record_dir(
-    hf_home: Option<&OsStr>,
-    xdg_cache_home: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> Option<PathBuf> {
-    state_dir(hf_home, xdg_cache_home, home, "probe")
-}
-
-pub(super) fn host_state_dir(leaf: &str) -> Option<PathBuf> {
-    state_dir(
-        env::var_os("HF_HOME").as_deref(),
-        env::var_os("XDG_CACHE_HOME").as_deref(),
-        env::var_os("HOME").as_deref(),
-        leaf,
-    )
-}
-
-fn state_dir(
-    hf_home: Option<&OsStr>,
-    xdg_cache_home: Option<&OsStr>,
-    home: Option<&OsStr>,
-    leaf: &str,
-) -> Option<PathBuf> {
-    let base = hf_home
-        .map(PathBuf::from)
-        .or_else(|| {
-            xdg_cache_home
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-        })
-        .or_else(|| home.map(|home| Path::new(home).join(".cache")))?;
-    Some(base.join("recall").join(leaf))
-}
-
-fn next_nonce() -> u64 {
-    static NONCE: AtomicU64 = AtomicU64::new(0);
-    NONCE.fetch_add(1, Ordering::Relaxed)
-}
-
-fn owner_only_new_file() -> OpenOptions {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
-}
-
-pub(super) fn write_atomically(target: &Path, contents: &str) -> io::Result<()> {
-    target.parent().map_or(Ok(()), fs::create_dir_all)?;
-    let temp = target.with_file_name(format!(".{}.{}.tmp", process::id(), next_nonce()));
-    let mut file = owner_only_new_file().open(&temp)?;
-    let result = file
-        .write_all(contents.as_bytes())
-        .and_then(|()| fs::rename(&temp, target));
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
-}
-
-enum MarkerState {
-    Finished,
-    Running,
-    Abandoned,
-}
-
 pub(crate) struct ProbeRecords {
     dir: PathBuf,
     key: String,
@@ -188,11 +116,7 @@ impl ProbeRecords {
     }
 
     pub(super) fn host(model_identity: &str) -> Option<Self> {
-        let dir = record_dir(
-            env::var_os("HF_HOME").as_deref(),
-            env::var_os("XDG_CACHE_HOME").as_deref(),
-            env::var_os("HOME").as_deref(),
-        )?;
+        let dir = host_state_dir("probe")?;
         let snapshot = Snapshot::host(model_identity)
             .inspect_err(|error| tracing::warn!(%error, "probe record environment unavailable; the isolated probe runs"))
             .ok()?;
@@ -201,6 +125,15 @@ impl ProbeRecords {
 
     fn path(&self, suffix: &str) -> PathBuf {
         self.dir.join(format!("{}.{suffix}", self.key))
+    }
+
+    pub(super) fn try_skipping(&self) -> Option<RunningMarker> {
+        if !self.may_skip() {
+            return None;
+        }
+        self.begin_skipped_load().inspect_err(|error| {
+            tracing::warn!(%error, "could not mark the skipped model load; running the isolated probe");
+        }).ok()
     }
 
     pub(super) fn may_skip(&self) -> bool {
@@ -258,7 +191,7 @@ impl ProbeRecords {
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            if matches!(marker_state(&path, &file)?, MarkerState::Abandoned) {
+            if marker_is_abandoned(&path, &file)? {
                 return Ok(true);
             }
         }
@@ -317,19 +250,14 @@ impl RunningMarker {
     }
 }
 
-fn marker_state(path: &Path, file: &File) -> io::Result<MarkerState> {
+fn marker_is_abandoned(path: &Path, file: &File) -> io::Result<bool> {
     match file.try_lock() {
-        Ok(()) if still_linked(path, file)? => Ok(MarkerState::Abandoned),
-        Ok(()) => Ok(MarkerState::Finished),
+        Ok(()) => still_linked(path, file),
         Err(TryLockError::WouldBlock) => {
             let age = SystemTime::now()
                 .duration_since(file.metadata()?.modified()?)
                 .unwrap_or_default();
-            Ok(if age > HANG_AFTER_THE_PROBE_CHILD_TIMEOUT {
-                MarkerState::Abandoned
-            } else {
-                MarkerState::Running
-            })
+            Ok(age > HANG_AFTER_THE_PROBE_CHILD_TIMEOUT)
         }
         Err(TryLockError::Error(error)) => Err(error),
     }

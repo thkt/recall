@@ -21,22 +21,19 @@ mod search;
 #[cfg(test)]
 mod test_support;
 
-use std::borrow::Cow;
 use std::env;
 use std::ffi::OsString;
-use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::model::{download_and_verify_model, handle_probe_if_needed};
-use crate::runtime::{exit_error, init_subscriber};
-use anyhow::{Error, Result};
+use crate::runtime::init_subscriber;
+use anyhow::Result;
 use clap::error::ErrorKind as ClapErrorKind;
-use clap::{Args, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 
-use crate::envelope::{CommandOutput, render_json_error, render_json_success, render_text_notes};
-use crate::error::{ErrorCode, RecallError, classify_exit_code, download_error, error_envelope};
-use crate::output::{WriteOutcome, write_result};
+use crate::envelope::CommandOutput;
+use crate::error::{ErrorCode, RecallError, download_error};
 
 const LOG_FILTER_VERBOSE: &str = "recall=info";
 const LOG_FILTER_DEFAULT: &str = "recall=warn";
@@ -71,13 +68,13 @@ enum Command {
     /// Parse, chunk, and embed new session logs (incremental).
     Index {
         #[command(flatten)]
-        embed_flags: EmbedFlags,
+        embed_flags: commands::index::EmbedFlags,
     },
     /// Re-parse and re-embed every present session; a missing or unreadable
     /// source root keeps its existing index.
     Rebuild {
         #[command(flatten)]
-        embed_flags: EmbedFlags,
+        embed_flags: commands::index::EmbedFlags,
     },
     /// Manage the embedding model.
     #[command(subcommand)]
@@ -128,60 +125,6 @@ enum ModelCommand {
     Download,
     /// Print the selected pinned manifest for archiving, updates, or rollback.
     Manifest,
-}
-
-#[derive(Debug, Args)]
-struct EmbedFlags {
-    /// Forward-pass token budget override; smaller values shorten each GPU
-    /// forward so the host stays responsive during large embed runs. Gemma
-    /// packing is capped at 8192 tokens; one attention window remains atomic.
-    #[arg(long, env = "RECALL_TOKEN_BUDGET")]
-    token_budget: Option<usize>,
-
-    /// Pause (in milliseconds) after each GPU forward pass, yielding the GPU
-    /// to interactive processes; trades throughput for host responsiveness
-    /// during large embed runs.
-    #[arg(long, env = "RECALL_FORWARD_PAUSE_MS")]
-    forward_pause_ms: Option<u64>,
-}
-
-fn emit_success(out: &CommandOutput, json_mode: bool) -> io::Result<WriteOutcome> {
-    emit_success_to(
-        out,
-        json_mode,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
-    )
-}
-
-fn emit_success_to<W: Write, E: Write>(
-    out: &CommandOutput,
-    json_mode: bool,
-    w: &mut W,
-    notes: &mut E,
-) -> io::Result<WriteOutcome> {
-    let body = if json_mode {
-        Cow::Owned(render_json_success(out))
-    } else {
-        Cow::Borrowed(out.markdown.as_str())
-    };
-    let written = if body.is_empty() {
-        Ok(WriteOutcome::Written)
-    } else {
-        write_result(w, &body)
-    };
-    if !json_mode && written.is_ok() {
-        let _ = notes.write_all(render_text_notes(out).as_bytes());
-    }
-    written
-}
-
-fn emit_error(err: &anyhow::Error, json_mode: bool) {
-    if json_mode {
-        eprintln!("{}", render_json_error(&error_envelope(err)));
-    } else {
-        exit_error(&format!("{err:#}"));
-    }
 }
 
 const KNOWN_SUBCOMMANDS: &[&str] = &[
@@ -244,24 +187,12 @@ fn run(cli: Cli) -> Result<CommandOutput> {
     init_subscriber(default_filter);
 
     match cli.command {
-        Some(Command::Index { embed_flags }) => commands::index::index_and_report(
-            &cli.db_path,
-            false,
-            commands::index::embed_options_from_flags(
-                embed_flags.token_budget,
-                embed_flags.forward_pause_ms,
-            ),
-        )
-        .map(|o| commands::index::index_command_output(&o)),
-        Some(Command::Rebuild { embed_flags }) => commands::index::index_and_report(
-            &cli.db_path,
-            true,
-            commands::index::embed_options_from_flags(
-                embed_flags.token_budget,
-                embed_flags.forward_pause_ms,
-            ),
-        )
-        .map(|o| commands::index::index_command_output(&o)),
+        Some(Command::Index { embed_flags }) => {
+            commands::index::index_and_report(&cli.db_path, false, &embed_flags)
+        }
+        Some(Command::Rebuild { embed_flags }) => {
+            commands::index::index_and_report(&cli.db_path, true, &embed_flags)
+        }
         Some(Command::Model(ModelCommand::Download)) => {
             download_and_verify_model().map_err(|e| download_error(&e))?;
             Ok(CommandOutput::ok(String::new(), serde_json::Value::Null))
@@ -293,17 +224,6 @@ fn run(cli: Cli) -> Result<CommandOutput> {
     }
 }
 
-fn exit_code_for_write(write: io::Result<WriteOutcome>, json_mode: bool) -> ExitCode {
-    match write {
-        Ok(WriteOutcome::Written | WriteOutcome::PipeClosed) => ExitCode::SUCCESS,
-        Err(e) => {
-            let err = Error::new(e).context("failed to write output");
-            emit_error(&err, json_mode);
-            classify_exit_code(&err)
-        }
-    }
-}
-
 fn main() -> ExitCode {
     handle_probe_if_needed();
 
@@ -313,13 +233,7 @@ fn main() -> ExitCode {
     };
     let json_mode = cli.json;
 
-    match run(cli) {
-        Ok(out) => exit_code_for_write(emit_success(&out, json_mode), json_mode),
-        Err(e) => {
-            emit_error(&e, json_mode);
-            classify_exit_code(&e)
-        }
-    }
+    output::finish(run(cli), json_mode)
 }
 
 #[cfg(test)]

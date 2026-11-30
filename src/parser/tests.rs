@@ -4,6 +4,41 @@ use serde_json::json;
 
 use super::*;
 
+pub(super) fn write_test_jsonl(lines: &[&str]) -> tempfile::NamedTempFile {
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    for line in lines {
+        writeln!(tmp, "{}", line).unwrap();
+    }
+    tmp.flush().unwrap();
+    tmp
+}
+
+fn assert_classification_matches(path: &Path, source: Source, full: &ParseResult) {
+    let classification = parse_classification(File::open(path).unwrap(), path, source)
+        .unwrap()
+        .unwrap();
+    assert_eq!(classification.session_id, full.metadata.session_id);
+    assert_eq!(classification.origin, full.origin);
+    assert_eq!(classification.diagnostics, full.diagnostics);
+}
+
+pub(super) fn turns(parsed: &ParseResult) -> Vec<(Role, &str)> {
+    parsed
+        .messages
+        .iter()
+        .map(|m| (m.role, m.text.as_str()))
+        .collect()
+}
+
+pub(super) fn parse_checked_session(path: &Path, source: Source) -> ParseResult {
+    let parsed = parse_session_including_empty(path, source)
+        .unwrap()
+        .unwrap();
+    assert_classification_matches(path, source, &parsed);
+    parsed
+}
+
 fn claude_session(lines: &[String]) -> ParseResult {
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
     let file = write_test_jsonl(&lines);

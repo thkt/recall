@@ -22,9 +22,11 @@ use std::{
 mod artifact_record;
 mod cache;
 mod probe_record;
+mod record;
+use artifact_record::resolve_artifacts;
 pub(crate) use artifact_record::{ArtifactCheck, ResolvedArtifacts};
-use artifact_record::{ArtifactRecords, resolve_artifacts};
 pub(crate) use probe_record::ProbeRecords;
+use record::host_state_dir;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -163,25 +165,6 @@ pub fn cache_dir() -> PathBuf {
     );
     cache::cache_dir("recall", selected())
 }
-pub struct VerifiedArtifacts {
-    root: PathBuf,
-}
-
-impl VerifiedArtifacts {
-    fn load(&self) -> Result<Arc<dyn Embed>> {
-        Ok(Arc::new(Gemma::load(
-            &self.root.join("model.gguf"),
-            &self.root.join("tokenizer.json"),
-            selected().clone(),
-        )?))
-    }
-}
-
-pub fn cached_artifacts() -> Result<Option<VerifiedArtifacts>> {
-    Ok(cache::cached_artifacts("recall", selected(), &cache_dir())?
-        .map(|root| VerifiedArtifacts { root }))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DegradedReason {
     NotInstalled,
@@ -248,15 +231,13 @@ pub fn handle_probe_if_needed() {
             process::exit(2);
         }
         let artifacts = probe_artifacts(env::var_os("__RECALL_GEMMA_ARTIFACTS"))?;
-        self_check(artifacts.load()?.as_ref())
+        self_check(load_verified(&artifacts)?.as_ref())
     })();
     process::exit(if result.is_ok() { 0 } else { 1 });
 }
-fn probe_artifacts(root: Option<OsString>) -> Result<VerifiedArtifacts> {
-    let root = root.context("probe started without __RECALL_GEMMA_ARTIFACTS")?;
-    Ok(VerifiedArtifacts {
-        root: PathBuf::from(root),
-    })
+fn probe_artifacts(root: Option<OsString>) -> Result<PathBuf> {
+    root.map(PathBuf::from)
+        .context("probe started without __RECALL_GEMMA_ARTIFACTS")
 }
 fn probe_command(exe: &Path, verified_root: &Path, spec: &str) -> Command {
     let mut command = Command::new(exe);
@@ -320,7 +301,11 @@ pub(crate) struct LoadSteps<'a> {
 }
 
 fn load_verified(root: &Path) -> Result<Arc<dyn Embed>> {
-    VerifiedArtifacts { root: root.into() }.load()
+    Ok(Arc::new(Gemma::load(
+        &root.join("model.gguf"),
+        &root.join("tokenizer.json"),
+        selected().clone(),
+    )?))
 }
 
 const HOST_STEPS: LoadSteps<'static> = LoadSteps {
@@ -338,21 +323,83 @@ pub(crate) struct ModelHost<'a> {
     pub(crate) steps: &'a LoadSteps<'a>,
 }
 
+struct LoadPolicy {
+    artifact_check: ArtifactCheck,
+    allow_probe_skip: bool,
+}
+
+const SEARCH_LOAD: LoadPolicy = LoadPolicy {
+    artifact_check: ArtifactCheck::TrustRecord,
+    allow_probe_skip: true,
+};
+
+const PROBED_LOAD: LoadPolicy = LoadPolicy {
+    artifact_check: ArtifactCheck::HashAndRecord,
+    allow_probe_skip: false,
+};
+
 impl ModelHost<'_> {
     pub(crate) fn load_probing(&self) -> Result<Arc<dyn Embed>, DegradedReason> {
-        let artifacts = (self.resolve_when_needed)(ArtifactCheck::HashAndRecord)?;
-        probing_load(&artifacts.root, (self.probe_records)().as_ref(), self.steps).into_result()
+        self.load(&PROBED_LOAD)
     }
 
     pub(crate) fn load_for_search(&self) -> Result<Arc<dyn Embed>, DegradedReason> {
-        let artifacts = (self.resolve_when_needed)(ArtifactCheck::TrustRecord)?;
-        let loaded = search_load(&artifacts.root, (self.probe_records)().as_ref(), self.steps);
-        if loaded.distrusts_artifacts()
-            && let Some(record) = &artifacts.trusted_record
+        self.load(&SEARCH_LOAD)
+    }
+
+    fn load(&self, policy: &LoadPolicy) -> Result<Arc<dyn Embed>, DegradedReason> {
+        let artifacts = (self.resolve_when_needed)(policy.artifact_check)?;
+        let records = (self.probe_records)();
+        let records = records.as_ref();
+        let invalidate = |records: Option<&ProbeRecords>| {
+            if let Some(record) = records {
+                record.clear();
+            }
+            if let Some(record) = &artifacts.trusted_record {
+                record.clear();
+            }
+        };
+
+        if policy.allow_probe_skip
+            && let Some(record) = records
+            && let Some(marker) = record.try_skipping()
         {
-            record.clear();
+            tracing::debug!("isolated model probe skipped: this environment already passed it");
+            let gpu = timed("gpu check", self.steps.gpu_available)
+                .map_err(degrade_with_warn("gpu check", DegradedReason::ProbeFailed));
+            let loaded = self
+                .steps
+                .load_if_available(&artifacts.root, gpu)
+                .and_then(|model| {
+                    timed("self-check embedding", || self_check(model.as_ref())).map_err(
+                        degrade_with_warn("model self-check", DegradedReason::ProbeFailed),
+                    )?;
+                    Ok(model)
+                });
+            marker.finish();
+            return loaded.inspect_err(|_| invalidate(Some(record)));
         }
-        loaded.into_result()
+
+        let writable_record = records.filter(|record| !record.no_skip());
+        tracing::debug!("starting the isolated model probe");
+        let probe = timed("isolated probe", || (self.steps.probe)(&artifacts.root)).map_err(
+            degrade_with_warn("model probe", DegradedReason::ProbeFailed),
+        );
+        let model = self
+            .steps
+            .load_if_available(&artifacts.root, probe)
+            .inspect_err(|_| invalidate(writable_record))?;
+        if let Some(record) = writable_record {
+            // The isolated probe passed. This check decides whether a future search may skip the probe.
+            match timed("self-check embedding", || self_check(model.as_ref())) {
+                Ok(()) => record.record_success(),
+                Err(error) => {
+                    tracing::warn!(%error, "parent model self-check failed");
+                    invalidate(Some(record));
+                }
+            }
+        }
+        Ok(model)
     }
 
     pub(crate) fn artifacts_ready(&self) -> bool {
@@ -361,14 +408,16 @@ impl ModelHost<'_> {
 }
 
 fn resolve_on_host(check: ArtifactCheck) -> Result<ResolvedArtifacts, DegradedReason> {
+    let root = cache_dir();
     resolve_artifacts(
         check,
-        &cache_dir(),
+        &root,
         selected(),
-        ArtifactRecords::host().as_ref(),
+        host_state_dir("verified-artifacts").as_deref(),
         || {
-            timed("artifact sha256", cached_artifacts)
-                .map(|artifacts| artifacts.map(|artifacts| artifacts.root))
+            timed("artifact sha256", || {
+                cache::cached_artifacts("recall", selected(), &root)
+            })
         },
     )
 }
@@ -383,109 +432,18 @@ pub(crate) const HOST: ModelHost<'static> = ModelHost {
     steps: &HOST_STEPS,
 };
 
-enum CheckedLoad {
-    Loaded(Arc<dyn Embed>),
-    LoadedDespiteParentSelfCheckMiss(Arc<dyn Embed>),
-    Failed(DegradedReason),
-}
-
-impl CheckedLoad {
-    fn distrusts_artifacts(&self) -> bool {
-        !matches!(self, Self::Loaded(_))
+impl LoadSteps<'_> {
+    fn load_if_available(
+        &self,
+        root: &Path,
+        available: Result<bool, DegradedReason>,
+    ) -> Result<Arc<dyn Embed>, DegradedReason> {
+        if !available? {
+            return Err(DegradedReason::BackendUnavailable);
+        }
+        timed("model load", || (self.load)(root))
+            .map_err(degrade_with_warn("model load", DegradedReason::ProbeFailed))
     }
-
-    fn into_result(self) -> Result<Arc<dyn Embed>, DegradedReason> {
-        match self {
-            Self::Loaded(model) | Self::LoadedDespiteParentSelfCheckMiss(model) => Ok(model),
-            Self::Failed(reason) => Err(reason),
-        }
-    }
-}
-
-impl From<Result<Arc<dyn Embed>, DegradedReason>> for CheckedLoad {
-    fn from(loaded: Result<Arc<dyn Embed>, DegradedReason>) -> Self {
-        match loaded {
-            Ok(model) => Self::Loaded(model),
-            Err(reason) => Self::Failed(reason),
-        }
-    }
-}
-
-fn probing_load(root: &Path, records: Option<&ProbeRecords>, steps: &LoadSteps<'_>) -> CheckedLoad {
-    let records_a_skip_can_read = records.filter(|records| !records.no_skip());
-    tracing::debug!("starting the isolated model probe");
-    let loaded = match timed("isolated probe", || (steps.probe)(root)) {
-        Ok(false) => Err(DegradedReason::BackendUnavailable),
-        Ok(true) => timed("model load", || (steps.load)(root))
-            .map_err(degrade_with_warn("model load", DegradedReason::ProbeFailed)),
-        Err(error) => Err(degrade_with_warn(
-            "model probe",
-            DegradedReason::ProbeFailed,
-        )(error)),
-    };
-    let Some(records) = records_a_skip_can_read else {
-        return loaded.into();
-    };
-    let model = match loaded {
-        Ok(model) => model,
-        Err(reason) => {
-            records.clear();
-            return CheckedLoad::Failed(reason);
-        }
-    };
-    match timed("self-check embedding", || self_check(model.as_ref())) {
-        Ok(()) => {
-            records.record_success();
-            CheckedLoad::Loaded(model)
-        }
-        Err(error) => {
-            tracing::warn!(%error, "parent model self-check failed");
-            records.clear();
-            CheckedLoad::LoadedDespiteParentSelfCheckMiss(model)
-        }
-    }
-}
-
-fn search_load(root: &Path, records: Option<&ProbeRecords>, steps: &LoadSteps<'_>) -> CheckedLoad {
-    let Some(records) = records.filter(|records| records.may_skip()) else {
-        return probing_load(root, records, steps);
-    };
-    let marker = match records.begin_skipped_load() {
-        Ok(marker) => marker,
-        Err(error) => {
-            tracing::warn!(%error, "could not mark the skipped model load; running the isolated probe");
-            return probing_load(root, Some(records), steps);
-        }
-    };
-    tracing::debug!("isolated model probe skipped: this environment already passed it");
-    let loaded = load_skipping_probe(root, steps);
-    marker.finish();
-    if loaded.is_err() {
-        records.clear();
-    }
-    loaded.into()
-}
-
-fn load_skipping_probe(
-    root: &Path,
-    steps: &LoadSteps<'_>,
-) -> Result<Arc<dyn Embed>, DegradedReason> {
-    match timed("gpu check", steps.gpu_available) {
-        Ok(true) => {}
-        Ok(false) => return Err(DegradedReason::BackendUnavailable),
-        Err(error) => {
-            return Err(degrade_with_warn("gpu check", DegradedReason::ProbeFailed)(
-                error,
-            ));
-        }
-    }
-    let model = timed("model load", || (steps.load)(root))
-        .map_err(degrade_with_warn("model load", DegradedReason::ProbeFailed))?;
-    timed("self-check embedding", || self_check(model.as_ref())).map_err(degrade_with_warn(
-        "model self-check",
-        DegradedReason::ProbeFailed,
-    ))?;
-    Ok(model)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -540,12 +498,6 @@ pub enum IndexIdentityError {
     Mismatch,
     #[error(transparent)]
     Unreadable(#[from] rusqlite::Error),
-}
-
-impl IndexIdentityError {
-    pub fn refuses_model(&self) -> bool {
-        matches!(self, Self::Mismatch)
-    }
 }
 
 pub fn check_index(conn: &Connection, spec: &ModelSpec) -> Result<(), IndexIdentityError> {

@@ -1,6 +1,10 @@
-#[cfg(test)]
-use std::fmt;
-use std::iter::repeat_n;
+use crate::error::RecallError;
+use std::borrow::Cow;
+
+mod operator;
+use operator::prepare_operator_query;
+
+pub const MIN_TRIGRAM_TERM_CHARS: usize = 3;
 
 use rusqlite::Connection;
 
@@ -86,90 +90,37 @@ fn is_fts5_operator(token: &str) -> bool {
         .any(|op| token.eq_ignore_ascii_case(op))
 }
 
-fn drop_dangling_operators(tokens: &[String]) -> Vec<&str> {
-    tokens
-        .iter()
-        .enumerate()
-        .filter(|&(i, t)| {
-            if !is_fts5_operator(t) {
-                return true;
-            }
-            let has_left = i > 0 && !is_fts5_operator(&tokens[i - 1]);
-            let has_right = i + 1 < tokens.len() && !is_fts5_operator(&tokens[i + 1]);
-            has_left && has_right
-        })
-        .map(|(_, t)| t.as_str())
-        .collect()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SanitizedFtsQuery(String);
-
-impl SanitizedFtsQuery {
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum MatchSegment {
-    Fixed(String),
+enum MatchSegment<'a> {
+    Fixed(&'a str),
     Alternatives(Vec<String>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MatchFtsQuery(Vec<MatchSegment>);
-
 const MAX_TRIGRAM_COMBINATIONS: usize = 100;
 
-impl MatchFtsQuery {
-    pub fn to_trigram_match(&self) -> Option<String> {
-        let combinations_counting_short_terms =
-            self.0.iter().fold(1usize, |n, segment| match segment {
-                MatchSegment::Fixed(_) => n,
-                MatchSegment::Alternatives(terms) => n.saturating_mul(terms.len()),
-            });
-        let overflow = combinations_counting_short_terms > MAX_TRIGRAM_COMBINATIONS;
-        let long_enough = |term: &&String| term.chars().count() >= MIN_TRIGRAM_TERM_CHARS;
-        let mut parts: Vec<String> = Vec::new();
-        for segment in &self.0 {
-            match segment {
-                MatchSegment::Fixed(term) if long_enough(&term) => parts.push(fts_quote(term)),
-                MatchSegment::Alternatives(terms) if !overflow => {
-                    let terms = terms
-                        .iter()
-                        .filter(long_enough)
-                        .map(|t| fts_quote(t))
-                        .collect();
-                    parts.extend(join_group(terms, " OR "));
-                }
-                _ => {}
+fn trigram_match(segments: &[MatchSegment<'_>]) -> Option<String> {
+    let combinations_counting_short_terms =
+        segments.iter().fold(1usize, |n, segment| match segment {
+            MatchSegment::Fixed(_) => n,
+            MatchSegment::Alternatives(terms) => n.saturating_mul(terms.len()),
+        });
+    let overflow = combinations_counting_short_terms > MAX_TRIGRAM_COMBINATIONS;
+    let mut parts: Vec<String> = Vec::new();
+    for segment in segments {
+        match segment {
+            MatchSegment::Fixed(term) => parts.push(fts_quote(term)),
+            MatchSegment::Alternatives(terms) if !overflow => {
+                let terms = terms
+                    .iter()
+                    .filter(|term| term.chars().count() >= MIN_TRIGRAM_TERM_CHARS)
+                    .map(|t| fts_quote(t))
+                    .collect();
+                parts.extend(join_group(terms, " OR "));
             }
+            _ => {}
         }
-        (!parts.is_empty()).then(|| parts.join(" AND "))
     }
-}
-
-#[cfg(test)]
-impl fmt::Display for MatchFtsQuery {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let parts: Vec<String> = self
-            .0
-            .iter()
-            .map(|segment| match segment {
-                MatchSegment::Fixed(term) => fts_quote(term),
-                MatchSegment::Alternatives(terms) => format!(
-                    "({})",
-                    terms
-                        .iter()
-                        .map(|t| fts_quote(t))
-                        .collect::<Vec<_>>()
-                        .join(" OR ")
-                ),
-            })
-            .collect();
-        f.write_str(&parts.join(" AND "))
-    }
+    (!parts.is_empty()).then(|| parts.join(" AND "))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -182,54 +133,49 @@ pub enum SanitizeError {
     VocabLookupFailed(String),
 }
 
-pub(crate) fn sanitize_fts_query(query: &str) -> Result<SanitizedFtsQuery, SanitizeError> {
+fn plain_terms(query: &str) -> Result<Vec<Piece<'_>>, SanitizeError> {
     if query.trim().is_empty() {
         return Err(SanitizeError::EmptyInput);
     }
-    let tokens: Vec<String> = strip_near_groups(query)
-        .iter()
-        .map(|token| clean_token(token))
-        .filter(|w| !w.is_empty())
-        .collect();
-    let result = drop_dangling_operators(&tokens).join(" ");
-    if result.is_empty() {
-        return Err(SanitizeError::NoSearchableTerms);
-    }
-    Ok(SanitizedFtsQuery(result))
-}
-
-fn clean_token(token: &[Piece<'_>]) -> String {
-    if let [Piece::Word(word)] = token {
-        let cleaned = word
-            .trim_start_matches(['^', '+', '-'])
-            .trim_matches(['(', ')']);
-        return if cleaned.contains([':', '-']) {
-            format!("\"{cleaned}\"")
+    let mut groups = strip_near_groups(query);
+    for group in &mut groups {
+        if let [Piece::Word(word)] = group.as_slice() {
+            let text = word
+                .trim_start_matches(['^', '+', '-'])
+                .trim_matches(['(', ')']);
+            group[0] = if text.contains([':', '-']) {
+                Piece::Phrase(text)
+            } else {
+                Piece::Word(text)
+            };
         } else {
-            cleaned.to_owned()
-        };
-    }
-    let last = token.len() - 1;
-    token
-        .iter()
-        .enumerate()
-        .map(|(i, piece)| match piece {
-            Piece::Phrase(text) => format!("\"{text}\""),
-            Piece::Word(word) => {
-                let word = if i == 0 {
-                    word.trim_start_matches(['^', '+', '-', '(', ')'])
-                } else {
-                    word
-                };
-                let word = if i == last {
-                    word.trim_end_matches(['(', ')'])
-                } else {
-                    word
-                };
-                word.to_owned()
+            if let Some(Piece::Word(first)) = group.first_mut() {
+                *first = first.trim_start_matches(['^', '+', '-', '(', ')']);
             }
-        })
-        .collect()
+            if let Some(Piece::Word(last)) = group.last_mut() {
+                *last = last.trim_end_matches(['(', ')']);
+            }
+        }
+        group.retain(|piece| !matches!(piece, Piece::Word("")));
+    }
+    groups.retain(|g| !g.is_empty());
+
+    let operator = |group: &[Piece<'_>]| matches!(group, [Piece::Word(w)] if is_fts5_operator(w));
+    let mut terms = Vec::new();
+    for (i, group) in groups.iter().enumerate() {
+        if !operator(group)
+            || (i > 0
+                && !operator(&groups[i - 1])
+                && groups.get(i + 1).is_some_and(|right| !operator(right)))
+        {
+            terms.extend_from_slice(group);
+        }
+    }
+    if terms.is_empty() {
+        Err(SanitizeError::NoSearchableTerms)
+    } else {
+        Ok(terms)
+    }
 }
 
 pub fn fts_quote(s: &str) -> String {
@@ -288,7 +234,41 @@ fn segment_script_boundaries(query: &str) -> String {
     out
 }
 
-pub fn prepare_match_query(conn: &Connection, query: &str) -> Result<MatchFtsQuery, SanitizeError> {
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct KeywordQuery<'q> {
+    pub match_query: Option<String>,
+    pub not_operands: Vec<String>,
+    pub embed_text: Cow<'q, str>,
+}
+
+pub(crate) fn keyword_query<'q>(
+    conn: &Connection,
+    query: &'q str,
+) -> anyhow::Result<Option<KeywordQuery<'q>>> {
+    if let Some(operator) =
+        prepare_operator_query(query).map_err(|e| RecallError::QuerySyntax(e.to_string()))?
+    {
+        if operator.embed_text.is_empty() {
+            tracing::debug!(target: "recall::search", %query, "operator query holds no term");
+            return Ok(None);
+        }
+        return Ok(Some(operator));
+    }
+    match prepare_match_query(conn, query) {
+        Ok(fts) => Ok(Some(KeywordQuery {
+            match_query: fts,
+            not_operands: Vec::new(),
+            embed_text: query.into(),
+        })),
+        Err(SanitizeError::EmptyInput | SanitizeError::NoSearchableTerms) => {
+            tracing::debug!(target: "recall::search", %query, "query produced no searchable terms");
+            Ok(None)
+        }
+        Err(e @ SanitizeError::VocabLookupFailed(_)) => Err(e.into()),
+    }
+}
+
+fn prepare_match_query(conn: &Connection, query: &str) -> Result<Option<String>, SanitizeError> {
     let segmented = segment_script_boundaries(query);
     let keeps_a_trigram_anchor = segmented
         .split_whitespace()
@@ -298,170 +278,8 @@ pub fn prepare_match_query(conn: &Connection, query: &str) -> Result<MatchFtsQue
     } else {
         query
     };
-    let sanitized = sanitize_fts_query(fts_input)?;
-    fts_expand_short_terms(conn, &sanitized)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OperatorQuery {
-    pub match_query: Option<String>,
-    pub not_operands: Vec<String>,
-    pub embed_text: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct QuerySyntaxError(String);
-
-pub const MIN_TRIGRAM_TERM_CHARS: usize = 3;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Token {
-    Open,
-    Close,
-    And,
-    Or,
-    Not,
-    Term(String),
-}
-
-fn tokenize_operator_query(query: &str) -> Vec<Token> {
-    let mut tokens = Vec::new();
-    let mut depth: usize = 0;
-    let pieces = scan_tokens(query, |c| matches!(c, '(' | ')'));
-    for piece in pieces.into_iter().flatten() {
-        match piece {
-            Piece::Phrase("") => {}
-            Piece::Phrase(text) => tokens.push(Token::Term(text.to_owned())),
-            Piece::Word("(") => {
-                depth += 1;
-                tokens.push(Token::Open);
-            }
-            Piece::Word(")") => {
-                if depth > 0 {
-                    depth -= 1;
-                    tokens.push(Token::Close);
-                }
-            }
-            Piece::Word("AND") => tokens.push(Token::And),
-            Piece::Word("OR") => tokens.push(Token::Or),
-            Piece::Word("NOT") => tokens.push(Token::Not),
-            Piece::Word(word) => {
-                let term = word.trim_start_matches(['^', '+', '-']);
-                if !term.is_empty() {
-                    tokens.push(Token::Term(term.to_owned()));
-                }
-            }
-        }
-    }
-    tokens.extend(repeat_n(Token::Close, depth));
-    tokens
-}
-
-enum Node {
-    Term(String),
-    And(Vec<Node>),
-    Or(Vec<Node>),
-    Not(Box<Node>, Vec<Node>),
-}
-
-const MAX_PAREN_DEPTH: usize = 32;
-
-struct Parser {
-    tokens: Vec<Token>,
-    pos: usize,
-    depth: usize,
-}
-
-impl Parser {
-    fn peek(&self) -> Option<&Token> {
-        self.tokens.get(self.pos)
-    }
-
-    fn eat(&mut self, token: &Token) -> bool {
-        let found = self.peek() == Some(token);
-        if found {
-            self.pos += 1;
-        }
-        found
-    }
-
-    fn list(
-        &mut self,
-        separator: &Token,
-        item: fn(&mut Self) -> Result<Option<Node>, QuerySyntaxError>,
-        join: fn(Vec<Node>) -> Node,
-    ) -> Result<Option<Node>, QuerySyntaxError> {
-        let mut items = Vec::new();
-        loop {
-            if self.eat(separator) {
-                continue;
-            }
-            match item(self)? {
-                Some(node) => items.push(node),
-                None => break,
-            }
-        }
-        Ok(match items.len() {
-            0 => None,
-            1 => items.pop(),
-            _ => Some(join(items)),
-        })
-    }
-
-    fn or(&mut self) -> Result<Option<Node>, QuerySyntaxError> {
-        self.list(&Token::Or, Self::and, Node::Or)
-    }
-
-    fn and(&mut self) -> Result<Option<Node>, QuerySyntaxError> {
-        self.list(&Token::And, Self::not, Node::And)
-    }
-
-    fn not(&mut self) -> Result<Option<Node>, QuerySyntaxError> {
-        let Some(left) = self.primary()? else {
-            if self.peek() == Some(&Token::Not) {
-                return Err(QuerySyntaxError("NOT needs a term on its left".to_owned()));
-            }
-            return Ok(None);
-        };
-        let mut excluded = Vec::new();
-        while self.eat(&Token::Not) {
-            excluded.extend(self.primary()?);
-        }
-        Ok(Some(if excluded.is_empty() {
-            left
-        } else {
-            Node::Not(Box::new(left), excluded)
-        }))
-    }
-
-    fn primary(&mut self) -> Result<Option<Node>, QuerySyntaxError> {
-        loop {
-            match self.peek() {
-                Some(Token::Term(text)) => {
-                    let node = Node::Term(text.clone());
-                    self.pos += 1;
-                    return Ok(Some(node));
-                }
-                Some(Token::Open) => {
-                    if self.depth == MAX_PAREN_DEPTH {
-                        return Err(QuerySyntaxError(format!(
-                            "parentheses nest deeper than {MAX_PAREN_DEPTH} levels"
-                        )));
-                    }
-                    self.pos += 1;
-                    self.depth += 1;
-                    let inner = self.or()?;
-                    self.depth -= 1;
-                    self.eat(&Token::Close);
-                    if inner.is_some() {
-                        return Ok(inner);
-                    }
-                }
-                _ => return Ok(None),
-            }
-        }
-    }
+    let terms = plain_terms(fts_input)?;
+    expand_short_terms(conn, &terms)
 }
 
 fn join_group(mut parts: Vec<String>, separator: &str) -> Option<String> {
@@ -472,164 +290,53 @@ fn join_group(mut parts: Vec<String>, separator: &str) -> Option<String> {
     }
 }
 
-impl Node {
-    fn render(
-        &self,
-        required: bool,
-        not_operands: &mut Vec<String>,
-    ) -> Result<Option<String>, QuerySyntaxError> {
-        match self {
-            Self::Term(text) => {
-                Ok((text.chars().count() >= MIN_TRIGRAM_TERM_CHARS).then(|| fts_quote(text)))
-            }
-            Self::And(nodes) => Ok(join_group(
-                Self::render_all(nodes, required, not_operands)?,
-                " AND ",
-            )),
-            Self::Or(nodes) => Ok(join_group(
-                Self::render_all(nodes, false, not_operands)?,
-                " OR ",
-            )),
-            Self::Not(left, excluded) => {
-                let Some(left) = left.render(required, not_operands)? else {
-                    return Err(QuerySyntaxError(format!(
-                        "NOT needs a left term of at least {MIN_TRIGRAM_TERM_CHARS} characters"
-                    )));
-                };
-                let rights = Self::render_all(excluded, false, not_operands)?;
-                let mut rendered = "(".repeat(rights.len());
-                rendered.push_str(&left);
-                for right in &rights {
-                    rendered.push_str(" NOT ");
-                    rendered.push_str(right);
-                    rendered.push(')');
-                }
-                if required {
-                    not_operands.extend(rights);
-                }
-                Ok(Some(rendered))
-            }
-        }
-    }
-
-    fn render_all(
-        nodes: &[Self],
-        required: bool,
-        not_operands: &mut Vec<String>,
-    ) -> Result<Vec<String>, QuerySyntaxError> {
-        let mut parts = Vec::new();
-        for node in nodes {
-            parts.extend(node.render(required, not_operands)?);
-        }
-        Ok(parts)
-    }
-
-    fn collect_embed_terms<'a>(&'a self, terms: &mut Vec<&'a str>) {
-        match self {
-            Self::Term(text) => terms.push(text),
-            Self::And(nodes) | Self::Or(nodes) => {
-                nodes.iter().for_each(|n| n.collect_embed_terms(terms));
-            }
-            Self::Not(left, _) => left.collect_embed_terms(terms),
-        }
-    }
-}
-
-pub fn prepare_operator_query(query: &str) -> Result<Option<OperatorQuery>, QuerySyntaxError> {
-    let tokens = tokenize_operator_query(query);
-    if !tokens
-        .iter()
-        .any(|t| matches!(t, Token::And | Token::Or | Token::Not))
-    {
-        return Ok(None);
-    }
-    let mut parser = Parser {
-        tokens,
-        pos: 0,
-        depth: 0,
-    };
-    let Some(tree) = parser.or()? else {
-        return Ok(Some(OperatorQuery {
-            match_query: None,
-            not_operands: Vec::new(),
-            embed_text: String::new(),
-        }));
-    };
-    let mut not_operands = Vec::new();
-    let match_query = tree.render(true, &mut not_operands)?;
-    let mut terms = Vec::new();
-    tree.collect_embed_terms(&mut terms);
-    Ok(Some(OperatorQuery {
-        match_query,
-        not_operands,
-        embed_text: terms.join(" "),
-    }))
-}
-
-fn expand_token_via_vocab(
-    stmt: &mut rusqlite::CachedStatement<'_>,
-    token: &str,
-) -> Result<Option<Vec<String>>, SanitizeError> {
-    // source: https://www.sqlite.org/fts5.html#the_trigram_tokenizer
-    let prefix = token.to_ascii_lowercase();
-    let bound = format!("{prefix}{}", char::MAX);
-    match stmt
-        .query_map([&prefix, &bound], |row| row.get::<_, String>(0))
-        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-    {
-        Ok(terms) if !terms.is_empty() => Ok(Some(terms)),
-        Ok(_) => Ok(None),
-        Err(e) => Err(SanitizeError::VocabLookupFailed(e.to_string())),
-    }
-}
-
 // why-not: a LIKE prefix makes fts5vocab read every term, while a range on `term` narrows its scan.
 const VOCAB_LOOKUP_SQL: &str = "SELECT term FROM messages_vocab \
      WHERE term >= ?1 AND term < ?2 \
      ORDER BY cnt DESC, term LIMIT 25";
 
-pub(crate) fn fts_expand_short_terms(
+fn expand_short_terms(
     conn: &Connection,
-    query: &SanitizedFtsQuery,
-) -> Result<MatchFtsQuery, SanitizeError> {
+    pieces: &[Piece<'_>],
+) -> Result<Option<String>, SanitizeError> {
     let mut stmt = conn
         .prepare_cached(VOCAB_LOOKUP_SQL)
         .map_err(|e| SanitizeError::VocabLookupFailed(e.to_string()))?;
 
-    let pieces: Vec<Piece<'_>> = scan_tokens(query.as_str(), |_| false)
-        .into_iter()
-        .flatten()
-        .collect();
     let has_trigram_anchor = pieces.iter().any(|piece| match piece {
         Piece::Word(text) | Piece::Phrase(text) => text.chars().count() >= MIN_TRIGRAM_TERM_CHARS,
     });
     let mut parts = Vec::new();
-    for piece in pieces {
+    for &piece in pieces {
         let token = match piece {
-            Piece::Phrase("") => continue,
-            Piece::Phrase(text) => {
-                parts.push(MatchSegment::Fixed(text.to_owned()));
+            Piece::Phrase(text) | Piece::Word(text)
+                if text.chars().count() >= MIN_TRIGRAM_TERM_CHARS =>
+            {
+                parts.push(MatchSegment::Fixed(text));
                 continue;
             }
+            Piece::Phrase(_) => continue,
             Piece::Word(word) => word,
         };
-        if token.chars().count() >= MIN_TRIGRAM_TERM_CHARS || is_fts5_operator(token) {
-            parts.push(MatchSegment::Fixed(token.to_owned()));
-            continue;
-        }
-        if has_trigram_anchor
-            && token
-                .chars()
-                .all(|c| classify_script(c) == Script::Hiragana)
+        if is_fts5_operator(token)
+            || (has_trigram_anchor
+                && token
+                    .chars()
+                    .all(|c| classify_script(c) == Script::Hiragana))
         {
             continue;
         }
-        parts.push(match expand_token_via_vocab(&mut stmt, token)? {
-            Some(terms) => MatchSegment::Alternatives(terms),
-            None => MatchSegment::Fixed(token.to_owned()),
-        });
+        let prefix = token.to_ascii_lowercase();
+        let bound = format!("{prefix}{}", char::MAX);
+        let terms = stmt
+            .query_map([&prefix, &bound], |row| row.get::<_, String>(0))
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+            .map_err(|e| SanitizeError::VocabLookupFailed(e.to_string()))?;
+        if !terms.is_empty() {
+            parts.push(MatchSegment::Alternatives(terms));
+        }
     }
-    Ok(MatchFtsQuery(parts))
+    Ok(trigram_match(&parts))
 }
 
 #[cfg(test)]

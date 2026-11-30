@@ -46,11 +46,16 @@ fn fusion_of_no_hits_is_empty() {
 fn a_fresh_session_overtakes_a_year_old_one_that_scored_ten_percent_higher() {
     let mut results = vec![("old".to_owned(), 1.1), ("new".to_owned(), 1.0)];
 
-    apply_recency_boost(
+    Ranking::Fused.apply_recency(
         &mut results,
-        |sid| match sid {
-            "new" => Some(NOW_MS),
-            _ => Some(NOW_MS - 365 * MS_PER_DAY),
+        |sid| {
+            (
+                sid.as_str(),
+                match sid.as_str() {
+                    "new" => Some(NOW_MS),
+                    _ => Some(NOW_MS - 365 * MS_PER_DAY),
+                },
+            )
         },
         NOW_MS,
     );
@@ -62,7 +67,7 @@ fn a_fresh_session_overtakes_a_year_old_one_that_scored_ten_percent_higher() {
 fn a_session_without_a_timestamp_keeps_its_score() {
     let mut results = vec![("undated".to_owned(), 0.5)];
 
-    apply_recency_boost(&mut results, |_| None, NOW_MS);
+    Ranking::Fused.apply_recency(&mut results, |id| (id.as_str(), None), NOW_MS);
 
     assert_eq!(results, [("undated".to_owned(), 0.5)]);
 }

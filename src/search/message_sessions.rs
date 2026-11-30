@@ -1,12 +1,10 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::str;
 
 use anyhow::Result;
-use rusqlite::types::{ToSql, ValueRef};
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension};
 
-use super::SearchOptions;
-use super::filter::append_search_filters;
 use crate::db::table_def;
 
 enum StoredSessionId {
@@ -25,18 +23,57 @@ fn stored_session_id(value: ValueRef<'_>) -> StoredSessionId {
     }
 }
 
-pub(super) struct MatchedRow {
-    pub(super) rowid: i64,
+pub(super) struct TextHit {
     pub(super) rank: f64,
-    pub(super) session_id: Option<String>,
+    pub(super) best_row: i64,
+    pub(super) first_row: i64,
 }
 
 #[derive(Default)]
-pub(super) struct MatchedRows {
-    pub(super) rows: Vec<MatchedRow>,
+pub(super) struct TextHits {
+    pub(super) sessions: HashMap<String, TextHit>,
+    has_null_id: bool,
     pub(super) not_text_ids: usize,
     pub(super) first_error: Option<rusqlite::Error>,
     pub(super) errors: usize,
+}
+
+impl TextHits {
+    pub(super) fn session_ids(&self) -> Vec<Option<&str>> {
+        self.sessions
+            .keys()
+            .map(|id| Some(id.as_str()))
+            .chain(self.has_null_id.then_some(None))
+            .collect()
+    }
+
+    fn record(&mut self, id: &str, rowid: i64, rank: f64) {
+        if let Some(hit) = self.sessions.get_mut(id) {
+            hit.first_row = hit.first_row.min(rowid);
+            if rank
+                .total_cmp(&hit.rank)
+                .then(rowid.cmp(&hit.best_row))
+                .is_lt()
+            {
+                hit.rank = rank;
+                hit.best_row = rowid;
+            }
+        } else {
+            self.sessions.insert(
+                id.to_owned(),
+                TextHit {
+                    rank,
+                    best_row: rowid,
+                    first_row: rowid,
+                },
+            );
+        }
+    }
+
+    fn record_error(&mut self, error: rusqlite::Error) {
+        self.errors += 1;
+        self.first_error.get_or_insert(error);
+    }
 }
 
 pub(super) enum MessageSessions {
@@ -128,134 +165,64 @@ impl MessageSessions {
         })
     }
 
-    pub(super) fn matched_rows(&self, conn: &Connection, fts_query: &str) -> MatchedRows {
-        let mut matched = MatchedRows::default();
-        let read = match self {
-            Self::StoredPerRow => read_rows(
-                conn,
-                "SELECT session_id, rowid, rank FROM messages WHERE messages MATCH ?1",
-                fts_query,
-                &mut matched,
-                |row| {
-                    Ok(match stored_session_id(row.get_ref(0)?) {
-                        StoredSessionId::Readable(session_id) => Some(MatchedRow {
-                            session_id,
-                            rowid: row.get(1)?,
-                            rank: row.get(2)?,
-                        }),
-                        StoredSessionId::NotText => None,
-                    })
-                },
+    pub(super) fn matches(&self, conn: &Connection, query: &str) -> TextHits {
+        let mut hits = TextHits::default();
+        if let Err(error) = self.read_matches(conn, query, &mut hits) {
+            hits.record_error(error);
+        }
+        hits
+    }
+
+    fn read_matches(
+        &self,
+        conn: &Connection,
+        query: &str,
+        hits: &mut TextHits,
+    ) -> rusqlite::Result<()> {
+        let (sql, mut lookup) = match self {
+            Self::StoredPerRow => (
+                "SELECT rowid, rank, session_id FROM messages WHERE messages MATCH ?1",
+                None,
             ),
-            Self::RowidRanges(owners) => read_rows(
-                conn,
+            Self::RowidRanges(owners) => (
                 "SELECT rowid, rank FROM messages WHERE messages MATCH ?1",
-                fts_query,
-                &mut matched,
-                |row| {
-                    Ok(Some(MatchedRow {
-                        rowid: row.get(0)?,
-                        rank: row.get(1)?,
-                        session_id: None,
-                    }))
-                },
-            )
-            .and_then(|()| resolve_by_range(conn, owners, &mut matched)),
+                Some((
+                    owners,
+                    conn.prepare("SELECT session_id FROM messages WHERE rowid = ?1")?,
+                )),
+            ),
         };
-        if let Err(e) = read {
-            matched.errors += 1;
-            matched.first_error.get_or_insert(e);
-        }
-        matched
-    }
-}
-
-fn read_rows(
-    conn: &Connection,
-    sql: &str,
-    fts_query: &str,
-    matched: &mut MatchedRows,
-    decode: impl FnMut(&rusqlite::Row) -> rusqlite::Result<Option<MatchedRow>>,
-) -> rusqlite::Result<()> {
-    let mut stmt = conn.prepare(sql)?;
-    for row in stmt.query_map([fts_query], decode)? {
-        match row {
-            Ok(Some(row)) => matched.rows.push(row),
-            Ok(None) => matched.not_text_ids += 1,
-            Err(e) => {
-                matched.errors += 1;
-                matched.first_error.get_or_insert(e);
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = stmt.query([query])?;
+        while let Some(row) = rows.next()? {
+            let result = (|| -> rusqlite::Result<()> {
+                let rowid = row.get(0)?;
+                let rank = row.get(1)?;
+                let stored = match &mut lookup {
+                    Some((owners, lookup)) => {
+                        if let Some(owner) = owners.sole_owner(rowid) {
+                            hits.record(owner, rowid, rank);
+                            return Ok(());
+                        }
+                        lookup
+                            .query_row([rowid], |r| Ok(stored_session_id(r.get_ref(0)?)))
+                            .optional()?
+                            .unwrap_or(StoredSessionId::Readable(None))
+                    }
+                    None => stored_session_id(row.get_ref(2)?),
+                };
+                match stored {
+                    StoredSessionId::Readable(Some(id)) => hits.record(&id, rowid, rank),
+                    StoredSessionId::Readable(None) => hits.has_null_id = true,
+                    StoredSessionId::NotText => hits.not_text_ids += 1,
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                hits.record_error(error);
             }
         }
-    }
-    Ok(())
-}
-
-fn resolve_by_range(
-    conn: &Connection,
-    owners: &RangeOwners,
-    matched: &mut MatchedRows,
-) -> rusqlite::Result<()> {
-    let mut stored = conn.prepare("SELECT session_id FROM messages WHERE rowid = ?1")?;
-    let mut unreadable = Vec::new();
-    for (i, row) in matched.rows.iter_mut().enumerate() {
-        if let Some(owner) = owners.sole_owner(row.rowid) {
-            row.session_id = Some(owner.to_owned());
-            continue;
-        }
-        match stored
-            .query_row([row.rowid], |r| Ok(stored_session_id(r.get_ref(0)?)))
-            .optional()
-        {
-            Ok(None) => {}
-            Ok(Some(StoredSessionId::Readable(session_id))) => row.session_id = session_id,
-            Ok(Some(StoredSessionId::NotText)) => {
-                matched.not_text_ids += 1;
-                unreadable.push(i);
-            }
-            Err(e) => {
-                matched.errors += 1;
-                matched.first_error.get_or_insert(e);
-                unreadable.push(i);
-            }
-        }
-    }
-    for i in unreadable.into_iter().rev() {
-        matched.rows.remove(i);
-    }
-    Ok(())
-}
-
-pub(super) fn distinct_session_ids<'a>(
-    rows: impl IntoIterator<Item = &'a MatchedRow>,
-) -> Vec<Option<&'a str>> {
-    let set: HashSet<Option<&str>> = rows.into_iter().map(|r| r.session_id.as_deref()).collect();
-    set.into_iter().collect()
-}
-
-pub(super) struct FilteredSessions {
-    pub(super) sql: String,
-    pub(super) params: Vec<Box<dyn ToSql>>,
-}
-
-impl FilteredSessions {
-    pub(super) fn new(
-        select: &str,
-        from_extra: &str,
-        session_ids: &[Option<&str>],
-        opts: &SearchOptions,
-        now_ms: i64,
-    ) -> Self {
-        let ids = serde_json::Value::from(
-            session_ids
-                .iter()
-                .map(|id| id.map_or(serde_json::Value::Null, serde_json::Value::from))
-                .collect::<Vec<_>>(),
-        );
-        let mut sql = format!("SELECT {select} FROM json_each(?) j{from_extra} WHERE 1 = 1");
-        let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(ids.to_string())];
-        append_search_filters(&mut sql, &mut params, "j.value", opts, now_ms);
-        Self { sql, params }
+        Ok(())
     }
 }
 

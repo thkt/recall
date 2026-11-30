@@ -1,7 +1,8 @@
+use std::cell::LazyCell;
 use std::fmt::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::thread::{self, ScopedJoinHandle};
+use std::thread;
 use std::{env, panic};
 
 use anyhow::Result;
@@ -69,69 +70,29 @@ pub(crate) struct SearchArgs {
     pub(crate) include_automated: bool,
 }
 
-fn fallback_notes_the_loader_already_printed(reason: DegradedReason) -> Vec<Note> {
-    EmbedderDegraded(reason)
-        .user_note()
-        .map(|note| vec![Note::shown(format!("semantic search unavailable: {note}"))])
-        .unwrap_or_default()
-}
-
-fn search_degraded_state(load: &Result<Arc<dyn Embed>, DegradedReason>) -> (bool, Vec<Note>) {
-    match load {
-        Ok(_) => (false, Vec::new()),
-        Err(reason) => {
-            let notes = fallback_notes_the_loader_already_printed(*reason);
-            (!notes.is_empty(), notes)
-        }
-    }
-}
-
 fn search_idle_output() -> CommandOutput {
     done("No sessions indexed. Run `recall index` first.");
     CommandOutput::ok(String::new(), serde_json::json!({ "results": [] }))
 }
 
-#[derive(Clone, Copy, Debug)]
-enum CurrentSessionFlag {
-    Unset,
-    Exclude,
-    Include,
-    Only,
-}
-
-impl CurrentSessionFlag {
-    fn from_args(exclude: bool, include: bool, only: bool) -> Self {
-        match (exclude, include, only) {
-            (_, _, true) => Self::Only,
-            (_, true, false) => Self::Include,
-            (true, false, false) => Self::Exclude,
-            (false, false, false) => Self::Unset,
+impl SearchArgs {
+    fn current_session(&self) -> Result<search::CurrentSession, RecallError> {
+        use search::CurrentSession;
+        let id = env::var("CLAUDE_CODE_SESSION_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        if self.only_current {
+            return id.map(CurrentSession::Only).ok_or_else(|| RecallError::Usage(
+                "--only-current requires CLAUDE_CODE_SESSION_ID; run recall from inside a Claude Code session".to_owned()
+            ));
         }
-    }
-}
-
-fn resolve_current_session(
-    flag: CurrentSessionFlag,
-    env_session_id: Option<String>,
-) -> Result<search::CurrentSession, RecallError> {
-    use search::CurrentSession;
-    let env_session_id = env_session_id.filter(|s| !s.trim().is_empty());
-    match (flag, env_session_id) {
-        (CurrentSessionFlag::Only, Some(id)) => Ok(CurrentSession::Only(id)),
-        (CurrentSessionFlag::Only, None) => Err(RecallError::Usage(
-            "--only-current requires CLAUDE_CODE_SESSION_ID; run recall from inside a Claude Code session"
-                .to_owned(),
-        )),
-        (CurrentSessionFlag::Include, _) | (CurrentSessionFlag::Unset, None) => {
-            Ok(CurrentSession::Ignore)
+        if self.include_current {
+            return Ok(CurrentSession::Ignore);
         }
-        (CurrentSessionFlag::Exclude | CurrentSessionFlag::Unset, Some(id)) => {
-            Ok(CurrentSession::Exclude(id))
-        }
-        (CurrentSessionFlag::Exclude, None) => {
+        if self.exclude_current && id.is_none() {
             warning("--exclude-current has no effect: CLAUDE_CODE_SESSION_ID is not set");
-            Ok(CurrentSession::Ignore)
         }
+        Ok(id.map_or(CurrentSession::Ignore, CurrentSession::Exclude))
     }
 }
 
@@ -150,12 +111,6 @@ pub(crate) fn run_search_in(
 }
 
 type EmbedderLoad = Result<Arc<dyn Embed>, DegradedReason>;
-
-fn join_embedder_load(handle: ScopedJoinHandle<'_, EmbedderLoad>) -> EmbedderLoad {
-    handle
-        .join()
-        .unwrap_or_else(|payload| panic::resume_unwind(payload))
-}
 
 pub(crate) fn run_search_with<F>(
     args: SearchArgs,
@@ -177,24 +132,8 @@ fn run_search_observing_keyword_search<F>(
 where
     F: FnOnce() -> EmbedderLoad + Send,
 {
-    let SearchArgs {
-        query,
-        project,
-        days,
-        source,
-        file,
-        limit,
-        exclude_current,
-        include_current,
-        only_current,
-        include_automated,
-    } = args;
-
-    let current = resolve_current_session(
-        CurrentSessionFlag::from_args(exclude_current, include_current, only_current),
-        env::var("CLAUDE_CODE_SESSION_ID").ok(),
-    )?;
-
+    let current = args.current_session()?;
+    let query = args.query;
     let path = resolve_db_path(db_path)?;
 
     if !path.exists() {
@@ -212,60 +151,63 @@ where
         return Ok(index.snapshot.finish(search_idle_output()));
     }
 
-    let identity_note = if query.is_some() {
-        identity_mismatch_note(conn)
-    } else {
-        None
-    };
-    let loads_model = identity_note.is_none() && query.is_some();
+    let identity = query
+        .as_ref()
+        .map(|_| model::check_index(conn, model::selected()));
 
     let options = search::SearchOptions {
-        project,
-        days,
-        source,
-        file,
-        limit: limit.into(),
+        project: args.project,
+        days: args.days,
+        source: args.source,
+        file: args.file,
+        limit: args.limit.into(),
         current,
-        include_automated,
+        include_automated: args.include_automated,
         now_ms: None,
     };
-    let (load, outcome) = thread::scope(|scope| {
-        let mut loading = loads_model.then(|| scope.spawn(load_embedder));
-        let mut awaited = None;
-        let outcome = {
-            let (loading, awaited) = (&mut loading, &mut awaited);
-            search::search_awaiting_embedder(
-                conn,
-                query.as_deref(),
-                &options,
-                move || {
-                    let load = awaited.insert(join_embedder_load(loading.take()?));
-                    let embedder: &dyn Embed = load.as_deref().ok()?;
-                    Some(embedder)
-                },
-                before_keyword_search,
-            )
-        };
-        (awaited.or_else(|| loading.map(join_embedder_load)), outcome)
+    let (outcome, model_note) = thread::scope(|scope| {
+        let loading = matches!(identity, Some(Ok(()))).then(|| scope.spawn(load_embedder));
+        let load = LazyCell::new(|| {
+            loading.map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|payload| panic::resume_unwind(payload))
+            })
+        });
+        let outcome = search::search_awaiting_embedder(
+            conn,
+            query.as_deref(),
+            &options,
+            || load.as_ref()?.as_deref().ok(),
+            before_keyword_search,
+        );
+        // Join even when parsing, file listing, or the keyword search finished early.
+        let loaded = &*load;
+        let note = identity
+            .and_then(Result::err)
+            .as_ref()
+            .map(identity_mismatch_note)
+            .or_else(|| {
+                let reason = loaded.as_ref()?.as_ref().err()?;
+                let message = EmbedderDegraded(*reason).user_note()?;
+                Some(Note::shown(format!(
+                    "semantic search unavailable: {message}"
+                )))
+            });
+        (outcome, note)
     });
-
-    let (mut degraded, mut notes) = match (identity_note, &load) {
-        (Some(note), _) => (true, vec![note]),
-        (None, Some(load)) => search_degraded_state(load),
-        (None, None) => (false, Vec::new()),
-    };
     let outcome = outcome?;
+    let degraded = model_note.is_some() || outcome.vec_degraded || outcome.results_incomplete;
+    let mut notes: Vec<_> = model_note.into_iter().collect();
     let results = outcome.results;
 
     if outcome.vec_degraded {
-        degraded = true;
         notes.push(Note::new(
             "semantic search unavailable: vector query failed at runtime; results are text-only",
         ));
     }
 
     if outcome.results_incomplete {
-        degraded = true;
         notes.push(Note::new(
             "results may be incomplete: some matched sessions that could have ranked in these results were excluded because their index rows were unreadable or carry an unrecognized source; for unreadable rows, run `recall index` to rebuild",
         ));

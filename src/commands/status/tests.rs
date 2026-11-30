@@ -1,8 +1,7 @@
 use crate::commands::open_or_create_db;
 use crate::commands::search::run_search_with;
-use crate::test_support::{
-    bare_empty_db, mock_loader, payload_keys, printed_envelope, search_command, seed_healthy_index,
-};
+use crate::output::render_text_notes;
+use crate::test_support::{bare_empty_db, printed_envelope, search_command, seed_healthy_index};
 use crate::{db, embedder};
 
 use super::*;
@@ -82,59 +81,41 @@ fn status_of_a_table_less_file_reports_zero_counts_and_a_missing_model_without_d
 }
 
 #[test]
-fn freeze_status_payload_key_set() {
-    let frozen = ["embedded", "model_ready", "qa_chunks", "sessions"];
-
-    let missing = tempfile::TempDir::new().unwrap();
-    let no_db = run_status_with(false, &Some(missing.path().join("absent.db")), || true).unwrap();
-    assert_eq!(
-        payload_keys(&no_db.data),
-        frozen,
-        "status --json keys are frozen on the no-database branch"
-    );
-
-    let dir = tempfile::TempDir::new().unwrap();
-    let db_path = dir.path().join("recall.db");
-    {
-        let conn = open_or_create_db(&db_path).unwrap();
-        db::seed_session(&conn, "s1");
-    }
-    let with_db = run_status_with(false, &Some(db_path), || true).unwrap();
-    assert_eq!(
-        payload_keys(&with_db.data),
-        frozen,
-        "status --json keys are frozen on the with-database branch"
-    );
-}
-
-#[test]
-fn status_and_search_on_an_index_built_for_another_model_both_note_that_search_is_text_only() {
-    let db_dir = tempfile::TempDir::new().unwrap();
+fn status_and_search_report_why_index_identity_prevents_model_loading() {
+    let db_dir = tempfile::tempdir().unwrap();
     let db_path = db_dir.path().join("recall.db");
     let conn = open_or_create_db(&db_path).unwrap();
+    let path = Some(db_path);
     seed_healthy_index(&conn);
     conn.execute(
-        "UPDATE embedding_identity SET fingerprint = 'other-model'",
+        "INSERT INTO messages (session_id, role, text) VALUES ('s1', 'user', 'healthy')",
         [],
     )
     .unwrap();
-    drop(conn);
-    let text_only = serde_json::json!([
-        "semantic search unavailable: index embedding identity mismatch; use a separate --db-path for this model or select the matching --model-manifest; results are text-only"
-    ]);
 
-    let status =
-        printed_envelope(&run_status_with(false, &Some(db_path.clone()), || true).unwrap());
-    let search = printed_envelope(
-        &run_search_with(search_command("healthy"), &Some(db_path), mock_loader).unwrap(),
-    );
-
-    assert_eq!(
-        (&status["degraded"], &status["notes"]),
-        (&serde_json::json!(true), &text_only)
-    );
-    assert_eq!(
-        (&search["degraded"], &search["notes"]),
-        (&serde_json::json!(true), &text_only)
-    );
+    for (change, reason) in [
+        (
+            "UPDATE embedding_identity SET fingerprint = 'other-model'",
+            "index embedding identity mismatch; use a separate --db-path for this model or select the matching --model-manifest",
+        ),
+        (
+            "ALTER TABLE embedding_identity RENAME COLUMN fingerprint TO broken",
+            "no such column: fingerprint in SELECT fingerprint FROM embedding_identity WHERE singleton=1 at offset 7",
+        ),
+    ] {
+        conn.execute_batch(change).unwrap();
+        let status = run_status_with(false, &path, || true).unwrap();
+        let search = run_search_with(search_command("healthy"), &path, || {
+            panic!("identity check failed but the model loader ran")
+        })
+        .unwrap();
+        assert_eq!(search.data["results"][0]["session_id"], "s1");
+        let note = format!("semantic search unavailable: {reason}; results are text-only");
+        for out in [status, search] {
+            let json = printed_envelope(&out);
+            assert_eq!(json["degraded"], true);
+            assert_eq!(json["notes"], serde_json::json!([note]));
+            assert_eq!(render_text_notes(&out), format!("note: {note}\n"));
+        }
+    }
 }

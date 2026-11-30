@@ -22,6 +22,7 @@ python3 scripts/fetch-gemma-test-artifacts.py \
   /absolute/test/gemma-manifest.json /absolute/test/gemma-model
 
 RECALL_GEMMA_TEST_ARTIFACT_DIR=/absolute/test/gemma-model \
+  RECALL_MODEL_DIR=/absolute/test/gemma-model \
   cargo test --locked --bin recall public_model_contract -- --ignored --test-threads=1
 RECALL_GEMMA_TEST_ARTIFACT_DIR=/absolute/test/gemma-model \
   cargo test --locked --test gemma_cli public_model_cli_contract -- --ignored --test-threads=1
@@ -45,7 +46,10 @@ python3 -m venv /absolute/test/venv
   --work-dir /absolute/test/new-validation
 ```
 
-The script copies the binary, generates fixture logs and owns all test indexes.
+The script copies the binary, generates fixture logs and checks the resulting
+indexes with Python's SQLite client and sqlite-vec. Each stored vector must have
+768 signed int8 components in the range −127 to 127 and at least one nonzero
+component. The public-model Rust test checks unit length before quantization.
 It writes `verification.json` and per-invocation logs. The candidate changes only
 the document prefix; passing proves that simulated update's identity separation
 and rollback behavior, not the quality of a new set of weights. A fully working
@@ -78,7 +82,7 @@ query three times with the model and three times without it, after one unmeasure
 report is JSON with the index size and, per mode, the median, the 95th percentile, the slowest
 search, and the number of searches over the limit. It prints no query and no result, so it can
 run on a real index. The exit status is 1 when a 95th percentile exceeds `--limit-seconds`
-(default 2) or a search fails.
+(default 2) or a search fails. The limit is applied to the unrounded p95.
 
 Searches that follow each other read the index and the model from the OS file cache. A search
 after the machine did other work reads them from disk. `--drop-from-memory FILE` measures that
@@ -95,7 +99,8 @@ python3 scripts/measure-search.py /absolute/path/to/recall /absolute/path/to/que
 `left_in_memory_fraction` is the largest share of a file that stayed in the cache after a
 removal. A value above 0 means those searches read part of the file from memory, so their
 times are shorter than a read from disk. The removal uses `msync` with `MS_INVALIDATE`, which
-empties the cache on macOS only.
+empties the cache on macOS only. A failed `msync` or `mincore` stops the run
+because the script cannot verify the cache condition for that sample.
 
 All scripts preserve their results separately from the
 [dated migration validation record](../docs/audit/2026-10-16-gemma-validation.json).

@@ -36,9 +36,9 @@ Chosen option: "Store each session's message rowid range", because it is the onl
 - A range: it runs `DELETE FROM messages WHERE rowid BETWEEN lo AND hi AND session_id = ?`. FTS5 reads only the rows of that rowid range, and the `session_id` test keeps the rows of any other session inside it
 - A NULL range: it runs the full-read delete. A recall that predates the columns writes such a row, because its `INSERT OR REPLACE` leaves the two columns NULL
 
-Every caller deletes the messages before the session row. `cleanup_orphans` and the branch for a log that now names another session id used to delete the session row first. Both now call `delete_session`, which deletes the messages first and then the row.
+Every caller deletes the messages before the session row. Scan-based removal (formerly `cleanup_orphans`) and the branch for a log that now names another session id used to delete the session row first. Both now call `delete_session`, which deletes the messages first and then the row.
 
-`migrate_message_rowid_range_if_needed` (src/db.rs) prints a one-line notice and adds the two columns inside an immediate transaction. In the same transaction it deletes the messages whose session row is gone, then fills each range with one `GROUP BY session_id` read; a session without messages gets the empty range. Search never shows those messages: it skips a match that has no session row and counts it as missing. `schema_state` does not check the columns, because only the writer reads them and the writer upgrades the index when it opens it.
+`migrate_message_rowid_range_if_needed` (src/db.rs) prints a one-line notice and adds the two columns inside an immediate transaction. In the same transaction it deletes the messages whose session row is gone, then fills each range with one `GROUP BY session_id` read; a session without messages gets the empty range. Search never shows those messages: it skips a match that has no session row and counts it as missing. `schema_state` does not check the columns, because the writer upgrades the index when it opens it. Search also reads these columns when present under [DR 0023](0023-resolve-search-matches-to-sessions-by-stored-message-rowid-range.md).
 
 ### Consequences
 
@@ -94,7 +94,7 @@ Collect the changed session ids during the run and delete their old messages in 
 
 ## More Information
 
-This record does not make an exception to DR 0004. The upgrade deletes only messages that no session row owns, never a session row, and the removal gate of `cleanup_orphans` is unchanged. DR 0017's tokenizer copy already drops such messages: it copies only the messages that belong to a session row.
+This record does not make an exception to DR 0004. The upgrade deletes only messages that no session row owns, never a session row, and scan-based removal still requires confirmed absence. DR 0017's tokenizer copy already drops such messages: it copies only the messages that belong to a session row.
 
 For DR 0005, the range comes from the rowids that each insert returned. FTS5 gives a new row the largest rowid plus one, so a session whose messages were last in the table can receive the rowids it has just freed. The recorded range follows the rowids the session actually received.
 

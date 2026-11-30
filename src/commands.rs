@@ -53,9 +53,7 @@ pub(crate) fn open_or_create_db(path: &Path) -> Result<Connection> {
     }
     {
         let (existing, _) = db::open_db_readonly(path)?;
-        if db::schema_state(&existing)? == db::SchemaState::Unsupported {
-            return Err(db::UNSUPPORTED_INDEX.error().into());
-        }
+        db::require_supported_schema(&existing)?;
         model::check_index(&existing, model::selected())
             .map_err(|e| RecallError::DatabaseRead(e.to_string()))?;
     }
@@ -64,14 +62,10 @@ pub(crate) fn open_or_create_db(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-pub(crate) fn identity_mismatch_note(conn: &Connection) -> Option<Note> {
-    model::check_index(conn, model::selected())
-        .err()
-        .map(|error| {
-            Note::new(format!(
-                "semantic search unavailable: {error}; results are text-only"
-            ))
-        })
+pub(crate) fn identity_mismatch_note(error: &model::IndexIdentityError) -> Note {
+    Note::new(format!(
+        "semantic search unavailable: {error}; results are text-only"
+    ))
 }
 
 pub(crate) fn resolve_db_path(db_path: &Option<PathBuf>) -> Result<PathBuf> {

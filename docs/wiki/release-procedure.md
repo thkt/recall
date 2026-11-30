@@ -15,6 +15,7 @@
 
 ## 根拠
 
+- #386 検索機能の追加を理由に minor を上げ、Cargo.toml と Cargo.lock の recall のバージョンだけを更新した
 - #136 v0.8.0 の bump PR(BREAKING 含みのため 0.x 慣例で minor、tag push → release workflow → formula 自動更新の確認まで記載)
 - #137 update-homebrew の artifact ハードコードパス想定が崩れて失敗 → find による発見へ撤廃、「検証は次回リリースの tag push 時のみ可能」
 - #140 v0.8.1 bump。release workflow 完走が #137 の実検証を兼ねると明記、`brew upgrade recall` 確認

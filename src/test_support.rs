@@ -1,13 +1,17 @@
+#[path = "../tests/support/index_counts.rs"]
+pub(crate) mod counts;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use rusqlite::Connection;
 
+use crate::commands::open_or_create_db;
 use crate::commands::search::SearchArgs;
 use crate::embedding::Embed;
-use crate::envelope::{CommandOutput, render_json_error, render_json_success};
-use crate::error::{classify_exit_code, error_envelope};
+use crate::envelope::{CommandOutput, render_json_success};
+use crate::error::error_envelope;
 use crate::model::DegradedReason;
 use crate::{db, embedder};
 
@@ -18,6 +22,13 @@ pub(crate) fn vec_chunk_count(conn: &Connection) -> i64 {
 
 pub(crate) fn mock_loader() -> Result<Arc<dyn Embed>, DegradedReason> {
     Ok(Arc::new(embedder::MockEmbedder::new()) as Arc<dyn Embed>)
+}
+
+pub(crate) fn command_index(seed: impl FnOnce(&Connection)) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recall.db");
+    seed(&open_or_create_db(&path).unwrap());
+    (dir, path)
 }
 
 pub(crate) fn seed_healthy_index(conn: &Connection) {
@@ -57,19 +68,6 @@ pub(crate) fn printed_envelope(out: &CommandOutput) -> serde_json::Value {
 }
 
 pub(crate) fn reported(err: &anyhow::Error) -> (ExitCode, String) {
-    (
-        classify_exit_code(err),
-        render_json_error(&error_envelope(err)),
-    )
-}
-
-pub(crate) fn payload_keys(v: &serde_json::Value) -> Vec<String> {
-    let mut keys: Vec<String> = v
-        .as_object()
-        .expect("payload must be a JSON object")
-        .keys()
-        .cloned()
-        .collect();
-    keys.sort();
-    keys
+    let report = error_envelope(err);
+    (report.exit_code(), report.json())
 }

@@ -2,7 +2,7 @@
 status: "accepted"
 date: "2026-11-23"
 decision-makers: "thkt"
-scope: "Which index shapes recall opens (schema_state and open_db in src/db.rs) and which schema migrations create_schema runs. The two migrations added after v0.16.1 (DR 0019, DR 0020), the model identity check (model::check_index) and row-level fallbacks for rows an older recall wrote are out of scope"
+scope: "Which index shapes recall opens (src/db/schema.rs and open_db in src/db.rs) and which schema migrations create_schema runs. The two migrations added after v0.16.1 (DR 0019, DR 0020), the model identity check (model::check_index) and row-level fallbacks for rows an older recall wrote are out of scope"
 ---
 
 # Refuse Indexes Built Before v0.14.0
@@ -94,9 +94,9 @@ DR 0007's method (detect the shape, no version table) stays. Its driver that a m
 - A new test builds a v0.13.0-shaped index, opens it with `open_db`, and asserts the error, the unchanged `sqlite_master` rows and the unchanged journal mode
 - A new test asserts that `search`, `status`, `show`, `classify`, `classify --dry-run`, `index` and `rebuild` print the same refusal for that index and exit 65, and that `doctor` reports it in its `schema` check
 - A new test opens a file that holds only a current-definition `sessions` table with `open_db` and asserts the full current schema afterwards
-- `schema_state` has one test per marker, each applying that marker alone and expecting Unsupported
+- The schema marker test applies each historical change in a separate transaction, checks the expected state, and rolls back the change
 - The existing tests for the two kept migrations pass on a v0.14.0-shaped index: `upgrading_an_index_without_message_ranges_stores_each_range_and_drops_messages_without_a_session` and `upgrading_an_index_without_vector_ranges_stores_each_range_and_returns_gapped_chunks_to_inference`
-- `ugrep -c 'fn migrate_' src/db.rs` prints 2
+- `ugrep -c 'fn migrate_' src/db.rs` originally printed 2. DR 0024 added the third migration for int8 vectors
 
 ## Pros and Cons of the Options
 

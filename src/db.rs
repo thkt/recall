@@ -1,59 +1,26 @@
 use std::collections::BTreeMap;
 use std::ffi::c_char;
-use std::fs;
-use std::io;
 use std::mem::transmute;
-use std::path::{Path, PathBuf};
-use std::process;
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::embedder::quantize_int8;
 use crate::embedding::EMBEDDING_DIMS;
-use crate::error::RecallError;
 use crate::runtime::info;
 use anyhow::Result;
 use rusqlite::ffi::{SQLITE_OK, sqlite3, sqlite3_api_routines, sqlite3_auto_extension};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
-use tracing::warn;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 const FTS_TOKENIZER: &str = "trigram";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OpenTier {
-    Direct,
-    Immutable,
-}
+mod readonly;
+pub(crate) use readonly::open_db_readonly;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SchemaState {
-    Empty,
-    Current,
-    Incomplete,
-    Unsupported,
-}
-
-pub(crate) struct Refusal {
-    pub(crate) detail: &'static str,
-    pub(crate) remedy: &'static str,
-}
-
-impl Refusal {
-    pub(crate) fn error(&self) -> RecallError {
-        RecallError::DataError(format!("{}; {}", self.detail, self.remedy))
-    }
-}
-
-pub(crate) const UNSUPPORTED_INDEX: Refusal = Refusal {
-    detail: "this index's schema predates recall 0.14.0 and cannot be opened",
-    remedy: "build a new index with `recall index` at another `--db-path`, or upgrade this one \
-             by running `recall classify` from recall 0.16.1 on it",
-};
-
-pub(crate) const INCOMPLETE_INDEX: Refusal = Refusal {
-    detail: "this index was not fully created",
-    remedy: "run `recall index` to finish it",
-};
+mod schema;
+#[cfg(test)]
+pub(crate) use schema::Refusal;
+pub(crate) use schema::{SchemaState, require_supported_schema, schema_state};
 
 #[allow(unsafe_code)]
 fn ensure_sqlite_vec() -> anyhow::Result<()> {
@@ -74,172 +41,11 @@ fn ensure_sqlite_vec() -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn open_db_readonly(path: &Path) -> Result<(Connection, OpenTier)> {
-    ensure_sqlite_vec()?;
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
-
-    let conn = Connection::open_with_flags(path, flags)?;
-    conn.busy_timeout(Duration::from_secs(30))?;
-    match probe_readable(&conn) {
-        Ok(()) => Ok((conn, OpenTier::Direct)),
-        Err(e) if is_readonly_dir_error(path, &e) => {
-            drop(conn);
-            open_immutable(path, flags)
-        }
-        Err(e) => Err(e.into()),
-    }
-}
-
-fn probe_readable(conn: &Connection) -> rusqlite::Result<()> {
-    conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
-}
-
-fn is_readonly_dir_error(db_path: &Path, e: &rusqlite::Error) -> bool {
-    let sidecar_failure = matches!(
-        e.sqlite_error_code(),
-        Some(rusqlite::ErrorCode::CannotOpen | rusqlite::ErrorCode::ReadOnly)
-    );
-    sidecar_failure && dir_is_unwritable(db_path)
-}
-
-fn dir_is_unwritable(db_path: &Path) -> bool {
-    let dir = match db_path.parent() {
-        Some(dir) if dir.as_os_str().is_empty() => Path::new("."),
-        Some(dir) => dir,
-        None => return false,
-    };
-    let Ok(meta) = fs::metadata(dir) else {
-        return false;
-    };
-    meta.permissions().readonly() || dir_write_probe_fails(dir)
-}
-
-fn dir_write_probe_fails(dir: &Path) -> bool {
-    let probe = write_probe_path(dir);
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-    {
-        Ok(_) => {
-            remove_write_probe(&probe);
-            false
-        }
-        Err(e) => matches!(
-            e.kind(),
-            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
-        ),
-    }
-}
-
-fn write_probe_path(dir: &Path) -> PathBuf {
-    dir.join(format!(".recall-write-probe-{}", process::id()))
-}
-
-fn remove_write_probe(probe: &Path) {
-    if let Err(e) = fs::remove_file(probe) {
-        warn!(probe = %probe.display(), error = %e, "failed to remove write probe");
-    }
-}
-
-fn open_immutable(path: &Path, flags: OpenFlags) -> Result<(Connection, OpenTier)> {
-    let uri = format!("file:{}?immutable=1", encode_uri_path(path));
-    let conn = Connection::open_with_flags(uri, flags)?;
-    conn.busy_timeout(Duration::from_secs(30))?;
-    Ok((conn, OpenTier::Immutable))
-}
-
-fn encode_uri_path(path: &Path) -> String {
-    let mut out = String::new();
-    for &b in path.as_os_str().as_encoded_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
-                out.push(b as char);
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
-fn wal_path(path: &Path) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push("-wal");
-    PathBuf::from(s)
-}
-
-pub fn schema_state(conn: &Connection) -> Result<SchemaState> {
-    let sessions = table_def(conn, "sessions")?;
-    let messages = table_def(conn, "messages")?;
-    let chunks = table_def(conn, "qa_chunks")?;
-    let vectors = table_def(conn, "vec_chunks")?;
-
-    let sessions_predate = sessions.as_deref().is_some_and(|sql| {
-        [
-            "session_type",
-            "files_scanned",
-            "file_size",
-            "chunks_indexed",
-        ]
-        .iter()
-        .any(|column| !sql.contains(column))
-    });
-    let messages_predate = messages
-        .as_deref()
-        .is_some_and(|sql| !sql.contains(FTS_TOKENIZER));
-    let chunks_predate = chunks.as_deref().is_some_and(|sql| {
-        sql.contains("chunk_hash") || !sql.contains("src_rowid_lo") || !sql.contains("generation")
-    });
-    let vectors_predate = vectors
-        .as_deref()
-        .is_some_and(|sql| !sql.contains("sub_idx"));
-    if sessions_predate || messages_predate || chunks_predate || vectors_predate {
-        return Ok(SchemaState::Unsupported);
-    }
-    if sessions.is_none() {
-        return Ok(SchemaState::Empty);
-    }
-
-    let complete = messages.is_some()
-        && chunks.is_some()
-        && vectors.is_some()
-        && table_def(conn, "messages_vocab")?.is_some()
-        && table_def(conn, "parse_diagnostics")?.is_some()
-        && table_def(conn, "qa_chunk_generation")?.is_some();
-    Ok(if complete {
-        SchemaState::Current
-    } else {
-        SchemaState::Incomplete
-    })
-}
-
-pub fn stale_wal_note(path: &Path, tier: OpenTier) -> Option<String> {
-    if tier != OpenTier::Immutable {
-        return None;
-    }
-    const PREFIX: &str =
-        "read-only open cannot see uncheckpointed changes in the write-ahead log; ";
-    match fs::metadata(wal_path(path)) {
-        Ok(m) if m.len() > 0 => Some(if dir_is_unwritable(path) {
-            format!(
-                "{PREFIX}the directory is read-only, so copy the DB together with its \
-                 `-wal` (and `-shm`, if present) sidecar files elsewhere and run \
-                 `recall index --db-path <copy>` to checkpoint them there."
-            )
-        } else {
-            format!("{PREFIX}run `recall index` to checkpoint them.")
-        }),
-        _ => None,
-    }
-}
-
 pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_sqlite_vec()?;
     let mut conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_secs(30))?;
-    if schema_state(&conn)? == SchemaState::Unsupported {
-        return Err(UNSUPPORTED_INDEX.error().into());
-    }
+    require_supported_schema(&conn)?;
     let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
     conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
     create_schema(&mut conn)?;
@@ -437,15 +243,13 @@ fn create_generation_tracking(conn: &mut Connection) -> Result<()> {
 }
 
 pub(crate) fn table_def(conn: &Connection, name: &str) -> Result<Option<String>> {
-    match conn.query_row(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1",
-        [name],
-        |r| r.get(0),
-    ) {
-        Ok(sql) => Ok(Some(sql)),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(e) => Err(e.into()),
-    }
+    Ok(conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1",
+            [name],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 pub(crate) const EMPTY_MESSAGE_RANGE: (i64, i64) = (1, 0);
@@ -488,40 +292,45 @@ pub(crate) fn delete_chunk_vectors(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RecordedVectors {
-    OfSession,
-    OfUnanchoredChunks,
+pub(crate) enum ChunkRemoval<'a> {
+    Session(&'a str),
+    Unmatched(Vec<(i64, bool)>),
 }
 
-impl RecordedVectors {
-    fn ranges_sql(self) -> &'static str {
-        match self {
-            Self::OfSession => {
-                "SELECT id, vec_rowid_lo, vec_rowid_hi FROM qa_chunks \
-                 WHERE session_id = ?1 AND vec_rowid_lo IS NOT NULL"
+impl ChunkRemoval<'_> {
+    pub(crate) fn execute(self, tx: &rusqlite::Transaction) -> Result<usize> {
+        let ids;
+        let (predicate, key, has_vectors) = match self {
+            Self::Session(session) => ("session_id = ?1", session, true),
+            Self::Unmatched(chunks) => {
+                if chunks.is_empty() {
+                    return Ok(0);
+                }
+                let has_vectors = chunks.iter().any(|&(_, embedded)| embedded);
+                ids = serde_json::to_string(
+                    &chunks.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+                )?;
+                (
+                    "id IN (SELECT value FROM json_each(?1))",
+                    ids.as_str(),
+                    has_vectors,
+                )
             }
-            Self::OfUnanchoredChunks => {
-                "SELECT id, vec_rowid_lo, vec_rowid_hi FROM qa_chunks \
-                 WHERE session_id = ?1 AND vec_rowid_lo IS NOT NULL AND src_rowid_lo IS NULL"
+        };
+        if has_vectors {
+            let mut ranges = tx.prepare_cached(&format!(
+                "SELECT id, vec_rowid_lo, vec_rowid_hi FROM qa_chunks
+                 WHERE {predicate} AND vec_rowid_lo IS NOT NULL ORDER BY id"
+            ))?;
+            let mut rows = ranges.query([key])?;
+            while let Some(row) = rows.next()? {
+                delete_chunk_vectors(tx, row.get(0)?, row.get(1)?, row.get(2)?)?;
             }
         }
+        Ok(tx
+            .prepare_cached(&format!("DELETE FROM qa_chunks WHERE {predicate}"))?
+            .execute([key])?)
     }
-}
-
-pub(crate) fn delete_recorded_vectors(
-    conn: &Connection,
-    session_id: &str,
-    scope: RecordedVectors,
-) -> Result<()> {
-    let ranges: Vec<(i64, i64, i64)> = conn
-        .prepare_cached(scope.ranges_sql())?
-        .query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    for (chunk_id, lo, hi) in ranges {
-        delete_chunk_vectors(conn, chunk_id, lo, hi)?;
-    }
-    Ok(())
 }
 
 pub(crate) fn is_contiguous_range(lo: i64, hi: i64, count: usize) -> bool {

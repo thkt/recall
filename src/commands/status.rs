@@ -28,19 +28,19 @@ pub(crate) fn run_status_with(
     let path = resolve_db_path(db_path)?;
 
     let model_ok = model_ready();
+    let counts = |sessions: i64, chunks: i64, embedded: i64| {
+        serde_json::json!({
+            "sessions": sessions,
+            "qa_chunks": chunks,
+            "embedded": embedded,
+            "model_ready": model_ok,
+        })
+    };
 
     if !path.exists() {
         cli_info(&format!("database not found at {}", path.display()));
         cli_info("run `recall index` to create the index.");
-        return Ok(CommandOutput::ok(
-            String::new(),
-            serde_json::json!({
-                "sessions": 0,
-                "qa_chunks": 0,
-                "embedded": 0,
-                "model_ready": model_ok,
-            }),
-        ));
+        return Ok(CommandOutput::ok(String::new(), counts(0, 0, 0)));
     }
 
     let index = ReadIndex::open(&path)?;
@@ -76,17 +76,14 @@ pub(crate) fn run_status_with(
         }
         Ok(())
     });
-    let data = serde_json::json!({
-        "sessions": sessions,
-        "qa_chunks": chunks,
-        "embedded": embedded,
-        "model_ready": model_ok,
-    });
 
-    let mut out = index.snapshot.finish(CommandOutput::ok(markdown, data));
-    if let Some(note) = identity_mismatch_note(conn) {
+    let mut out = index.snapshot.finish(CommandOutput::ok(
+        markdown,
+        counts(sessions, chunks, embedded),
+    ));
+    if let Err(error) = model::check_index(conn, model::selected()) {
         out.degraded = true;
-        out.notes.push(note);
+        out.notes.push(identity_mismatch_note(&error));
     }
     Ok(out)
 }

@@ -23,6 +23,7 @@ scenes: ["pr-create"]
 
 ## 根拠
 
+- #385 `cc` と `getrandom` の更新を Cargo.lock だけの PR に分け、ビルドへの影響と `cargo-audit` に残った既存の警告を記載した
 - #330 Cargo.lock だけを更新し、cargo deny・cargo audit の結果と残った paste の警告を記載した
 - #347 Cargo ファイルだけを変え、Git 依存の rev を保ち、MSRV を 1.98.1 に上げた影響を書いた
 - #354 cargo deny・cargo audit が通り、残る警告は既存許可の paste だけと記載し、sha2 の changelog と MSRV を確かめた

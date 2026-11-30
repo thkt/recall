@@ -120,7 +120,7 @@ fn an_unclassified_error_exits_104() {
 
 #[test]
 fn query_sanitizer_failures_exit_by_cause() {
-    let exit = |e: SanitizeError| classify_exit_code(&e.into());
+    let exit = |e: SanitizeError| error_envelope(&e.into()).exit_code();
 
     assert_eq!(
         exit(SanitizeError::VocabLookupFailed("disk".into())),
@@ -132,7 +132,7 @@ fn query_sanitizer_failures_exit_by_cause() {
 
 #[test]
 fn a_failed_model_download_is_retryable_but_a_missing_backend_is_not() {
-    let exit = |e: ModelDownloadError| classify_exit_code(&download_error(&e).into());
+    let exit = |e: ModelDownloadError| error_envelope(&download_error(&e).into()).exit_code();
 
     assert_eq!(
         exit(ModelDownloadError::DownloadFailed("net".into())),
@@ -153,5 +153,41 @@ fn a_failed_model_probe_is_reported_with_its_cause_as_plain_text() {
     assert_eq!(
         download_error(&ModelDownloadError::ProbeFailed("corrupt".into())).to_string(),
         "model probe failed: corrupt"
+    );
+}
+
+#[test]
+fn an_error_envelope_leaves_out_an_absent_next_step_and_empty_candidates() {
+    let env = ErrorEnvelope {
+        error: ErrorPayload {
+            code: ErrorCode::UsageError,
+            message: "A search query is required.".into(),
+            next_step: None,
+            candidates: vec![],
+            retryable: false,
+        },
+    };
+
+    assert_eq!(
+        env.json(),
+        r#"{"error":{"code":"USAGE_ERROR","message":"A search query is required.","retryable":false}}"#
+    );
+}
+
+#[test]
+fn an_error_envelope_carries_next_step_and_candidates_when_present() {
+    let env = ErrorEnvelope {
+        error: ErrorPayload {
+            code: ErrorCode::UsageError,
+            message: "Multiple sessions match 'de'.".into(),
+            next_step: Some("Narrow the session ID prefix.".into()),
+            candidates: vec!["deadbeef".into(), "decade01".into()],
+            retryable: false,
+        },
+    };
+
+    assert_eq!(
+        env.json(),
+        r#"{"error":{"code":"USAGE_ERROR","message":"Multiple sessions match 'de'.","next_step":"Narrow the session ID prefix.","candidates":["deadbeef","decade01"],"retryable":false}}"#
     );
 }

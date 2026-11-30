@@ -1,8 +1,7 @@
-use rusqlite::types::ToSql;
+use rusqlite::types::Value;
 
 use super::{CurrentSession, SearchOptions};
 use crate::date::MS_PER_DAY;
-use crate::parser::Source;
 
 pub(super) fn anon_placeholders(n: usize) -> String {
     vec!["?"; n].join(",")
@@ -18,82 +17,98 @@ pub(crate) fn like_prefix(s: &str) -> String {
     format!("{}%", escape_like(s))
 }
 
-fn append_eq_filter(sql: &mut String, p: &mut Vec<Box<dyn ToSql>>, col: &str, v: Option<&str>) {
-    if let Some(v) = v {
-        sql.push_str(&format!(" AND {col} = ?"));
-        p.push(Box::new(v.to_owned()));
-    }
+#[derive(Clone, Copy)]
+pub(super) enum Scope {
+    Results,
+    ExcludedAutomated,
 }
 
-fn append_timestamp_cutoff_filter(
-    sql: &mut String,
-    p: &mut Vec<Box<dyn ToSql>>,
-    col: &str,
-    v: Option<i64>,
-) {
-    if let Some(v) = v {
-        sql.push_str(&format!(" AND {col} >= ?"));
-        p.push(Box::new(v));
-    }
+pub(super) struct FilteredSessions {
+    pub(super) sql: String,
+    pub(super) params: Vec<Value>,
 }
 
-fn append_like_prefix_filter(
-    sql: &mut String,
-    p: &mut Vec<Box<dyn ToSql>>,
-    col: &str,
-    v: Option<&str>,
-) {
-    if let Some(v) = v {
-        sql.push_str(&format!(" AND ({col} LIKE ? ESCAPE '\\')"));
-        p.push(Box::new(like_prefix(v)));
+impl FilteredSessions {
+    pub(super) fn from_hits(
+        select: &str,
+        join: &str,
+        ids: &[Option<&str>],
+        opts: &SearchOptions,
+        now: i64,
+        scope: Scope,
+    ) -> Self {
+        let ids = serde_json::to_string(ids).expect("string and null ids serialize");
+        let mut query = Self {
+            sql: format!("SELECT {select} FROM json_each(?) j{join} WHERE 1 = 1"),
+            params: vec![ids.into()],
+        };
+        query.append_search_filters("j.value", opts, now, scope);
+        query
     }
-}
 
-pub(super) fn append_search_filters(
-    sql: &mut String,
-    params: &mut Vec<Box<dyn ToSql>>,
-    column: &'static str,
-    opts: &SearchOptions,
-    now_ms: i64,
-) {
-    if opts.project.is_some() || opts.days.is_some() || opts.source.is_some() {
-        sql.push_str(" AND ");
-        sql.push_str(column);
-        sql.push_str(" IN (SELECT s2.session_id FROM sessions s2 WHERE 1 = 1");
-        append_like_prefix_filter(sql, params, "s2.project", opts.project.as_deref());
-        let cutoff = opts.days.map(|d| now_ms - d * MS_PER_DAY);
-        append_timestamp_cutoff_filter(sql, params, "s2.timestamp", cutoff);
-        let source_str = opts.source.as_ref().map(Source::as_str);
-        append_eq_filter(sql, params, "s2.source", source_str);
-        sql.push(')');
+    pub(super) fn from_index(select: &str, opts: &SearchOptions, now: i64, scope: Scope) -> Self {
+        let mut query = Self {
+            sql: format!("SELECT {select} FROM sessions s WHERE 1 = 1"),
+            params: Vec::new(),
+        };
+        query.append_search_filters("s.session_id", opts, now, scope);
+        query
     }
-    if let Some(ref file) = opts.file {
-        sql.push_str(" AND ");
-        sql.push_str(column);
-        sql.push_str(
-            " IN (SELECT sf.session_id FROM session_files sf \
-             WHERE sf.path = ? OR sf.path LIKE ? ESCAPE '\\')",
-        );
-        params.push(Box::new(file.clone()));
-        params.push(Box::new(format!("%/{}", escape_like(file))));
-    }
-    let current = match &opts.current {
-        CurrentSession::Ignore => None,
-        CurrentSession::Exclude(id) => Some((" <> ?", id)),
-        CurrentSession::Only(id) => Some((" = ?", id)),
-    };
-    if let Some((op, id)) = current {
-        sql.push_str(" AND ");
-        sql.push_str(column);
-        sql.push_str(op);
-        params.push(Box::new(id.clone()));
-    }
-    if !opts.include_automated {
-        sql.push_str(" AND ");
-        sql.push_str(column);
-        sql.push_str(
-            " IN (SELECT s3.session_id FROM sessions s3 \
-             WHERE COALESCE(s3.session_type, 'interactive') <> 'automated')",
+
+    pub(super) fn append_search_filters(
+        &mut self,
+        column: &'static str,
+        opts: &SearchOptions,
+        now: i64,
+        scope: Scope,
+    ) {
+        let sql = &mut self.sql;
+        let params = &mut self.params;
+        if opts.project.is_some() || opts.days.is_some() || opts.source.is_some() {
+            sql.push_str(&format!(
+                " AND {column} IN (SELECT s2.session_id FROM sessions s2 WHERE 1 = 1"
+            ));
+            if let Some(project) = &opts.project {
+                sql.push_str(" AND (s2.project LIKE ? ESCAPE '\\')");
+                params.push(like_prefix(project).into());
+            }
+            if let Some(days) = opts.days {
+                sql.push_str(" AND s2.timestamp >= ?");
+                params.push((now - days * MS_PER_DAY).into());
+            }
+            if let Some(source) = &opts.source {
+                sql.push_str(" AND s2.source = ?");
+                params.push(source.as_str().to_owned().into());
+            }
+            sql.push(')');
+        }
+        if let Some(file) = &opts.file {
+            sql.push_str(&format!(" AND {column} IN (SELECT sf.session_id FROM session_files sf WHERE sf.path = ? OR sf.path LIKE ? ESCAPE '\\')"));
+            params.push(file.clone().into());
+            params.push(format!("%/{}", escape_like(file)).into());
+        }
+        let current = match &opts.current {
+            CurrentSession::Ignore => None,
+            CurrentSession::Exclude(id) => Some(("<>", id)),
+            CurrentSession::Only(id) => Some(("=", id)),
+        };
+        if let Some((op, id)) = current {
+            sql.push_str(&format!(" AND {column} {op} ?"));
+            params.push(id.clone().into());
+        }
+        // SQLite exposes these aliases in errors from damaged indexes.
+        let label_filter = match scope {
+            Scope::Results if opts.include_automated => None,
+            Scope::Results => Some(("s3", "<>")),
+            Scope::ExcludedAutomated => Some(("s4", "=")),
+        };
+        if let Some((alias, op)) = label_filter {
+            sql.push_str(&format!(" AND {column} IN (SELECT {alias}.session_id FROM sessions {alias} WHERE COALESCE({alias}.session_type, 'interactive') {op} 'automated')"));
+        }
+        debug_assert_eq!(
+            params.len(),
+            sql.matches('?').count(),
+            "param count must match SQL placeholder count"
         );
     }
 }

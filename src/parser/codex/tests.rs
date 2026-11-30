@@ -3,53 +3,17 @@ use std::fs;
 use serde_json::json;
 
 use super::*;
-use crate::parser::{assert_classification_matches, write_test_jsonl as write_jsonl};
+use crate::parser::tests::{parse_checked_session, turns, write_test_jsonl as write_jsonl};
 
 const USER_TURN: &str = r#"{"timestamp":"2026-01-18T01:40:00Z","type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"hello"}]}}"#;
 const UUID_NAME: &str = "rollout-2026-01-18T01-37-09-019bccd1-564a-73b3-b3b0-f6b12671ed24.jsonl";
-
-fn parse_codex_session_checking_classification(path: &Path) -> Result<Option<ParseResult>> {
-    let parsed = super::parse_codex_session(path)?;
-    if let Some(full) = &parsed {
-        assert_classification_matches(path, Source::Codex, full);
-    }
-    Ok(parsed)
-}
-
-fn turns(parsed: &ParseResult) -> Vec<(Role, &str)> {
-    parsed
-        .messages
-        .iter()
-        .map(|m| (m.role, m.text.as_str()))
-        .collect()
-}
 
 fn slug_of_a_one_turn_log_at(relative: &str) -> String {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join(relative);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, USER_TURN).unwrap();
-    parse_codex_session_checking_classification(&path)
-        .unwrap()
-        .unwrap()
-        .metadata
-        .slug
-}
-
-fn only_session_meta_reads_as_automated(mut payload: Value) -> bool {
-    payload["id"] = json!("session");
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("rollout-test.jsonl");
-    fs::write(
-        &path,
-        json!({"type": "session_meta", "payload": payload}).to_string(),
-    )
-    .unwrap();
-    parse_codex_session_checking_classification(&path)
-        .unwrap()
-        .unwrap()
-        .origin
-        .automated()
+    parse_checked_session(&path, Source::Codex).metadata.slug
 }
 
 #[test]
@@ -61,11 +25,7 @@ fn user_and_assistant_turns_become_messages() {
     ]);
 
     assert_eq!(
-        turns(
-            &parse_codex_session_checking_classification(tmp.path())
-                .unwrap()
-                .unwrap()
-        ),
+        turns(&parse_checked_session(tmp.path(), Source::Codex)),
         [
             (Role::User, "hello from codex"),
             (Role::Assistant, "hi back")
@@ -82,11 +42,7 @@ fn developer_turns_and_injected_instructions_are_not_messages() {
     ]);
 
     assert_eq!(
-        turns(
-            &parse_codex_session_checking_classification(tmp.path())
-                .unwrap()
-                .unwrap()
-        ),
+        turns(&parse_checked_session(tmp.path(), Source::Codex)),
         [(Role::User, "actual question")]
     );
 }
@@ -101,10 +57,7 @@ fn session_meta_sets_the_session_id_and_project() {
     )
     .unwrap();
 
-    let metadata = parse_codex_session_checking_classification(&path)
-        .unwrap()
-        .unwrap()
-        .metadata;
+    let metadata = parse_checked_session(&path, Source::Codex).metadata;
 
     assert_eq!(metadata.session_id, "019bccd3-8798-7e11-b1d1-c61959201d0b");
     assert_eq!(metadata.project, "/home/me/codex-proj");
@@ -118,14 +71,7 @@ fn a_session_without_turns_is_kept_with_no_messages() {
         r#"{"timestamp":"2026-01-17T16:40:00Z","type":"event_msg","payload":{}}"#,
     ]);
 
-    assert_eq!(
-        turns(
-            &parse_codex_session_checking_classification(tmp.path())
-                .unwrap()
-                .unwrap()
-        ),
-        []
-    );
+    assert_eq!(turns(&parse_checked_session(tmp.path(), Source::Codex)), []);
 }
 
 #[test]
@@ -175,94 +121,97 @@ fn a_name_without_a_valid_date_or_uuid_falls_back_to_the_session_id() {
 }
 
 #[test]
-fn known_automated_session_sources_mark_the_session_automated() {
+fn only_known_codex_sources_mark_a_session_automated() {
     let parent = "01234567-89ab-cdef-0123-456789abcdef";
-    assert!(only_session_meta_reads_as_automated(
-        json!({"source": {"subagent": "review"}})
-    ));
-    assert!(only_session_meta_reads_as_automated(
-        json!({"source": {"subagent": "compact"}})
-    ));
-    assert!(only_session_meta_reads_as_automated(
-        json!({"source": {"subagent": "memory_consolidation"}})
-    ));
-    assert!(only_session_meta_reads_as_automated(json!({
-        "source": {"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": 1}}}
-    })));
-    assert!(only_session_meta_reads_as_automated(
-        json!({"source": {"subagent": {"other": "guardian"}}})
-    ));
-    assert!(only_session_meta_reads_as_automated(
-        json!({"source": {"internal": "guardian"}})
-    ));
-    assert!(only_session_meta_reads_as_automated(
-        json!({"source": {"internal": "memory_consolidation"}})
-    ));
-    assert!(only_session_meta_reads_as_automated(
-        json!({"thread_source": "subagent"})
-    ));
-    assert!(only_session_meta_reads_as_automated(
-        json!({"thread_source": "guardian_review"})
-    ));
-    assert!(only_session_meta_reads_as_automated(
-        json!({"thread_source": "memory_consolidation"})
-    ));
-    assert!(only_session_meta_reads_as_automated(json!({
-        "thread_source": "future_feature",
-        "source": {"subagent": "review"}
-    })));
-    assert!(only_session_meta_reads_as_automated(json!({
-        "thread_source": "guardian_review",
-        "source": {"subagent": {"other": "future"}}
-    })));
+    for (source, expected) in [
+        (json!({"source": {"subagent": "review"}}), true),
+        (json!({"source": {"subagent": "compact"}}), true),
+        (
+            json!({"source": {"subagent": "memory_consolidation"}}),
+            true,
+        ),
+        (
+            json!({"source": {"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": 1}}}}),
+            true,
+        ),
+        (json!({"source": {"subagent": {"other": "guardian"}}}), true),
+        (json!({"source": {"internal": "guardian"}}), true),
+        (
+            json!({"source": {"internal": "memory_consolidation"}}),
+            true,
+        ),
+        (json!({"thread_source": "subagent"}), true),
+        (json!({"thread_source": "guardian_review"}), true),
+        (json!({"thread_source": "memory_consolidation"}), true),
+        (
+            json!({"thread_source": "future_feature", "source": {"subagent": "review"}}),
+            true,
+        ),
+        (
+            json!({"thread_source": "guardian_review", "source": {"subagent": {"other": "future"}}}),
+            true,
+        ),
+        (
+            json!({"source": "exec", "thread_source": "user", "originator": "guardian"}),
+            false,
+        ),
+        (
+            json!({"source": "vscode", "parent_thread_id": parent, "agent_nickname": "guardian"}),
+            false,
+        ),
+        (json!({"thread_source": "agent_created_thread"}), false),
+        (json!({"source": {"subagent": {"other": "unknown"}}}), false),
+        (json!({"source": {"subAgent": "review"}}), false),
+        (json!({"source": "subagent"}), false),
+        (json!({"source": {"subagent": "thread_spawn"}}), false),
+        (json!({"source": {"subagent": {"thread_spawn": {}}}}), false),
+        (
+            json!({"source": {"subagent": {"thread_spawn": {"parent_thread_id": parent}}}}),
+            false,
+        ),
+        (
+            json!({"source": {"subagent": {"thread_spawn": {"parent_thread_id": "bad", "depth": 1}}}}),
+            false,
+        ),
+        (
+            json!({"source": {"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": "1"}}}}),
+            false,
+        ),
+        (
+            json!({"source": {"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": 2_147_483_648_i64}}}}),
+            false,
+        ),
+        (
+            json!({"source": {"subagent": "review", "custom": "human"}}),
+            false,
+        ),
+        (json!({"source": {"internal": "future"}}), false),
+        (json!({}), false),
+    ] {
+        assert_eq!(codex_automated(&source), expected, "{source}");
+    }
 }
 
 #[test]
-fn unknown_or_malformed_session_sources_fail_open_as_human() {
-    let parent = "01234567-89ab-cdef-0123-456789abcdef";
-    assert!(!only_session_meta_reads_as_automated(json!({
-        "source": "exec", "thread_source": "user", "originator": "guardian"
-    })));
-    assert!(!only_session_meta_reads_as_automated(json!({
-        "source": "vscode", "parent_thread_id": parent, "agent_nickname": "guardian"
-    })));
-    assert!(!only_session_meta_reads_as_automated(
-        json!({"thread_source": "agent_created_thread"})
-    ));
-    assert!(!only_session_meta_reads_as_automated(
-        json!({"source": {"subagent": {"other": "unknown"}}})
-    ));
-    assert!(!only_session_meta_reads_as_automated(
-        json!({"source": {"subAgent": "review"}})
-    ));
-    assert!(!only_session_meta_reads_as_automated(
-        json!({"source": "subagent"})
-    ));
-    assert!(!only_session_meta_reads_as_automated(
-        json!({"source": {"subagent": "thread_spawn"}})
-    ));
-    assert!(!only_session_meta_reads_as_automated(
-        json!({"source": {"subagent": {"thread_spawn": {}}}})
-    ));
-    assert!(!only_session_meta_reads_as_automated(json!({
-        "source": {"subagent": {"thread_spawn": {"parent_thread_id": parent}}}
-    })));
-    assert!(!only_session_meta_reads_as_automated(json!({
-        "source": {"subagent": {"thread_spawn": {"parent_thread_id": "bad", "depth": 1}}}
-    })));
-    assert!(!only_session_meta_reads_as_automated(json!({
-        "source": {"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": "1"}}}
-    })));
-    assert!(!only_session_meta_reads_as_automated(json!({
-        "source": {"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": 2_147_483_648_i64}}}
-    })));
-    assert!(!only_session_meta_reads_as_automated(
-        json!({"source": {"subagent": "review", "custom": "human"}})
-    ));
-    assert!(!only_session_meta_reads_as_automated(
-        json!({"source": {"internal": "future"}})
-    ));
-    assert!(!only_session_meta_reads_as_automated(json!({})));
+fn conflicting_metadata_ids_stay_conflicted_even_after_an_id_matches_again() {
+    for (filename, ids, expected, conflict) in [
+        (
+            "rollout-test",
+            &["rollout-next", "fixed", "fixed"][..],
+            "fixed",
+            true,
+        ),
+        ("fixed", &["other", "fixed"], "fixed", true),
+        ("rollout-test", &["fixed", "fixed"], "fixed", false),
+    ] {
+        let mut log = CodexLog::new(filename.to_owned());
+        for id in ids {
+            log.observe(&json!({"type":"session_meta","payload":{"id":id,"thread_source":"guardian_review"}}));
+        }
+        assert_eq!(log.session_id, expected);
+        assert_eq!(log.origin.identity_conflict, conflict);
+        assert_eq!(log.origin.automated(), !conflict);
+    }
 }
 
 #[test]
@@ -272,9 +221,7 @@ fn provenance_words_inside_a_message_do_not_mark_the_session_automated() {
     ]);
 
     assert!(
-        !parse_codex_session_checking_classification(tmp.path())
-            .unwrap()
-            .unwrap()
+        !parse_checked_session(tmp.path(), Source::Codex)
             .origin
             .automated()
     );
@@ -295,9 +242,7 @@ fn only_response_items_carry_messages_and_only_session_metadata_sets_the_project
         r#"{"type":"response_item","payload":{"role":"assistant","content":"answer"}}"#,
     ]);
 
-    let parsed = parse_codex_session_checking_classification(tmp.path())
-        .unwrap()
-        .unwrap();
+    let parsed = parse_checked_session(tmp.path(), Source::Codex);
 
     assert_eq!(
         turns(&parsed),
@@ -333,12 +278,8 @@ fn plain_and_compressed(body: &str) -> (ParseResult, ParseResult) {
     fs::write(&plain, body).unwrap();
     fs::write(&compressed, zstd::encode_all(body.as_bytes(), 0).unwrap()).unwrap();
     (
-        parse_codex_session_checking_classification(&plain)
-            .unwrap()
-            .unwrap(),
-        parse_codex_session_checking_classification(&compressed)
-            .unwrap()
-            .unwrap(),
+        parse_checked_session(&plain, Source::Codex),
+        parse_checked_session(&compressed, Source::Codex),
     )
 }
 

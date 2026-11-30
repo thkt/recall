@@ -50,7 +50,24 @@ The agreed rules come from the Issue #379 Agreement section (user answers on 202
 
 ### Shape
 
-The record store lives in [src/model/probe_record.rs](../../src/model/probe_record.rs), and both loaders live in [src/model.rs](../../src/model.rs).
+The record store lives in [src/model/probe_record.rs](../../src/model/probe_record.rs). For search, index, rebuild and doctor, [the shared loader](../../src/model.rs) resolves the artifacts before choosing a probe path. Search may reuse a matching file identity under [DR 0021](0021-skip-the-artifact-sha-256-on-search-for-unchanged-files.md). The separate environment record determines whether search may skip the isolated probe.
+
+```mermaid
+flowchart TD
+    A{"Search with a reusable environment record<br/>and a locked running marker?"}
+    A -->|Yes| W["Check GPU, load, run parent self-check"]
+    A -->|No| C["Run isolated probe and load"]
+    W -->|All pass| M["Return model"]
+    W -->|Any fail| D["Return degraded reason"]
+    C -->|Probe or load fails| D
+    C -->|Loaded| R{"May record probe success?"}
+    R -->|No| M
+    R -->|Yes| S{"Parent self-check passes?"}
+    S -->|Yes| OK["Record success"] --> M
+    S -->|No| CLEAR["Clear trust for the next load"] --> M
+```
+
+On the skipped path, the running marker covers the GPU check, load and self-check. A normal return finishes it. A failed check clears the reusable probe record and any artifact record this call trusted. An abandoned marker disables future skips for that environment.
 
 Degraded reasons and notes on the skip path stay those of [DR 0001](0001-freeze-the-json-output-envelope-as-a-stable-consumer-contract.md). Reading the two sysctl values needs `libc::sysctlbyname`, so one function carries `#[allow(unsafe_code)]` with `SAFETY` comments under the crate's `unsafe_code = "deny"` lint, as the sqlite-vec registration in [src/db.rs](../../src/db.rs) does.
 
@@ -78,6 +95,7 @@ Degraded reasons and notes on the skip path stay those of [DR 0001](0001-freeze-
 
 ### Confirmation
 
+- Run `cargo nextest run --locked -E 'test(model::tests::) | test(model::artifact_record::tests::) | test(model::probe_record::tests::)'` to exercise probe routing, record invalidation and abandoned markers without a GPU. The loader tests check both the current return value and whether a later search must probe again.
 - Tests T-001 to T-015 named in Issue #379 run without a GPU. The loader tests (T-008 to T-015) replace only the GPU check, the model load and the probe child; the record store under test is real. T-014 and T-015 run search and doctor through the same functions that pick their loader in production (`run_search_in`, `run_doctor_in`), and an index test does the same through `index_embedder`, so a command switched to the other loader fails a test.
 - The public-model CI job accepts a probe timeout (`tests/gemma_cli.rs`), so it is not guaranteed to reach the skip path. A real-model check runs on Apple Silicon with `RUST_LOG=recall=debug`: of two searches, the second logs `isolated model probe skipped` and returns non-degraded results, and a following `recall doctor` and `recall index` each log `starting the isolated model probe`.
 - Each model stage logs `model stage finished` with `stage` and `elapsed_ms` at debug level (`artifact sha256`, `isolated probe`, `gpu check`, `model load`, `self-check embedding`, `query embedding`), so the per-stage times can be compared against main.

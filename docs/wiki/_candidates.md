@@ -8,25 +8,25 @@
 
 ## 単発
 
-- cargo machete で未使用 direct dependency を検出し、Cargo.lock 上のトランジティブ残存を確認して削除する — #176
-- CI 実行時間削減の定石: cargo install → taiki-e/install-action 化、clippy が strict superset のため cargo check step 削除、Format check を Test より前で fast-fail — #89
-- 仕様上発生しえない入力には guard / raise を足さず通す(不可能ケースを防御しない) — #196
-- PR 本文が直前 PR のコピーのまま提出される事故(タイトルと本文の不一致) — #275
-- /polish は未コミット diff 専用設計で、commit 済み PR には空振りする(pipeline を手動再現し Codex は `codex review --base main` 直接実行) — #293
-- /build の Code ステージが docs-only 判定で実装 edit を素通りさせ、成果物が未実装のまま停止する — #287
-- 決定論的に書けないテスト(時間制御を要する並行競合など)は書かず、判断根拠をソース側コメントに残す — #142
-- ドキュメントや issue タイトルにバージョン番号を固定せず「現行実装」等と書いて陳腐化を防ぐ — #109
-- /polish (Codex レビュー) は 2 回走らせる(1 回目の見落としが 2 回目で出ることがある) — #61
-- /build の Red ゲートが Rust の snake_case テスト名を計画のテスト名と照合できず、Green を飛ばして未実装のまま進む — #383
-- 検証は合成 fixture と scratch path で行い、本番索引と私的ログに触れない #389
-- 依存更新 PR は Cargo ファイルだけを変え、影響と残る警告を書く #385
-- リリース手順 #386
-- 並行競合のテストは固定 sleep に頼らず順序を固定する #389
-- コード移動だけの PR は、移動前後のトークン比較と `git diff --color-moved` で移動だけであることを示す #388
-- 本番コードを壊す変異を入れて、固定テストが検出できるかを確かめる #389
-- テスト専用のコードを別ファイルへ移すときは、先頭の `#![cfg(test)]` で coverage の対象から外す #388
+- 未使用の直接依存を整理するときは、`cargo machete` の指摘をソースで確かめる。直接依存から外しても、他の crate が使っていれば `Cargo.lock` には残る。#176
+- CI では `cargo fmt -- --check` をテストより先に実行する。nextest は `taiki-e/install-action` で導入し、型検査は全ターゲット・全機能に対する Clippy で行う。#89
+- PR 本文が実際の差分を説明しているか確かめる。#275 は後始末に失敗したときの警告を追加したが、本文は直前の #274 で導入した読み取り処理を説明していた。
+- 現行実装に文書を合わせる Issue では、特定のバージョンが対象の場合だけタイトルに版番号を入れる。#109 は文書を直す前に実装の版が進み、タイトルを変更した。
+- リファクタリング前に追加した回帰テストが狙った不具合を検出できるか、本番コードを一時的に変えて確かめる。#389
 
 ## 棄却
 
+- LCOV の分岐実行回数が負なら、検証せずに処理を続ける。#196
+  削除した Python フィルターでの判断。現在の [CI](../../.github/workflows/ci.yml) は LCOV を直接 `diff-cover` に渡す。
+- 実行順序を固定できない並行競合のテストは見送り、理由をコメントに残す。#142
+  #142 で見送ったのは SQLite の `busy_timeout` の時間制御を要するテスト。現在は[並行競合のテスト手順](deterministic-concurrency-tests.md)に沿って、別接続から書き込む順序を固定するテストがある。
+- コミット済みの変更では `/polish` のレビューを手動で再現する。#293
+- `/polish` を2回実行する。#61
+  どちらも当時の外部ツールの運用例。このリポジトリの[検証設定](../../.dotagents.json)に `/polish` やレビュー回数の指定はない。
+- `/build` が文書だけの変更と判定し、実装を飛ばした。#287
+- `/build` が計画のテスト名と Rust のテスト名を照合できず、実装を飛ばした。#383
+  どちらも当時の `/build` で起きた事例。このリポジトリにはその判定処理がなく、現在も同じ条件で起きるかは確認できない。
+- テスト専用のコードを別ファイルへ移すときは、先頭の `#![cfg(test)]` で coverage の対象から外す #388
+  現在の CI では cargo-llvm-cov が `tests.rs` や `*_tests.rs` をファイル名で集計から除く。
 - accepted の DR 本文を現行仕様で上書きせず、新しい判断は後続の DR で扱う #340 [research:session-provenance-classification.md](../research/session-provenance-classification.md) [research:issue-342-scope.md](../research/issue-342-scope.md) #388
   現行の履歴と合わないため落とした。#321 は DR-0011 の Chosen option を書き換え、#341 は DR-0006 の終了コード表に追記し、#383 は DR-0014 の本文を更新した。

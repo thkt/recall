@@ -8,7 +8,7 @@ decision-makers: thkt
 
 ## Context and Problem Statement
 
-Under `--json`, recall emits `SuccessEnvelope` (`data` / `degraded` / `notes`) to stdout and `ErrorEnvelope` (`error.code` / `message` / `next_step` / `candidates` / `retryable`) to stderr (envelope.rs). Agents parse these keys. The code decouples the wire schema from internal types via a `serde_json::json!` seam and keeps `SearchResult` / `SessionData` non-`Serialize`, but no document states that the envelope keys are a frozen public contract, nor that every string field reaching stdout must be control-char sanitized (`format_result` in src/commands/search.rs strips each field, as does the error-note path in `index_command_output` in src/commands/index.rs). A future contributor could break agent consumers by renaming a key or surfacing a raw field.
+Under `--json`, recall emits `SuccessEnvelope` (`data` / `degraded` / `notes`) to stdout and `ErrorEnvelope` (`error.code` / `message` / `next_step` / `candidates` / `retryable`) to stderr. The success schema lives in [envelope.rs](../../src/envelope.rs) and the error schema in [error.rs](../../src/error.rs). Agents parse these keys. The code decouples the wire schema from internal types via a `serde_json::json!` seam and keeps `SearchResult` / `SessionData` non-`Serialize`, but no document states that the envelope keys are a frozen public contract, nor that every string field reaching stdout must be control-char sanitized (`format_result` in src/commands/search.rs strips each field, as does the error-note path in `index_command_output` in src/commands/index.rs). A future contributor could break agent consumers by renaming a key or surfacing a raw field.
 
 ## Decision Drivers
 
@@ -33,7 +33,7 @@ Chosen option: "Freeze the envelope shape", because the envelope is the only sta
 
 ### Confirmation
 
-A golden/snapshot test asserts the `--json` key set for `search` / `index` / `status` / `doctor` (search/index/status assertions live in tests/cli_integration.rs; `doctor`'s `data` payload freezes the top keys `healthy` / `checks` and each check object's `name` / `ok` / `detail` / `remedy`, `render_doctor_report` in src/commands/doctor.rs). A grep check confirms `SearchResult` and `SessionData` carry no `derive(Serialize)`. Code review verifies every new string field in `format_result` and the `json!` payloads passes `ansi::strip_control_chars`.
+The [CLI integration tests](../../tests/cli_integration.rs) check the JSON key sets for `search`, `index`, `status`, and `doctor`. For `doctor`, the data keys are `healthy`, `checks`, `repaired`, `model_recovered`, and `model_recovery_retryable`. Each check has `name`, `ok`, `detail`, and `remedy`. See [the doctor report](../../src/commands/doctor/report.rs). A grep check confirms `SearchResult` and `SessionData` carry no `derive(Serialize)`. Code review checks new text fields in `format_result`. The JSON envelope strips control characters from string values during serialization.
 
 ## More Information
 
@@ -45,10 +45,7 @@ ADR-0060 governs the shared envelope pattern across the tool family; this ADR re
 
 This freeze fixed the envelope KEY `degraded`, not the conditions that set it. The trigger is recorded here so a future contributor does not "reconcile" an intentional cross-command divergence into a bug.
 
-For `search`, `degraded:true` means semantic (vector) coverage was lost relative to a fully-loaded run; the search still returns its FTS-only results rather than failing. Two sources feed it, and they co-vary with the same boolean so the bool and the notes never disagree:
-
-- Load-time: the embedder could not load (model-less or a probe/backend failure), derived by `search_degraded_state` in src/commands/search.rs. A caller-disabled model is intentional and stays non-degraded.
-- Runtime: a loaded embedder's `embed_query` / `vec_search` fails at query time (e.g. memory pressure) and is swallowed to FTS-only, carried by `SearchOutcome::vec_degraded` (search.rs:39-57, 676-683). It is the runtime counterpart to the load-time path.
+For `search`, [the search command](../../src/commands/search.rs) sets `degraded` when model loading reports lost semantic coverage, the vector query fails at runtime, or some results may be missing. The search can still return the available matches. An informational note about excluding automated sessions leaves `degraded` unchanged.
 
 The no-model state is reported on two different axes by design, and this asymmetry is intentional, not a contract violation:
 
@@ -57,7 +54,7 @@ The no-model state is reported on two different axes by design, and this asymmet
 
 A contributor who tries to make all three commands agree on `degraded` for the no-model case would either wrongly mark `doctor`/`status` unhealthy or wrongly hide search's lost-coverage signal. The divergence is the contract.
 
-A stale snapshot is the one trigger every read command shares. When the index is opened immutable from a read-only directory while a nonempty write-ahead log sits beside it, `search`, `status`, `doctor` and `show` set `degraded:true` and carry the note from `db::stale_wal_note`. A `show` that fails on such a snapshot exits with a data error carrying the same note instead, since the missing session, chunk or schema may sit in the unread log (#400).
+A stale snapshot is the one trigger every read command shares. When the index is opened immutable from a read-only directory while a nonempty write-ahead log sits beside it, `search`, `status`, `doctor` and `show` set `degraded:true` and carry the note from `OpenTier::stale_wal_note`. A `show` that fails on such a snapshot exits with a data error carrying the same note instead, since the missing session, chunk or schema may sit in the unread log (#400).
 
 ### Index parsing diagnostics
 

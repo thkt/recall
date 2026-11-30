@@ -1,7 +1,6 @@
-use super::probe_record::{host_state_dir, write_atomically};
-use super::{DegradedReason, ModelSpec, digest_hex};
+use super::record::{record_key, write_atomically};
+use super::{DegradedReason, ModelSpec};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, ErrorKind},
@@ -66,42 +65,23 @@ fn current_identities(root: &Path) -> Option<[FileIdentity; 2]> {
     }
 }
 
-pub(crate) struct ArtifactRecords {
-    dir: PathBuf,
-}
-
-impl ArtifactRecords {
-    pub(crate) fn new(dir: PathBuf) -> Self {
-        Self { dir }
-    }
-
-    pub(super) fn host() -> Option<Self> {
-        host_state_dir("verified-artifacts").map(Self::new)
-    }
-
-    fn record(&self, root: &Path, spec: &ModelSpec) -> ArtifactRecord {
-        let mut hash = Sha256::new();
-        let mut field = |bytes: &[u8]| {
-            hash.update(bytes.len().to_le_bytes());
-            hash.update(bytes);
-        };
-        field(b"recall-artifact-record-v1");
-        field(root.as_os_str().as_encoded_bytes());
-        field(spec.model_sha256.as_bytes());
-        field(spec.tokenizer_sha256.as_bytes());
-        ArtifactRecord {
-            path: self
-                .dir
-                .join(format!("{}.json", digest_hex(&hash.finalize()))),
-        }
-    }
-}
-
 pub(crate) struct ArtifactRecord {
     path: PathBuf,
 }
 
 impl ArtifactRecord {
+    fn for_model(dir: &Path, root: &Path, spec: &ModelSpec) -> Self {
+        let key = record_key([
+            b"recall-artifact-record-v1".as_slice(),
+            root.as_os_str().as_encoded_bytes(),
+            spec.model_sha256.as_bytes(),
+            spec.tokenizer_sha256.as_bytes(),
+        ]);
+        Self {
+            path: dir.join(format!("{key}.json")),
+        }
+    }
+
     fn vouches_for(&self, identities: &[FileIdentity; 2]) -> bool {
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
@@ -145,10 +125,10 @@ pub(crate) fn resolve_artifacts(
     check: ArtifactCheck,
     root: &Path,
     spec: &ModelSpec,
-    records: Option<&ArtifactRecords>,
+    record_dir: Option<&Path>,
     hash: impl FnOnce() -> anyhow::Result<Option<PathBuf>>,
 ) -> Result<ResolvedArtifacts, DegradedReason> {
-    let record = records.map(|records| records.record(root, spec));
+    let record = record_dir.map(|dir| ArtifactRecord::for_model(dir, root, spec));
     let before = record
         .as_ref()
         .filter(|_| check != ArtifactCheck::HashOnly)
