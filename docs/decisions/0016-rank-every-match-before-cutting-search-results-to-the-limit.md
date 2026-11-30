@@ -100,7 +100,7 @@ No test covers the 4096 ceiling; the compile-time assertion on `VEC_CANDIDATE_CO
 - Issue: #416. The cause was found in review of #414, whose tie-order change (b2aa6b1) was reverted because it did not fix near-ties and made recency count twice in hybrid search
 - DR 0009: the recency blend, its sign invariant, and the `recency_decay` bound that `MAX_RECENCY_FACTOR` relies on. This record does not change that invariant and adds where the cut sits relative to the blend
 - DR 0009 names `score_and_sort`, which is now `rank_sessions`. The keyword-only path now orders ties only in `rank_sessions`. So `sessions_that_match_equally_at_the_same_time_are_listed_in_session_id_order` fails if that tie-break is reversed, but not if the SQL tie-break in `build_keyword_session_query` is. The SQL order still sets each session's keyword position in hybrid search, and `a_text_match_and_a_vector_match_that_fuse_equally_are_listed_in_session_id_order` fails if it is reversed
-- `docs/wiki/fts-vec-two-leg-symmetry.md`: a change to candidate selection applies to both legs. Its fourth step now states this record's rule for both legs
+- `docs/wiki/fts-vec-two-leg-symmetry.md`: a change to candidate selection applies to both legs. The guide explains the separate candidate limits
 
 ### Reassessment Triggers
 

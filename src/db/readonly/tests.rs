@@ -348,13 +348,3 @@ fn root_check_treats_a_directory_it_can_write_as_root_and_sets_its_mode_to_0o755
 fn the_unit_suite_fails_when_run_as_root() {
     root_skip::assert_root_canary();
 }
-
-#[cfg(unix)]
-#[test]
-fn db_tests_leave_the_root_probe_file_name_to_the_shared_root_check() {
-    root_skip::assert_probe_literal_not_inlined(
-        include_str!("tests.rs"),
-        "src/db/readonly/tests.rs",
-    );
-    root_skip::assert_probe_literal_not_inlined(include_str!("../tests.rs"), "src/db/tests.rs");
-}

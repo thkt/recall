@@ -194,7 +194,7 @@ fn public_model_cli_contract() {
 
 #[test]
 #[ignore = "requires explicitly staged pinned public artifacts; runs under CI coverage"]
-fn public_model_cli_contract_reaches_a_session_that_shares_no_word_with_the_query() {
+fn public_model_cli_contract_no_shared_word_ranks_target_first_if_index_is_healthy_else_empty() {
     let model =
         env::var_os("RECALL_GEMMA_TEST_ARTIFACT_DIR").expect("explicit public model directory");
     let dir = TempDir::new().unwrap();

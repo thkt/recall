@@ -1177,7 +1177,7 @@ fn a_session_chunked_to_nothing_is_not_chunked_again_after_a_reopen_until_its_lo
             stats.messages_read
         ),
         (0, 0, 0),
-        "performance guard (docs/audit/2026-09-20-chunk-index.md): a session already chunked to nothing costs no FTS scan, no body batch and no message read"
+        "a session already chunked to nothing costs no FTS scan, no body batch and no message read"
     );
     assert_eq!(
         stable_lines(&lines.borrow()),
@@ -1696,7 +1696,7 @@ fn chunk_batches_limit_session_count_and_source_bytes() {
     assert_eq!(
         chunk_batch_len(&vec![one_byte.clone(); 65]),
         64,
-        "performance guard (docs/audit/2026-09-20-chunk-index.md): a body batch holds at most 64 sessions"
+        "a body batch holds at most 64 sessions"
     );
     assert_eq!(
         chunk_batch_len(&[four_mib.clone(), four_mib, one_byte.clone()]),
@@ -1808,7 +1808,7 @@ fn chunk_batches_of_65_interleaved_sessions_preserve_order_and_search_ranges() {
             usize::div_ceil(sessions, sessions_per_body_batch),
             sessions * turns_per_session
         ),
-        "performance guard (docs/audit/2026-09-20-chunk-index.md): one FTS scan stages every pending message, the sessions cross the 64-session limit into two body batches, and each message is fetched once"
+        "one FTS scan stages every pending message, the sessions cross the 64-session limit into two body batches, and each message is fetched once"
     );
     // why-not: whole plan rows, because index names and the FTS5 index string change with the SQLite version and schema
     conn.execute_batch(CREATE_CHUNK_MESSAGE_ROWS).unwrap();
@@ -1820,7 +1820,7 @@ fn chunk_batches_of_65_interleaved_sessions_preserve_order_and_search_ranges() {
     );
     assert!(
         stage[0].starts_with("SCAN m VIRTUAL TABLE "),
-        "performance guard (docs/audit/2026-09-20-chunk-index.md): FTS is the single outer scan: {stage:?}"
+        "FTS is the single outer scan: {stage:?}"
     );
     assert!(
         stage[1].starts_with("SEARCH s ")

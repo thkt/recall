@@ -23,15 +23,3 @@ scenes: ["issue-create", "implement", "pr-create"]
 
 - `src/native/real_tests.rs` の `real_model_bit_dump_for_build_parity`（`RECALL_GEMMA_TEST_ARTIFACT_DIR` と `RECALL_GEMMA_TEST_BITS_OUT` で入出力を明示する）
 - `tests/support/root_skip.rs` の `assert_root_canary`（`tempfile::TempDir` 上で権限を作る）
-
-## 根拠
-
-- #389 合成 fixture と検証用の `HOME`、`RECALL_DB` で変更前後の CLI 出力を比較した
-- #340 / #341 / #342 公開するのは合成 fixture だけで、私的本文・実 ID・ログ・DB・集計・実行記録は公開しないと明記した。#340 は例に架空の ID を使った
-- #319 / #320 / #321 / #324 / #325 / #326 / #327 私的ログ本文の公開と fixture への複製を禁じた
-- #339 分類の検証を合成 fixture で行った
-- #352 本番索引の移行、インストール済み CLI の切替、release の公開を実施していないと明記した
-- #354 / #355 すべての検証が独立 fixture と明示した scratch path を使い、本番索引とインストール済みバイナリを変えないと書いた
-- #358 実データの index 操作とリリース・Homebrew 更新を実施していないと明記した
-- [research:session-provenance-classification.md](../research/session-provenance-classification.md) ローカル観測の集計を一般的な精度の保証にしない
-- [research:issue-342-scope.md](../research/issue-342-scope.md) 合成データのみで再現した

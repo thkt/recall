@@ -65,33 +65,7 @@ flowchart TD
 
 同じ本文のチャンクが複数あれば、ベクトルがあるものを優先し、その中で ID の小さいものを選ぶ。照合後は新しい本文の行番号を記録する。推論中にチャンクが置き換わった場合は古い結果を保存しない。別のバッチで保存済みのベクトルは次回も使える。
 
-## 契約の検証
-
-以下は一時ディレクトリに合成ログと SQLite 索引を作るテストである。実行後の DB 行、ベクトルのバイト列、CLI の JSON を検査する。`files_updated` は処理中にも増える。`files_updated_committed` が増えるのは全文検索用のトランザクションが確定した後である。
-
-```sh
-cargo nextest run --locked --test-threads 3 -E 'test(indexer::) | test(commands::index::) | test(embedder::)'
-```
-
-| 確認する契約 | テスト名を絞る語句 |
-| --- | --- |
-| ルート不在での保持、削除を確認した場合の後始末 | `rebuild_with_every_root_missing`、`rebuild_removes_the_session` |
-| 同じ ID の別ログ、モデル復帰後の引き継ぎ | `log_reusing_` |
-| 同じ本文のチャンクを切り詰めたときのベクトル選択 | `truncating_to_a_duplicated_turn` |
-| 解析途中の追記、読み取り失敗からの再開 | `append_around_parsing`、`read_failure_retains_body` |
-| 失敗時のロールバック、再実行、世代が変わった場合の保存 | `failed_fts_transaction`、`reconciliation_rollback`、`interrupted_inference` |
-
-実モデルで追記・中断・再開を検証するには [measure-index.py](../scripts/measure-index.py) を使う。合成ログの条件、コマンド、カウンターの定義は[索引処理の計測](index-observability.md)にある。
-
-## 更新前後で照合するもの
-
-| 入力の変化 | 索引更新テストが DB で確かめること | 対応するテスト名の一部 |
-| --- | --- | --- |
-| 本文を読む直前、読み終えた直後、コミット直前のいずれかで追記 | 最初に読めた本文を保存する。次回は追記まで取り込み、その次は読み直さない | `append_around_parsing` |
-| 会話を追記、切り詰め、部分的に書き換え | 残すチャンクの ID・世代・ベクトルのバイト列を更新前と照合し、新しい本文の行番号と推論件数も調べる。更新後の本文とベクトルは同じログから再構築した結果と一致する | `appending_a_turn`、`truncating_a_log`、`replacing_the_opening_turns` |
-| 表示名が同じ複数のパスでエラーが起き、一部だけ解消 | 実行結果と DB の診断がファイル単位で一致する。DB を開き直しても、もう一方の診断は残る | `colliding_display_paths` |
-
-埋め込みから終了までの分岐は `index` コマンドのテストで確かめる。
+## 埋め込み後の圧縮
 
 ```mermaid
 flowchart TD
@@ -108,17 +82,4 @@ flowchart TD
     compact -->|失敗| warn["索引を保持し、警告を出して正常終了"]
 ```
 
-`index_whose_embedding_batch_fails` は失敗直後と再実行後の JSON、DB にあるベクトルの件数を照合する。圧縮の境界は `committed_file_count_and_rebuild_control_compaction` で確かめる。増分更新の 499 件と 500 件、再構築の 1 件について、進捗表示と SQLite の空きページ数を照合する。圧縮した場合は WAL のサイズも調べる。
-
-### 不具合を入れて検出を確かめる手順
-
-作業ツリーを一時ディレクトリにコピーし、下表の変更を一つずつ加える。各行の語句を使い、`cargo nextest run --locked -E 'test(語句)'` で該当テストの失敗を確かめる。変更を戻してから次の行を試す。
-
-| 一時コピーに加える変更 | 失敗するテストを絞る語句 |
-| --- | --- |
-| 同じ本文のチャンクが複数あるとき、ベクトルがない方を優先する | `truncating_to_a_duplicated_turn` |
-| 読めないファイルの診断を初めて保存するときに `read_error` を 0 にする | `colliding_display_paths` |
-| 推論に失敗したときも JSON の `failed_count` を 0 にする | `index_whose_embedding_batch_fails_reports` |
-| 増分更新で DB を圧縮する条件を 500 件以上から 501 件以上に変える | `committed_file_count_and_rebuild_control_compaction` |
-
-しきい値を 501 件に変えると、同じテストの 499 件の検証は通り、500 件の検証で失敗する。
+処理件数、時間、途中で終了した場合の読み方は[索引の観測値](index-observability.md)を参照。更新結果は[索引のテスト](../src/indexer/tests.rs)と[コマンドのテスト](../src/commands/index/tests.rs)で確かめられる。

@@ -16,6 +16,8 @@ use crate::runtime::info as cli_info;
 mod report;
 use report::{CheckStatus, DoctorCheck, render_doctor_report};
 
+pub(crate) const FIX_ORPHAN_EMBEDDINGS: &str = "recall doctor --fix";
+pub(crate) const FIX_ORPHAN_CHUNKS: &str = "recall rebuild";
 const CORRUPT_DB_REMEDY: &str = "remove the database file and run `recall index`";
 const MODEL_INDEX_REMEDY: &str =
     "select the matching --model-manifest and index, or build this model in a separate --db-path";
@@ -57,13 +59,13 @@ fn db_checks(conn: &Connection) -> Vec<DoctorCheck> {
         ),
         (
             "orphan_embeddings",
-            db_check(embeddings, "recall doctor --fix", |n| {
+            db_check(embeddings, FIX_ORPHAN_EMBEDDINGS, |n| {
                 (n != 0).then(|| format!("{n} embedding(s) reference a missing chunk"))
             }),
         ),
         (
             "orphan_chunks",
-            db_check(chunks, "recall rebuild", |n| {
+            db_check(chunks, FIX_ORPHAN_CHUNKS, |n| {
                 (n != 0).then(|| format!("{n} chunk(s) reference a missing session"))
             }),
         ),

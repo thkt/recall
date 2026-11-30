@@ -33,7 +33,7 @@ Chosen option: "Freeze the envelope shape", because the envelope is the only sta
 
 ### Confirmation
 
-The [CLI integration tests](../../tests/cli_integration.rs) check the JSON key sets for `search`, `index`, `status`, and `doctor`. For `doctor`, the data keys are `healthy`, `checks`, `repaired`, `model_recovered`, and `model_recovery_retryable`. Each check has `name`, `ok`, `detail`, and `remedy`. See [the doctor report](../../src/commands/doctor/report.rs). A grep check confirms `SearchResult` and `SessionData` carry no `derive(Serialize)`. Code review checks new text fields in `format_result`. The JSON envelope strips control characters from string values during serialization.
+The [CLI integration tests](../../tests/cli_integration.rs) check the JSON key sets for `search`, `index`, `status`, and `doctor`. For `doctor`, the data keys are `healthy`, `checks`, `repaired`, `model_recovered`, and `model_recovery_retryable`. Each check has `name`, `ok`, `detail`, and `remedy`. See [the doctor report](../../src/commands/doctor/report.rs). Code review checks new text fields in `format_result`. The JSON envelope strips control characters from string values during serialization.
 
 ## More Information
 

@@ -26,13 +26,3 @@ scenes: ["plan", "pr-create"]
 受け入れ条件と CI ログを照合する。たとえば GPU probe の成功が条件でログが `timeout` なら、Apple Silicon ホストで同じ操作を実行し、終了コードと縮退の有無を PR に記録する。
 ビルド間で埋め込みがビット単位で一致するかを調べるときは[比較用テスト](../../src/native/real_tests.rs)を使う。特定の実機での速度を評価するときは、モデル、ハードウェア、計測条件と結果を併記する。
 サンドボックスで製品ビルドが止まった場合は、代替ビルドで確認できた範囲と、ホストで追加確認する項目を分けて記録する。
-
-## 過去の検証例
-
-- #352 GitHub の仮想 GPU で子 probe が 30 秒でタイムアウトし、GPU probe の成功とは扱わなかった
-- #355 CI は許可された download-probe タイムアウトの経路を通っただけだった
-- #379 / #380 公開モデルの CI ジョブがタイムアウトを合格扱いするため skip 経路に届かないとして、Manual verification を手で実行した
-- #381 / #383 実モデルの比較と計測を Manual verification として PR に記載した
-- #319〜#327 調査時に Metal Toolchain がなく（`cannot execute tool 'metal'`）製品テストをビルドできなかったと記録した（当時の MLX 依存）
-- [research:session-provenance-classification.md](../research/session-provenance-classification.md) サンドボックスで CMake の mlx.git 取得が DNS 制約で止まり、MLX を外した一時 crate の確認は製品の検証に数えなかった
-- [research:issue-342-scope.md](../research/issue-342-scope.md) 同じ制約と、ホストの full check への引き継ぎ

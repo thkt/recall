@@ -289,7 +289,7 @@ fn render_results(results: &[search::SearchResult]) -> String {
     })
 }
 
-fn inspect_hint(session_id: &str, chunk_id: Option<i64>) -> String {
+pub(crate) fn inspect_hint(session_id: &str, chunk_id: Option<i64>) -> String {
     match chunk_id {
         Some(id) => format!("recall show {session_id} --chunk {id} --window 3"),
         None => format!("recall show {session_id}"),
