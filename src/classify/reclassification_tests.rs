@@ -170,23 +170,41 @@ fn a_missing_messages_table_adds_rebuild_guidance_only_for_dry_run() {
 }
 
 #[test]
-fn an_insert_after_an_empty_snapshot_is_included_on_retry() {
-    let (_root, mut conn, other) = fixture();
+fn classification_retries_an_empty_snapshot_then_a_first_turn_changed_during_read() {
+    let (root, mut conn, other) = fixture();
     conn.execute("DELETE FROM sessions", []).unwrap();
+    let log = root.path().join("new.jsonl");
+    fs::write(
+        &log,
+        r#"{"type":"user","message":{"content":"human question"}}"#,
+    )
+    .unwrap();
     let mut snapshots = 0;
-    let outcomes = reclassify_sessions_observed(&mut conn, false, false, read_classification_origin, |phase| {
-        if matches!(phase, ClassifyPhase::Snapshot) {
-            snapshots += 1;
-            if snapshots == 1 {
-                other.execute("INSERT INTO sessions(session_id, source, file_path) VALUES ('new', 'claude', '/missing')", []).unwrap();
+    let mut reads = 0;
+    let outcomes = reclassify_sessions_observed(&mut conn, false, false,
+        |file, path, source, id| {
+            reads += 1;
+            if reads == 1 {
+                other.execute("UPDATE messages SET text = '<command-message>run</command-message>' WHERE session_id = 'new'", []).unwrap();
             }
-        }
-    }).unwrap();
-    assert_eq!(snapshots, 2);
-    assert_eq!(outcomes.len(), 1);
+            read_classification_origin(file, path, source, id)
+        },
+        |phase| {
+            if matches!(phase, ClassifyPhase::Snapshot) {
+                snapshots += 1;
+                if snapshots == 1 {
+                    other.execute("INSERT INTO sessions(session_id, source, file_path) VALUES ('new', 'claude', ?1), ('missing', 'claude', '/missing')", [log.to_str().unwrap()]).unwrap();
+                    other.execute("INSERT INTO messages(session_id, role, text) VALUES ('new', 'user', 'human question')", []).unwrap();
+                }
+            }
+        }).unwrap();
+    assert_eq!((snapshots, reads, outcomes.len()), (3, 2, 2));
     assert_eq!(
         labels(&conn),
-        [("new".to_owned(), Some("interactive".to_owned()))]
+        [
+            ("missing".to_owned(), Some("interactive".to_owned())),
+            ("new".to_owned(), Some("automated".to_owned())),
+        ]
     );
 }
 

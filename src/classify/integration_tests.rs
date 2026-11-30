@@ -5,10 +5,7 @@ use std::path::Path;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use super::{
-    open_classification_file, read_classification_origin, reclassify_sessions,
-    reclassify_sessions_observed,
-};
+use super::{open_classification_file, read_classification_origin, reclassify_sessions};
 use crate::commands::classify::run_classify;
 use crate::db::{CHUNK_ROWS, Refusal, collect_strings, setup_test_db};
 use crate::embedder::{MockEmbedder, embed_pending};
@@ -484,42 +481,4 @@ fn reclassification_retains_unverifiable_labels_and_falls_back_only_for_null_row
         )
         .unwrap();
     assert_eq!(label, "interactive");
-}
-
-#[test]
-fn reclassification_retries_after_a_writer_commits_during_source_read() {
-    use crate::db::open_db;
-    use std::time::Duration;
-
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("index.db");
-    let mut conn = open_db(&path).unwrap();
-    let log = root.path().join("s.jsonl");
-    fs::write(&log, r#"{"type":"user","message":{"content":"question"}}"#).unwrap();
-    conn.execute(
-        "INSERT INTO sessions (session_id, source, file_path) VALUES ('s', 'claude', ?1)",
-        [log.to_str().unwrap()],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO messages (session_id, role, text) VALUES ('s', 'user', 'human question')",
-        [],
-    )
-    .unwrap();
-    let other = open_db(&path).unwrap();
-    other.busy_timeout(Duration::ZERO).unwrap();
-    let mut reads = 0;
-    let outcomes = reclassify_sessions_observed(&mut conn, true, false, |_, _, _, _| {
-        reads += 1;
-        if reads == 1 {
-            other.execute("UPDATE messages SET text = '<command-message>run</command-message>' WHERE session_id = 's'", []).unwrap();
-        }
-        Ok(false)
-    }, |_| {}).unwrap();
-    assert_eq!(reads, 2);
-    assert_eq!(outcomes.len(), 1);
-    assert_eq!(
-        collect_strings(&conn, "SELECT session_type FROM sessions"),
-        ["automated"]
-    );
 }
