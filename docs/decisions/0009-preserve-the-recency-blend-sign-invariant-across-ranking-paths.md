@@ -6,6 +6,8 @@ decision-makers: thkt
 
 # Preserve the Recency-Blend Sign Invariant Across Ranking Paths
 
+The current implementation applies the recency factor in `Ranking::apply_recency`. Exact ties within either input now share a mean position under DR 0018. See the [current search contracts](../search-routing.md).
+
 ## Context and Problem Statement
 
 recall blends a recency component into ranking scores so that a newer session sorts ahead of an equally relevant older one. The blend is applied in two separate code paths whose base scores have opposite sign conventions, and both call the same decay function. The FTS-only path multiplies a negative bm25 rank: `let blended_rank = rank * (1.0 + RECENCY_BOOST_WEIGHT * recency_boost)` (search.rs:344), then sorts ascending (search.rs:348), so amplifying a negative rank's magnitude moves a newer session earlier. The hybrid/vector path multiplies a positive RRF score: `*score *= 1.0 + weight * boost` (hybrid.rs:33), then sorts descending (hybrid.rs:35), so amplifying a positive score moves a newer session earlier. Both call `hybrid::recency_decay` (search.rs:343, hybrid.rs:32), which returns 1.0 at age 0, decaying toward 0.0 and never negative, with `None` timestamp mapping to 0.0 (hybrid.rs:11-19).

@@ -5,10 +5,13 @@ use anyhow::Result;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use tracing::{debug, info};
 
+use super::ReuseStats;
 use super::chunk_state::{self, chunks_pending};
 use crate::chunker;
+use crate::db::ChunkRemoval;
 use crate::index_observer::Observer;
 use crate::parser::{Message, Role};
+use std::time::Instant;
 
 #[derive(Default)]
 pub(crate) struct ChunkStats {
@@ -103,11 +106,15 @@ pub(super) fn index_chunks_observed(
         stats.message_batches += 1;
         for (session_id, timestamp, _) in batch {
             let body = messages.remove(session_id).unwrap_or_default();
-            let chunks = chunker::chunk_messages(session_id, &body, *timestamp);
+            let chunks = chunker::chunk_messages(&body);
             if chunks.is_empty() {
                 empty += 1;
             }
-            store_session_chunks(&tx, session_id, &chunks, &mut stats)?;
+            for chunk in &chunks {
+                insert_chunk(&tx, session_id, *timestamp, chunk)?;
+            }
+            stats.chunks_created += chunks.len();
+            chunk_state::record_chunked(&tx, session_id)?;
             stats.sessions_chunked += 1;
             stage.progress(stats.sessions_chunked, total);
         }
@@ -175,25 +182,68 @@ fn read_chunk_batch(
     Ok(messages)
 }
 
-fn store_session_chunks(
+fn insert_chunk(
     tx: &Transaction,
     session_id: &str,
-    chunks: &[chunker::QAChunk],
-    stats: &mut ChunkStats,
+    timestamp: Option<i64>,
+    chunk: &chunker::QAChunk,
 ) -> Result<()> {
-    for chunk in chunks {
-        tx.execute(
-            "INSERT INTO qa_chunks (session_id, content, timestamp, src_rowid_lo, src_rowid_hi)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![
-                chunk.session_id,
-                chunk.content,
-                chunk.timestamp,
-                chunk.src_rowid_lo,
-                chunk.src_rowid_hi
-            ],
+    tx.prepare_cached(
+        "INSERT INTO qa_chunks (session_id, content, timestamp, src_rowid_lo, src_rowid_hi)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?
+    .execute(rusqlite::params![
+        session_id,
+        chunk.content,
+        timestamp,
+        chunk.src_rowid_lo,
+        chunk.src_rowid_hi
+    ])?;
+    Ok(())
+}
+
+pub(super) fn reconcile_chunks(
+    tx: &Transaction,
+    session_id: &str,
+    messages: &[(i64, Message)],
+    timestamp: Option<i64>,
+    known_unembedded: bool,
+) -> Result<ReuseStats> {
+    let start = Instant::now();
+    // pop() takes an embedded duplicate first, then the lowest id in the same group.
+    let mut stored = HashMap::<String, Vec<(i64, bool)>>::new();
+    {
+        let mut stmt = tx.prepare_cached(
+            "SELECT content, id, vec_rowid_lo IS NOT NULL FROM qa_chunks WHERE session_id = ? ORDER BY id DESC",
         )?;
-        stats.chunks_created += 1;
+        let mut rows = stmt.query([session_id])?;
+        while let Some(row) = rows.next()? {
+            let embedded = !known_unembedded && row.get(2)?;
+            stored
+                .entry(row.get(0)?)
+                .or_default()
+                .push((row.get(1)?, embedded));
+        }
     }
-    chunk_state::record_chunked(tx, session_id)
+    for copies in stored.values_mut() {
+        copies.sort_by_key(|&(_, embedded)| embedded);
+    }
+    let mut stats = ReuseStats::default();
+    for chunk in chunker::chunk_messages(messages) {
+        if let Some((id, embedded)) = stored.get_mut(&chunk.content).and_then(Vec::pop) {
+            tx.prepare_cached("UPDATE qa_chunks SET timestamp = ?1, src_rowid_lo = ?2, src_rowid_hi = ?3 WHERE id = ?4")?.execute(
+                rusqlite::params![timestamp, chunk.src_rowid_lo, chunk.src_rowid_hi, id])?;
+            stats.matched += 1;
+            stats.embedded += usize::from(embedded);
+        } else {
+            insert_chunk(tx, session_id, timestamp, &chunk)?;
+            stats.created += 1;
+        }
+    }
+    stats.removed =
+        ChunkRemoval::Unmatched(stored.into_values().flatten().collect()).execute(tx)?;
+
+    chunk_state::record_chunked(tx, session_id)?;
+    stats.seconds = start.elapsed().as_secs_f64();
+    Ok(stats)
 }

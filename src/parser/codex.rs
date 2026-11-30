@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::Result;
 use serde_json::Value;
 
-use super::provenance::{CodexOrigin, codex_automated};
+use super::{SessionOrigin, is_uuid};
 use crate::date::days_from_civil;
 
 use super::{
@@ -18,49 +18,102 @@ const CODEX_SKIP_MARKERS: &[&str] = &[
     "# AGENTS.md instructions",
 ];
 
-pub(super) enum CodexEntry<'a> {
-    Metadata {
-        id: Option<&'a str>,
-        cwd: Option<&'a str>,
-        automated: bool,
-    },
-    Message {
-        role: Role,
-        content: Option<&'a Value>,
-    },
-    Ignored,
+fn codex_automated(payload: &Value) -> bool {
+    if matches!(
+        payload.get("thread_source").and_then(Value::as_str),
+        Some("subagent" | "guardian_review" | "memory_consolidation")
+    ) {
+        return true;
+    }
+    let Some(source) = payload.get("source").and_then(Value::as_object) else {
+        return false;
+    };
+    if source.len() != 1 {
+        return false;
+    }
+    if matches!(
+        source.get("internal").and_then(Value::as_str),
+        Some("guardian" | "memory_consolidation")
+    ) {
+        return true;
+    }
+    match source.get("subagent") {
+        Some(Value::String(kind)) => {
+            matches!(kind.as_str(), "review" | "compact" | "memory_consolidation")
+        }
+        Some(Value::Object(kind)) if kind.len() == 1 => {
+            if kind.get("other").and_then(Value::as_str) == Some("guardian") {
+                return true;
+            }
+            let Some(spawn) = kind.get("thread_spawn").and_then(Value::as_object) else {
+                return false;
+            };
+            spawn
+                .get("parent_thread_id")
+                .and_then(Value::as_str)
+                .is_some_and(is_uuid)
+                && spawn
+                    .get("depth")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|n| i32::try_from(n).is_ok())
+        }
+        _ => false,
+    }
 }
 
-impl<'a> CodexEntry<'a> {
-    pub(super) fn from_json(entry: &'a Value) -> Self {
-        let entry_type = entry.get("type").and_then(Value::as_str).unwrap_or("");
-        let payload = entry.get("payload").unwrap_or(&Value::Null);
-        match entry_type {
-            "session_meta" => Self::Metadata {
-                id: payload
+pub(super) enum CodexEntry<'a> {
+    Metadata(Option<&'a str>),
+    Message(Role, Option<&'a Value>),
+}
+
+pub(super) struct CodexLog {
+    pub(super) session_id: String,
+    pub(super) origin: SessionOrigin,
+    saw_metadata_id: bool,
+}
+
+impl CodexLog {
+    pub(super) fn new(session_id: String) -> Self {
+        Self {
+            session_id,
+            origin: SessionOrigin::default(),
+            saw_metadata_id: false,
+        }
+    }
+
+    pub(super) fn observe<'a>(&mut self, entry: &'a Value) -> Option<CodexEntry<'a>> {
+        let payload = entry.get("payload")?;
+        match entry.get("type")?.as_str()? {
+            "session_meta" => {
+                if let Some(id) = payload
                     .get("id")
                     .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty()),
-                cwd: payload
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .filter(|cwd| !cwd.is_empty()),
-                automated: codex_automated(payload),
-            },
-            "response_item" => {
-                let Some(role) = payload
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .and_then(Role::from_db)
-                else {
-                    return Self::Ignored;
-                };
-                Self::Message {
-                    role,
-                    content: payload.get("content"),
+                    .filter(|id| !id.is_empty())
+                {
+                    let provisional = self.session_id.starts_with("rollout-");
+                    if self.saw_metadata_id || !provisional {
+                        self.origin.identity_conflict |= id != self.session_id;
+                    }
+                    if provisional {
+                        id.clone_into(&mut self.session_id);
+                    }
+                    self.saw_metadata_id = true;
+                    self.origin.has_records = true;
+                    self.origin.automation_observed |= codex_automated(payload);
                 }
+                Some(CodexEntry::Metadata(
+                    payload
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .filter(|cwd| !cwd.is_empty()),
+                ))
             }
-            _ => Self::Ignored,
+            "response_item" => {
+                let role = Role::from_db(payload.get("role")?.as_str()?)?;
+                self.origin.has_records = true;
+                Some(CodexEntry::Message(role, payload.get("content")))
+            }
+            _ => None,
         }
     }
 }
@@ -74,7 +127,7 @@ pub fn parse_codex_session(path: &Path) -> Result<Option<ParseResult>> {
     let date_slug = extract_date_from_path(&path_str);
     let uuid_short = extract_uuid_short(&initial_session_id);
 
-    let mut origin = CodexOrigin::new(initial_session_id);
+    let mut log = CodexLog::new(initial_session_id);
     let mut project = String::new();
     let mut earliest_ts = None;
 
@@ -82,10 +135,8 @@ pub fn parse_codex_session(path: &Path) -> Result<Option<ParseResult>> {
         if let Some(ts) = entry.get("timestamp").and_then(parse_iso_timestamp) {
             update_earliest(&mut earliest_ts, ts);
         }
-        let entry = CodexEntry::from_json(entry);
-        origin.observe(&entry);
-        match entry {
-            CodexEntry::Metadata { cwd, .. } => {
+        match log.observe(entry)? {
+            CodexEntry::Metadata(cwd) => {
                 if project.is_empty()
                     && let Some(cwd) = cwd
                 {
@@ -93,7 +144,7 @@ pub fn parse_codex_session(path: &Path) -> Result<Option<ParseResult>> {
                 }
                 None
             }
-            CodexEntry::Message { role, content } => {
+            CodexEntry::Message(role, content) => {
                 let text = extract_text(content);
                 if text.is_empty() || CODEX_SKIP_MARKERS.iter().any(|m| text.starts_with(m)) {
                     None
@@ -101,11 +152,12 @@ pub fn parse_codex_session(path: &Path) -> Result<Option<ParseResult>> {
                     Some(Message { role, text })
                 }
             }
-            CodexEntry::Ignored => None,
         }
     })?;
 
-    let (session_id, origin) = origin.finish();
+    let CodexLog {
+        session_id, origin, ..
+    } = log;
 
     let slug = match (&date_slug, &uuid_short) {
         (Some(d), Some(u)) => format!("{d}-{u}"),

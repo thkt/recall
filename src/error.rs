@@ -5,7 +5,31 @@ use crate::fts_query::{MIN_TRIGRAM_TERM_CHARS, SanitizeError};
 use crate::model::ModelDownloadError;
 use serde::Serialize;
 
-use crate::envelope::{ErrorEnvelope, ErrorPayload};
+#[derive(Debug, Serialize)]
+pub(crate) struct ErrorEnvelope {
+    error: ErrorPayload,
+}
+
+#[derive(Debug, Serialize)]
+struct ErrorPayload {
+    code: ErrorCode,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_step: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    candidates: Vec<String>,
+    retryable: bool,
+}
+
+impl ErrorEnvelope {
+    pub(crate) fn exit_code(&self) -> ExitCode {
+        ExitCode::from(self.error.code.code())
+    }
+
+    pub(crate) fn json(&self) -> String {
+        serde_json::to_string(self).expect("ErrorEnvelope is always serializable")
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -19,6 +43,10 @@ pub(crate) enum ErrorCode {
 }
 
 impl ErrorCode {
+    fn retryable(self) -> bool {
+        matches!(self, Self::TempFailure)
+    }
+
     pub(crate) fn code(self) -> u8 {
         match self {
             Self::UsageError => 64,
@@ -60,11 +88,11 @@ impl RecallError {
     }
 
     pub(crate) fn retryable(&self) -> bool {
-        matches!(self, Self::TempFailure(_))
+        self.error_code().retryable()
     }
 
-    pub(crate) fn to_error_envelope(&self) -> ErrorEnvelope {
-        let next_step = match self {
+    fn next_step(&self) -> Option<String> {
+        match self {
             Self::Usage(_) => Some(
                 "See `recall --help`; if the index is missing, run `recall index` first."
                     .to_owned(),
@@ -76,35 +104,20 @@ impl RecallError {
                 Some("Retry the command; the failure may be transient.".to_owned())
             }
             Self::DataError(_) | Self::Internal(_) | Self::DatabaseRead(_) => None,
-        };
-        ErrorEnvelope {
-            error: ErrorPayload {
-                code: self.error_code(),
-                message: self.to_string(),
-                next_step,
-                candidates: Vec::new(),
-                retryable: self.retryable(),
-            },
         }
     }
 }
 
-pub(crate) fn classify_exit_code(err: &anyhow::Error) -> ExitCode {
-    ExitCode::from(classify(err).code())
-}
-
 pub(crate) fn error_envelope(err: &anyhow::Error) -> ErrorEnvelope {
-    if let Some(e) = err.downcast_ref::<RecallError>() {
-        return e.to_error_envelope();
-    }
+    let typed = err.downcast_ref::<RecallError>();
     let code = classify(err);
     ErrorEnvelope {
         error: ErrorPayload {
             code,
-            message: format!("{err:#}"),
-            next_step: None,
+            message: typed.map_or_else(|| format!("{err:#}"), ToString::to_string),
+            next_step: typed.and_then(RecallError::next_step),
             candidates: Vec::new(),
-            retryable: matches!(code, ErrorCode::TempFailure),
+            retryable: code.retryable(),
         },
     }
 }

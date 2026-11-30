@@ -24,12 +24,7 @@ fn index_runs_keep_their_stage_order_for_ready_unavailable_legacy_and_failed_bac
     )
     .unwrap();
     let absent = dir.path().join("absent");
-    let opts = IndexOptions {
-        force: false,
-        claude_dir: &source,
-        codex_dir: &absent,
-        codex_archived_dir: None,
-    };
+    let opts = IndexOptions::incremental(&source, &absent);
     let db = dir.path().join("index.db");
     let run = |loader: Result<Arc<dyn Embed>, DegradedReason>| {
         let (observer, lines) = recording();
@@ -205,12 +200,7 @@ fn slow_loader_is_announced_before_work_and_run_counts_distinguish_changes() {
     let line = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"PRIVATE_BODY_SENTINEL\"}}\n";
     fs::write(&file, line).unwrap();
     let absent = dir.path().join("absent");
-    let opts = IndexOptions {
-        force: false,
-        claude_dir: &source,
-        codex_dir: &absent,
-        codex_archived_dir: None,
-    };
+    let opts = IndexOptions::incremental(&source, &absent);
     let db = Some(dir.path().join("index.db"));
     for (run, updated, unchanged, checked_stages) in [
         (

@@ -51,16 +51,7 @@ The threshold of 3 is the trigram floor: a ≥3-char run is the shortest token t
 
 ### Confirmation
 
-Eight tests in src/search/tests.rs cover the rule, the gate and the cap, each through `search`.
-
-- `a_no_space_query_splits_between_kanji_and_hiragana` checks that a han↔hiragana split reaches a message whose two runs are not adjacent.
-- `a_letter_digit_token_is_matched_whole` checks the letter↔digit precision guard: `sha256` does not reach a message holding `sha` and `256` apart.
-- `a_kanji_compound_in_a_query_is_matched_whole` checks that a single-script kanji run stays whole: `Rust機械学習` does not reach a message holding `機械` and `学習` apart.
-- `a_quoted_cjk_span_is_not_split_into_separate_terms` checks that a quoted span stays verbatim: `"日本語ドキュメント"` does not reach a message holding `日本語` and `ドキュメント` apart.
-- `a_no_space_query_across_scripts_finds_the_same_session_as_the_spaced_query` checks end-to-end #167 recall across Latin, Han and Katakana runs, plus parity with the spaced form.
-- `a_short_kanji_and_hiragana_query_finds_the_session_when_many_words_start_with_its_parts` checks that the gate keeps raw-phrase recall for `校正する`. Its split form expands to 16 × 16 = 256 combinations, so the test detects a missing gate only while `MAX_TRIGRAM_COMBINATIONS` stays below 256.
-- `a_hiragana_word_with_a_prolonged_sound_mark_finds_the_session` checks the gate on `うーん`, whose split form expands to 6 × 6 × 5 = 180 combinations. Without the gate, the search finds nothing while the cap is below 180 and also finds a decoy at 180 or more.
-- `a_query_whose_short_parts_match_too_many_words_is_searched_by_its_long_part_alone` checks the cap itself: `Rust校正する` overflows it, so only the anchor `Rust` is searched. The test fails if `MAX_TRIGRAM_COMBINATIONS` reaches 256 or the overflow check is removed.
+The SQLite tests in `src/search/tests/syntax.rs` exercise script boundaries, intact kanji and digit runs, quoted spans, the anchor gate, and the candidate cap. `multilingual_terms_match_indexed_text` compares the spaced and unspaced forms against the same corpus. The split form of `校正する` expands to 16 × 16 = 256 combinations. The cap test uses `Rust 校正 設定` and fails if the cap reaches 256. The split form of `うーん` expands to 180 combinations. Without the gate it misses the result below 180 and includes a decoy at or above 180.
 
 ## More Information
 
@@ -77,6 +68,6 @@ Eight tests in src/search/tests.rs cover the rule, the gate and the cap, each th
 
 The segmentation and the min-anchor gate above apply to plain queries only. A query containing an uppercase `AND`, `OR` or `NOT` outside quotes takes a separate path that skips both, as recorded in [DR 0015](0015-search-uppercase-fts5-operators-on-a-separate-path.md).
 
-The cap moved from amici's `MAX_COMBOS` into this crate as `MAX_TRIGRAM_COMBINATIONS` in src/fts_query.rs. In Context, Decision Drivers, Decision Outcome and Consequences, read each `MAX_COMBOS` as `MAX_TRIGRAM_COMBINATIONS`. Read each amici/src/storage/fts.rs path as src/fts_query.rs, and each `clean_for_trigram` as `MatchFtsQuery::to_trigram_match`. The fts.rs line numbers do not carry over. amici's `fixed_only()` has no counterpart by name. On overflow, `to_trigram_match` skips every OR-group and keeps only the fixed terms of 3 or more characters. It returns `None` when none remain. The search.rs line numbers in those sections are from the decision date. The code they cite is now in `classify_script`, `segment_script_boundaries` and `prepare_match_query` in src/fts_query.rs.
+The cap moved from amici's `MAX_COMBOS` into this crate as `MAX_TRIGRAM_COMBINATIONS` in src/fts_query.rs. In Context, Decision Drivers, Decision Outcome and Consequences, read each `MAX_COMBOS` as `MAX_TRIGRAM_COMBINATIONS`. Read each amici/src/storage/fts.rs path as src/fts_query.rs, and each `clean_for_trigram` as `trigram_match`. The fts.rs line numbers do not carry over. amici's `fixed_only()` has no counterpart by name. On overflow, `trigram_match` skips every OR-group and keeps only the fixed terms of 3 or more characters. It returns `None` when none remain. The search.rs line numbers in those sections are from the decision date. The code they cite is now in `classify_script`, `segment_script_boundaries` and `prepare_match_query` in src/fts_query.rs.
 
 The Bad consequence that nothing tool-enforces the link to the cap no longer holds. `a_query_whose_short_parts_match_too_many_words_is_searched_by_its_long_part_alone` fails if the cap reaches 256, the value at which the `校正する` gate test stops detecting a missing gate.

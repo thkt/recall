@@ -22,23 +22,18 @@ impl ReadIndex {
         Ok(Self {
             conn,
             snapshot: Snapshot {
-                stale_note: db::stale_wal_note(path, tier),
+                stale_note: tier.stale_wal_note(path),
             },
         })
     }
 
     pub(crate) fn is_never_indexed(&self) -> Result<bool> {
-        let state = db::schema_state(&self.conn)?;
-        require_current_schema(state).map_err(|error| self.snapshot.fail(error.into()))?;
-        Ok(state == SchemaState::Empty)
-    }
-}
-
-fn require_current_schema(state: SchemaState) -> Result<(), RecallError> {
-    match state {
-        SchemaState::Current | SchemaState::Empty => Ok(()),
-        SchemaState::Incomplete => Err(db::INCOMPLETE_INDEX.error()),
-        SchemaState::Unsupported => Err(db::UNSUPPORTED_INDEX.error()),
+        match db::schema_state(&self.conn)? {
+            SchemaState::Current => Ok(false),
+            SchemaState::Empty => Ok(true),
+            SchemaState::Refused(reason) => Err(reason.error()),
+        }
+        .map_err(|error| self.snapshot.fail(error.into()))
     }
 }
 
@@ -67,6 +62,3 @@ impl Snapshot {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

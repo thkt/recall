@@ -71,28 +71,6 @@ fn host_snapshot_reads_a_non_empty_os_build_and_hardware_model() {
 }
 
 #[test]
-fn probe_record_directory_follows_xdg_cache_home_and_stays_outside_embedding_models() {
-    let home = OsStr::new("/home/u");
-    let xdg = OsStr::new("/xdg/cache");
-
-    let dir = record_dir(None, Some(xdg), Some(home)).unwrap();
-
-    assert_eq!(dir, Path::new("/xdg/cache/recall/probe"));
-    assert!(!dir.starts_with("/xdg/cache/embedding-models"));
-    assert_eq!(
-        record_dir(Some(OsStr::new("/hf")), Some(xdg), Some(home)).unwrap(),
-        Path::new("/hf/recall/probe"),
-        "HF_HOME comes first, as for the model cache"
-    );
-    assert_eq!(
-        record_dir(None, Some(OsStr::new("relative")), Some(home)).unwrap(),
-        Path::new("/home/u/.cache/recall/probe"),
-        "a relative XDG_CACHE_HOME is ignored"
-    );
-    assert_eq!(record_dir(None, None, None), None);
-}
-
-#[test]
 fn running_marker_whose_lock_is_free_is_reported_as_a_crash_and_disables_skipping_for_that_environment()
  {
     let dir = tempfile::TempDir::new().unwrap();
@@ -176,10 +154,7 @@ fn marker_unlinked_by_its_finished_owner_after_being_opened_is_not_a_crash() {
 
     marker.finish();
 
-    assert!(matches!(
-        marker_state(&path, &opened).unwrap(),
-        MarkerState::Finished
-    ));
+    assert!(!marker_is_abandoned(&path, &opened).unwrap());
 }
 
 #[cfg(unix)]

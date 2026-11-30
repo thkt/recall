@@ -9,7 +9,7 @@ fn a_first_turn_that_opens_with_a_tool_wrapper_tag_is_automated_even_after_leadi
         "<bash-input>git push</bash-input>",
     ] {
         assert_eq!(
-            classify_first_turn(turn),
+            classify_session(turn, false),
             SessionType::Automated,
             "turn: {turn:?}"
         );
@@ -20,14 +20,14 @@ fn a_first_turn_that_opens_with_a_tool_wrapper_tag_is_automated_even_after_leadi
 fn a_first_turn_that_opens_with_the_continuation_notice_is_automated() {
     let turn =
         "This session is being continued from a previous conversation that ran out of context.";
-    assert_eq!(classify_first_turn(turn), SessionType::Automated);
+    assert_eq!(classify_session(turn, false), SessionType::Automated);
 }
 
 #[test]
 fn a_plain_question_or_a_blank_first_turn_is_interactive() {
     for turn in ["how do I implement authentication?", "", "   \n  "] {
         assert_eq!(
-            classify_first_turn(turn),
+            classify_session(turn, false),
             SessionType::Interactive,
             "turn: {turn:?}"
         );

@@ -1,7 +1,7 @@
 #![cfg(test)]
 use super::*;
 use crate::embedder::MockEmbedder;
-use crate::error::classify_exit_code;
+use crate::error::error_envelope;
 use std::sync::{Mutex, PoisonError};
 #[test]
 fn checksum_format_and_the_persisted_identity_of_the_spec_fields_in_their_order_survive_digest_updates()
@@ -94,15 +94,15 @@ fn probe_distinguishes_success_unavailable_failure_and_reaps_timeouts() {
 #[test]
 #[should_panic(expected = "a unit test reached the host's model cache")]
 fn a_unit_test_that_reads_the_model_cache_without_a_staged_model_fails() {
-    let _ = cached_artifacts();
+    let _ = resolve_on_host(ArtifactCheck::HashOnly);
 }
 #[test]
 #[ignore = "requires explicitly staged public model artifacts"]
 fn public_model_contract_cache_and_loader() {
     assert!(env::var_os("RECALL_MODEL_DIR").is_some());
-    let artifacts = cached_artifacts().unwrap().unwrap();
+    let artifacts = resolve_on_host(ArtifactCheck::HashOnly).unwrap();
     assert!(artifacts.root.join("model.gguf").is_file());
-    let model = artifacts.load().unwrap();
+    let model = load_verified(&artifacts.root).unwrap();
     assert_eq!(
         model
             .embed_query("public cache verification")
@@ -200,7 +200,7 @@ fn binding_an_index_whose_identity_cannot_be_read_exits_as_an_io_failure() {
     let err = bind_index(&mut c, &ModelSpec::default()).unwrap_err();
 
     assert_eq!(
-        (classify_exit_code(&err), err.to_string()),
+        (error_envelope(&err).exit_code(), err.to_string()),
         (
             process::ExitCode::from(74),
             "no such column: fingerprint in SELECT fingerprint FROM embedding_identity WHERE singleton=1 at offset 7".to_owned()
@@ -278,7 +278,7 @@ fn probe_child_uses_the_handed_root_without_rehashing_it() {
     let artifacts = probe_artifacts(Some(dir.path().as_os_str().to_owned())).unwrap();
 
     assert_eq!(
-        artifacts.root,
+        artifacts,
         dir.path(),
         "the parent already verified these bytes, so the child must not re-check them"
     );
@@ -286,9 +286,7 @@ fn probe_child_uses_the_handed_root_without_rehashing_it() {
 
 #[test]
 fn probe_child_without_a_handed_root_is_an_error() {
-    let error = probe_artifacts(None)
-        .err()
-        .expect("a missing root must fail");
+    let error = probe_artifacts(None).expect_err("a missing root must fail");
 
     assert!(
         error.to_string().contains("__RECALL_GEMMA_ARTIFACTS"),
@@ -406,6 +404,16 @@ impl FakeHost {
     }
 }
 
+impl FakeHost {
+    fn search(&self, dir: &Path) -> Result<Arc<dyn Embed>, DegradedReason> {
+        self.serve(dir, &dir.join("probe"), |host| host.load(&SEARCH_LOAD))
+    }
+
+    fn probing(&self, dir: &Path) -> Result<Arc<dyn Embed>, DegradedReason> {
+        self.serve(dir, &dir.join("probe"), |host| host.load(&PROBED_LOAD))
+    }
+}
+
 fn store(dir: &tempfile::TempDir) -> ProbeRecords {
     ProbeRecords::new(dir.path().join("probe"), "env".to_owned())
 }
@@ -421,7 +429,7 @@ fn search_loader_with_a_matching_record_loads_without_starting_the_probe() {
     records.record_success();
     let host = FakeHost::healthy();
 
-    let loaded = host.run(|steps| search_load(dir.path(), Some(&records), steps).into_result());
+    let loaded = host.search(dir.path());
 
     assert!(loaded.is_ok());
     assert_eq!(host.probes.get(), 0);
@@ -433,72 +441,17 @@ fn search_loader_with_a_matching_record_loads_without_starting_the_probe() {
 }
 
 #[test]
-fn search_loader_skip_path_without_a_gpu_returns_backend_unavailable_and_clears_the_record() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let records = store(&dir);
-    records.record_success();
-    let host = FakeHost {
-        gpu: || Ok(false),
-        ..FakeHost::healthy()
-    };
-
-    let loaded = host.run(|steps| search_load(dir.path(), Some(&records), steps).into_result());
-
-    assert_eq!(loaded.err(), Some(DegradedReason::BackendUnavailable));
-    assert_eq!(host.probes.get(), 0);
-    assert_eq!(host.loads.get(), 0);
-    assert!(!records.may_skip());
-}
-
-#[test]
-fn search_loader_skip_path_load_or_self_check_failure_clears_the_record() {
-    let failures: [FakeHost; 3] = [
-        FakeHost {
-            gpu: || anyhow::bail!("backend init failed"),
-            ..FakeHost::healthy()
-        },
-        FakeHost {
-            model: || anyhow::bail!("model load failed"),
-            ..FakeHost::healthy()
-        },
-        FakeHost {
-            model: failing_self_check,
-            ..FakeHost::healthy()
-        },
-    ];
-    for host in failures {
-        let dir = tempfile::TempDir::new().unwrap();
-        let records = store(&dir);
-        records.record_success();
-
-        let loaded = host.run(|steps| search_load(dir.path(), Some(&records), steps).into_result());
-
-        assert_eq!(loaded.err(), Some(DegradedReason::ProbeFailed));
-        assert_eq!(host.probes.get(), 0);
-        assert!(!records.may_skip());
-        let _ = host.run(|steps| search_load(dir.path(), Some(&records), steps).into_result());
-        assert_eq!(host.probes.get(), 1, "the next search runs the probe");
-    }
-}
-
-#[test]
 fn search_loader_runs_the_probe_when_the_record_is_missing_or_the_environment_is_marked_no_skip() {
     let dir = tempfile::TempDir::new().unwrap();
     let records = store(&dir);
     let host = FakeHost::healthy();
 
-    assert!(
-        host.run(|steps| search_load(dir.path(), Some(&records), steps).into_result())
-            .is_ok()
-    );
+    assert!(host.search(dir.path()).is_ok());
     assert_eq!(host.probes.get(), 1, "no record: the probe runs");
 
     drop(records.begin_skipped_load().unwrap());
     for expected in [2, 3] {
-        assert!(
-            host.run(|steps| search_load(dir.path(), Some(&records), steps).into_result())
-                .is_ok()
-        );
+        assert!(host.search(dir.path()).is_ok());
         assert_eq!(
             host.probes.get(),
             expected,
@@ -511,7 +464,13 @@ fn search_loader_runs_the_probe_when_the_record_is_missing_or_the_environment_is
         "an environment marked no-skip gets no record that nothing would read"
     );
 
-    let probes_without_store = host.run(|steps| search_load(dir.path(), None, steps).into_result());
+    let probes_without_store = host.serve(dir.path(), &dir.path().join("probe"), |model| {
+        ModelHost {
+            probe_records: &|| None,
+            ..*model
+        }
+        .load_for_search()
+    });
     assert!(probes_without_store.is_ok());
     assert_eq!(host.probes.get(), 4, "no usable store: the probe runs");
 }
@@ -528,7 +487,7 @@ fn search_loader_runs_the_probe_when_the_running_marker_cannot_be_created() {
     }
     let host = FakeHost::healthy();
 
-    let loaded = host.run(|steps| search_load(dir.path(), Some(&records), steps).into_result());
+    let loaded = host.search(dir.path());
 
     #[cfg(unix)]
     {
@@ -546,7 +505,7 @@ fn default_loader_runs_the_probe_even_when_a_matching_record_exists() {
     records.record_success();
     let host = FakeHost::healthy();
 
-    let loaded = host.run(|steps| probing_load(dir.path(), Some(&records), steps).into_result());
+    let loaded = host.probing(dir.path());
 
     assert!(loaded.is_ok());
     assert_eq!(host.probes.get(), 1);
@@ -590,8 +549,7 @@ fn default_loader_records_success_only_after_the_parent_self_check_passes() {
         let records = store(&dir);
         records.record_success();
 
-        let loaded =
-            host.run(|steps| probing_load(dir.path(), Some(&records), steps).into_result());
+        let loaded = host.probing(dir.path());
 
         assert_eq!(
             loaded.err(),
@@ -606,8 +564,7 @@ fn default_loader_records_success_only_after_the_parent_self_check_passes() {
 
     let dir = tempfile::TempDir::new().unwrap();
     let records = store(&dir);
-    let loaded = FakeHost::healthy()
-        .run(|steps| probing_load(dir.path(), Some(&records), steps).into_result());
+    let loaded = FakeHost::healthy().probing(dir.path());
     assert!(loaded.is_ok());
     assert!(records.may_skip());
 }

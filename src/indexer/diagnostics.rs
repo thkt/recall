@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -8,12 +7,13 @@ use anyhow::Result;
 use rusqlite::types::Value;
 use rusqlite::{Connection, Transaction};
 
-use super::scan::RemovalGate;
+use super::scan::{LogPresence, ScanCoverage};
 use crate::ansi;
 use crate::parser::LineDiagnostics;
 use crate::parser::{ParseResult, Source};
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct FileParseDiagnostics {
     pub file_path: PathBuf,
     pub source: Source,
@@ -149,13 +149,12 @@ pub(super) fn load_parse_diagnostics(conn: &Connection) -> Result<Vec<FileParseD
 
 pub(super) fn cleanup_parse_diagnostics(
     tx: &Transaction,
-    source_paths: &HashSet<&Path>,
-    removal: &RemovalGate,
+    scan: &ScanCoverage,
 ) -> Result<Vec<FileParseDiagnostics>> {
     let mut remaining = Vec::new();
     for diagnostic in load_parse_diagnostics(tx)? {
-        if removal.allows(Some(diagnostic.source), &diagnostic.file_path)
-            && !source_paths.contains(diagnostic.file_path.as_path())
+        if scan.presence(Some(diagnostic.source), &diagnostic.file_path)
+            == LogPresence::ConfirmedMissing
         {
             let removed = tx.execute(
                 "DELETE FROM parse_diagnostics WHERE file_path = ?1

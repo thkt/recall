@@ -1,8 +1,4 @@
-use super::{
-    CommandOutput, ErrorEnvelope, ErrorPayload, Note, render_json_error, render_json_success,
-    render_text_notes,
-};
-use crate::error::ErrorCode;
+use super::{CommandOutput, Note, render_json_success};
 
 #[test]
 fn a_success_envelope_carries_data_degraded_and_notes() {
@@ -50,56 +46,24 @@ fn a_success_envelope_strips_control_characters_from_every_string_value_and_note
 }
 
 #[test]
-fn an_error_envelope_leaves_out_an_absent_next_step_and_empty_candidates() {
-    let env = ErrorEnvelope {
-        error: ErrorPayload {
-            code: ErrorCode::UsageError,
-            message: "A search query is required.".into(),
-            next_step: None,
-            candidates: vec![],
-            retryable: false,
-        },
-    };
+fn search_result_and_session_data_stay_non_serialize() {
+    fn leading_block_mentions_serialize(src: &str, decl: &str) -> bool {
+        let pos = src.find(decl).unwrap_or_else(|| {
+            panic!("{decl} not found — the Serialize guard is reading the wrong source")
+        });
+        let block_start = src[..pos].rfind(['}', ';']).map(|i| i + 1).unwrap_or(0);
+        src[block_start..pos].contains("Serialize")
+    }
 
-    assert_eq!(
-        render_json_error(&env),
-        r#"{"error":{"code":"USAGE_ERROR","message":"A search query is required.","retryable":false}}"#
+    assert!(
+        !leading_block_mentions_serialize(include_str!("../search.rs"), "pub struct SearchResult"),
+        "SearchResult must not derive Serialize (ADR-0001): the --json schema is built explicitly"
     );
-}
-
-#[test]
-fn an_error_envelope_carries_next_step_and_candidates_when_present() {
-    let env = ErrorEnvelope {
-        error: ErrorPayload {
-            code: ErrorCode::UsageError,
-            message: "Multiple sessions match 'de'.".into(),
-            next_step: Some("Narrow the session ID prefix.".into()),
-            candidates: vec!["deadbeef".into(), "decade01".into()],
-            retryable: false,
-        },
-    };
-
-    assert_eq!(
-        render_json_error(&env),
-        r#"{"error":{"code":"USAGE_ERROR","message":"Multiple sessions match 'de'.","next_step":"Narrow the session ID prefix.","candidates":["deadbeef","decade01"],"retryable":false}}"#
-    );
-}
-
-#[test]
-fn a_text_run_prints_only_the_notes_not_yet_shown_without_control_characters() {
-    let out = CommandOutput::with_notes(
-        String::new(),
-        serde_json::json!({}),
-        true,
-        vec![
-            Note::shown("already on stderr"),
-            Note::new("see /work/\u{1b}]0;PROJ\u{7}app"),
-            Note::new("first line\nsecond line"),
-        ],
-    );
-
-    assert_eq!(
-        render_text_notes(&out),
-        "note: see /work/app\nnote: first line second line\n"
+    assert!(
+        !leading_block_mentions_serialize(
+            include_str!("../parser/mod.rs"),
+            "pub struct SessionData"
+        ),
+        "SessionData must not derive Serialize (ADR-0001): the --json schema is built explicitly"
     );
 }

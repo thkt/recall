@@ -7,6 +7,8 @@ scope: "src/hybrid.rs rrf_merge_sessions and the two lists src/search.rs passes 
 
 # Give Sessions Tied in One Search the Mean of Their RRF Ranks
 
+The keyword-only tie-break described in the scope now lives in `Ranking::apply_recency`. See the [current search contracts](../search-routing.md).
+
 ## Context and Problem Statement
 
 Hybrid search fuses the keyword search and the vector search by Reciprocal Rank Fusion (RRF). Each session found by a search adds `1 / (60 + rank)` to its fused score, where `rank` is its position from 0 in that search's list. #414 lists exact ties in session id order in both searches. So two sessions that one search scores the same still got different ranks there. For example, a text tie gave the session with the smaller id `1/60` and the other `1/61`. The id order of two sessions that one search cannot tell apart then moved their fused order (#415).

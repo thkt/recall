@@ -11,10 +11,7 @@ use super::insert_session_files;
 use crate::chunker;
 use crate::parser::{Message, Role, Source, parse_session_including_empty};
 
-pub(super) fn read_session_messages(
-    tx: &Transaction,
-    session_id: &str,
-) -> Result<Vec<(i64, Message)>> {
+fn read_session_messages(tx: &Transaction, session_id: &str) -> Result<Vec<(i64, Message)>> {
     let mut stmt = tx.prepare_cached(
         "SELECT rowid, role, text FROM messages WHERE session_id = ? ORDER BY rowid",
     )?;
@@ -38,13 +35,15 @@ pub(super) fn read_session_messages(
 }
 
 pub(super) fn backfill_rowid_ranges(conn: &mut Connection) -> Result<usize> {
-    let sessions: Vec<(String, Option<i64>)> = {
+    let sessions: Vec<String> = {
         let null_row_sessions_sql = "SELECT DISTINCT s.session_id, s.timestamp FROM sessions s \
              JOIN qa_chunks c ON c.session_id = s.session_id \
              WHERE c.src_rowid_lo IS NULL";
         let mut stmt = conn.prepare(null_row_sessions_sql)?;
         let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+            // Preserve the read error for an invalid stored timestamp before updating ranges.
+            row.get::<_, Option<i64>>(1)?;
+            row.get(0)
         })?;
         rows.collect::<StdResult<Vec<_>, _>>()?
     };
@@ -55,9 +54,9 @@ pub(super) fn backfill_rowid_ranges(conn: &mut Connection) -> Result<usize> {
 
     let tx = conn.transaction()?;
     let mut backfilled = 0;
-    for (session_id, timestamp) in &sessions {
+    for session_id in &sessions {
         let messages = read_session_messages(&tx, session_id)?;
-        let chunks = chunker::chunk_messages(session_id, &messages, *timestamp);
+        let chunks = chunker::chunk_messages(&messages);
 
         let stored_chunks: Vec<(i64, String)> = {
             let mut stmt = tx.prepare_cached(
@@ -97,35 +96,9 @@ pub(super) fn backfill_rowid_ranges(conn: &mut Connection) -> Result<usize> {
     Ok(backfilled)
 }
 
-enum RereadOutcome {
-    Paths(Vec<String>),
-    Unavailable,
-}
-
-fn reread_scanned_files(
-    tx: &Transaction,
-    fpath: &Path,
-    source: &str,
-    logs_read_this_run: &HashSet<PathBuf>,
-) -> Result<RereadOutcome> {
-    let Some(source) = Source::from_db(source) else {
-        return Ok(RereadOutcome::Paths(Vec::new()));
-    };
-    if !logs_read_this_run.contains(fpath) {
-        return Ok(RereadOutcome::Unavailable);
-    }
-    Ok(
-        match read_log(tx, fpath, source, parse_session_including_empty)? {
-            LogRead::Parsed(parsed) => RereadOutcome::Paths(parsed.scanned_files),
-            LogRead::Empty => RereadOutcome::Paths(Vec::new()),
-            LogRead::Unreadable => RereadOutcome::Unavailable,
-        },
-    )
-}
-
 pub(super) fn backfill_session_files(
     conn: &mut Connection,
-    logs_read_this_run: &HashSet<PathBuf>,
+    backfill_sources: &HashSet<PathBuf>,
     on_progress: Option<&dyn Fn(usize, usize)>,
 ) -> Result<usize> {
     let sessions: Vec<(String, String, String)> = {
@@ -153,11 +126,19 @@ pub(super) fn backfill_session_files(
         if let Some(cb) = on_progress {
             cb(done, total);
         }
-        let scanned =
-            match reread_scanned_files(&tx, Path::new(file_path), source, logs_read_this_run)? {
-                RereadOutcome::Paths(paths) => paths,
-                RereadOutcome::Unavailable => continue,
-            };
+        let scanned = if let Some(source) = Source::from_db(source) {
+            let path = Path::new(file_path);
+            if !backfill_sources.contains(path) {
+                continue;
+            }
+            match read_log(&tx, path, source, parse_session_including_empty)? {
+                LogRead::Parsed(parsed) => parsed.scanned_files,
+                LogRead::Empty => Vec::new(),
+                LogRead::Unreadable => continue,
+            }
+        } else {
+            Vec::new()
+        };
         insert_session_files(&tx, session_id, &scanned)?;
         tx.prepare_cached("UPDATE sessions SET files_scanned = 1 WHERE session_id = ?")?
             .execute([session_id])?;

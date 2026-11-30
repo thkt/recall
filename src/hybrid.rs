@@ -1,5 +1,6 @@
 use std::f64::consts::LN_2;
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::date::MS_PER_DAY;
@@ -23,15 +24,29 @@ pub(crate) fn recency_factor(now_ms: i64, ts: Option<i64>) -> f64 {
 
 pub(crate) const MAX_RECENCY_FACTOR: f64 = 1.0 + RECENCY_BOOST_WEIGHT;
 
-pub(crate) fn apply_recency_boost(
-    results: &mut [(String, f64)],
-    get_timestamp: impl Fn(&str) -> Option<i64>,
-    now_ms: i64,
-) {
-    for (session_id, score) in results.iter_mut() {
-        *score *= recency_factor(now_ms, get_timestamp(session_id));
+#[derive(Clone, Copy)]
+pub(crate) enum Ranking {
+    Keyword,
+    Fused,
+}
+
+impl Ranking {
+    pub(crate) fn apply_recency<T>(
+        &self,
+        results: &mut [(T, f64)],
+        metadata: impl Fn(&T) -> (&str, Option<i64>),
+        now_ms: i64,
+    ) {
+        for (session, score) in results.iter_mut() {
+            *score *= recency_factor(now_ms, metadata(session).1);
+        }
+        results.sort_by(|a, b| {
+            b.1.total_cmp(&a.1).then_with(|| match self {
+                Self::Keyword => metadata(&a.0).0.cmp(metadata(&b.0).0),
+                Self::Fused => Ordering::Equal,
+            })
+        });
     }
-    results.sort_by(|a, b| b.1.total_cmp(&a.1));
 }
 
 pub(crate) fn rrf_merge_sessions<'a>(
@@ -54,12 +69,12 @@ fn tied_ranks<'a>(hits: &[(&'a str, f64)]) -> impl Iterator<Item = (&'a str, f64
         hits.windows(2).all(|pair| pair[0].1 <= pair[1].1),
         "hits must be listed best first"
     );
-    let mut ranks = Vec::with_capacity(hits.len());
-    for tie in hits.chunk_by(|a, b| a.1 == b.1) {
-        let rank = ranks.len() as f64 + (tie.len() - 1) as f64 / 2.0;
-        ranks.extend(tie.iter().map(|&(sid, _)| (sid, rank)));
-    }
-    ranks.into_iter()
+    let mut start = 0;
+    hits.chunk_by(|a, b| a.1 == b.1).flat_map(move |tie| {
+        let rank = start as f64 + (tie.len() - 1) as f64 / 2.0;
+        start += tie.len();
+        tie.iter().map(move |&(sid, _)| (sid, rank))
+    })
 }
 
 #[cfg(test)]

@@ -7,20 +7,19 @@ mod scan;
 use backfill::{backfill_rowid_ranges, backfill_session_files};
 #[cfg(test)]
 pub(crate) use chunks::index_chunks;
-use chunks::index_chunks_observed;
 #[cfg(test)]
 use chunks::{CREATE_CHUNK_MESSAGE_ROWS, READ_CHUNK_BATCH, STAGE_CHUNK_MESSAGES, chunk_batch_len};
+use chunks::{index_chunks_observed, reconcile_chunks};
 pub use diagnostics::FileParseDiagnostics;
 use diagnostics::{
     LogRead, cleanup_parse_diagnostics, load_parse_diagnostics, read_log, save_read_error,
 };
-use scan::{RemovalGate, collect_sources};
 #[cfg(test)]
-use scan::{
-    collect_from_entries, resolve_claude_dir_with, resolve_codex_archived_dir_with,
-    resolve_codex_dir_with,
-};
-pub(crate) use scan::{resolve_claude_dir, resolve_codex_archived_dir, resolve_codex_dir};
+pub(crate) use scan::SkippedReason;
+#[cfg(test)]
+use scan::collect_from_entries;
+use scan::{LogPresence, ScanCoverage, collect_sources};
+pub(crate) use scan::{SessionRoots, SkippedRoot};
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -32,12 +31,10 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use tracing::{debug, info};
 
-use crate::chunker;
-
 use crate::classify::classify_session;
-use crate::db::{EMPTY_MESSAGE_RANGE, RecordedVectors, delete_recorded_vectors};
+use crate::db::{ChunkRemoval, EMPTY_MESSAGE_RANGE};
 use crate::index_observer::Observer;
-use crate::parser::{Message, ParseResult, Role, Source, parse_session_including_empty};
+use crate::parser::{ParseResult, Role, Source, parse_session_including_empty};
 
 struct SessionEntry {
     session_id: String,
@@ -48,60 +45,14 @@ struct SessionEntry {
 }
 
 pub struct IndexStats {
+    pub(crate) bulk_run: bool,
     pub indexed: usize,
     pub parse_diagnostics: Vec<FileParseDiagnostics>,
     pub total_sessions: usize,
     pub elapsed_secs: f64,
     pub skipped_roots: Vec<SkippedRoot>,
     pub preserved_embedded: usize,
-    pub logs_read_this_run: HashSet<PathBuf>,
-}
-
-#[derive(Debug, Clone)]
-pub struct SkippedRoot {
-    pub source: Source,
-    pub preserved_sessions: usize,
-    pub reason: SkippedReason,
-}
-
-impl SkippedRoot {
-    pub(crate) fn note(&self) -> String {
-        let source = self.source.as_str();
-        let preserved = self.preserved_sessions;
-        match self.reason {
-            SkippedReason::MissingRoot {
-                others_reconciled: true,
-            } => format!(
-                "a {source} root is unavailable — preserved {preserved} existing session(s) under it and reconciled the rest; re-run `recall index` once the root is back so a full scan can reconcile them"
-            ),
-            SkippedReason::MissingRoot {
-                others_reconciled: false,
-            } => format!(
-                "{source} root unavailable — preserved {preserved} existing session(s), none deleted this run; re-run `recall index` once the root is back so a full scan can reconcile any genuinely deleted sessions"
-            ),
-            SkippedReason::IncompleteEnumeration if preserved == 0 => format!(
-                "{source} root could not be fully read; some sessions may be missing from the index. check that the root is an absolute path and check the directory's permissions and access, then re-run `recall index`"
-            ),
-            SkippedReason::IncompleteEnumeration => format!(
-                "{source} root could not be fully read — preserved {preserved} existing session(s), none deleted this run; check that the root is an absolute path and check the directory's permissions and access, then re-run `recall index` so the next full scan can reconcile any genuinely deleted sessions"
-            ),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SkippedReason {
-    MissingRoot { others_reconciled: bool },
-    IncompleteEnumeration,
-}
-
-impl SkippedReason {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            SkippedReason::MissingRoot { .. } => "missing_root",
-            SkippedReason::IncompleteEnumeration => "incomplete_enumeration",
-        }
-    }
+    backfill_sources: HashSet<PathBuf>,
 }
 
 #[derive(Default)]
@@ -148,6 +99,18 @@ pub(crate) struct IndexOptions<'a> {
     pub claude_dir: &'a Path,
     pub codex_dir: &'a Path,
     pub codex_archived_dir: Option<&'a Path>,
+}
+
+#[cfg(test)]
+impl<'a> IndexOptions<'a> {
+    pub(crate) fn incremental(claude_dir: &'a Path, codex_dir: &'a Path) -> Self {
+        Self {
+            force: false,
+            claude_dir,
+            codex_dir,
+            codex_archived_dir: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -198,10 +161,11 @@ fn delete_session_messages(tx: &Transaction, session_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn delete_session_dependents(tx: &Transaction, session_id: &str) -> Result<()> {
+fn clear_session_content(tx: &Transaction, session_id: &str, reuse_chunks: bool) -> Result<()> {
     delete_session_messages(tx, session_id)?;
-    delete_recorded_vectors(tx, session_id, RecordedVectors::OfSession)?;
-    tx.execute("DELETE FROM qa_chunks WHERE session_id = ?", [session_id])?;
+    if !reuse_chunks {
+        ChunkRemoval::Session(session_id).execute(tx)?;
+    }
     tx.execute(
         "DELETE FROM session_files WHERE session_id = ?",
         [session_id],
@@ -221,7 +185,7 @@ fn delete_session(tx: &Transaction, session_id: &str, owner_log: &str) -> Result
     if !session_row_names_log(tx, session_id, owner_log)? {
         return Ok(());
     }
-    delete_session_dependents(tx, session_id)?;
+    clear_session_content(tx, session_id, false)?;
     tx.execute("DELETE FROM sessions WHERE session_id = ?", [session_id])?;
     Ok(())
 }
@@ -238,26 +202,18 @@ fn insert_session_files(tx: &Transaction, session_id: &str, paths: &[String]) ->
 fn upsert_session(
     ctx: &IndexContext,
     fpath_str: &str,
+    previous: Option<&SessionEntry>,
     stamp: Option<FileStamp>,
     parsed: ParseResult,
 ) -> Result<ReuseStats> {
-    let cached = ctx.existing.get(fpath_str);
     let session_id = &parsed.metadata.session_id;
     let reuse = !ctx.force && chunk_state::has_current_chunks(ctx.tx, session_id)?;
-    if let Some(entry) = cached
+    if let Some(entry) = previous
         && entry.session_id != *session_id
     {
         delete_session(ctx.tx, &entry.session_id, fpath_str)?;
     }
-    if reuse {
-        delete_session_messages(ctx.tx, session_id)?;
-        ctx.tx.execute(
-            "DELETE FROM session_files WHERE session_id = ?",
-            [session_id],
-        )?;
-    } else {
-        delete_session_dependents(ctx.tx, session_id)?;
-    }
+    clear_session_content(ctx.tx, session_id, reuse)?;
 
     let session_type = classify_session(
         parsed
@@ -327,89 +283,6 @@ fn upsert_session(
     Ok(stats)
 }
 
-fn reconcile_chunks(
-    tx: &Transaction,
-    session_id: &str,
-    messages: &[(i64, Message)],
-    timestamp: Option<i64>,
-    known_unembedded: bool,
-) -> Result<ReuseStats> {
-    let start = Instant::now();
-    let embedded: HashSet<i64> = if known_unembedded {
-        HashSet::new()
-    } else {
-        let mut stmt = tx.prepare_cached(
-            "SELECT id FROM qa_chunks WHERE session_id = ? AND vec_rowid_lo IS NOT NULL",
-        )?;
-        stmt.query_map([session_id], |r| r.get(0))?
-            .collect::<StdResult<_, _>>()?
-    };
-    let mut stored: HashMap<String, Vec<i64>> = HashMap::new();
-    {
-        let mut stmt = tx.prepare_cached(
-            "SELECT id, content FROM qa_chunks WHERE session_id = ? ORDER BY id DESC",
-        )?;
-        let rows = stmt.query_map([session_id], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (id, content) = row?;
-            stored.entry(content).or_default().push(id);
-        }
-    }
-    for ids in stored.values_mut() {
-        ids.sort_by_key(|id| embedded.contains(id));
-    }
-    tx.execute(
-        "UPDATE qa_chunks SET src_rowid_lo = NULL, src_rowid_hi = NULL WHERE session_id = ?",
-        [session_id],
-    )?;
-    let mut stats = ReuseStats::default();
-    for chunk in chunker::chunk_messages(session_id, messages, timestamp) {
-        if let Some(id) = stored.get_mut(&chunk.content).and_then(Vec::pop) {
-            tx.execute("UPDATE qa_chunks SET timestamp = ?1, src_rowid_lo = ?2, src_rowid_hi = ?3 WHERE id = ?4",
-                rusqlite::params![timestamp, chunk.src_rowid_lo, chunk.src_rowid_hi, id])?;
-            stats.matched += 1;
-            stats.embedded += usize::from(embedded.contains(&id));
-        } else {
-            tx.execute("INSERT INTO qa_chunks (session_id, content, timestamp, src_rowid_lo, src_rowid_hi) VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![session_id, chunk.content, timestamp, chunk.src_rowid_lo, chunk.src_rowid_hi])?;
-            stats.created += 1;
-        }
-    }
-    if stored.values().any(|ids| !ids.is_empty()) {
-        if stored.values().flatten().any(|id| embedded.contains(id)) {
-            delete_recorded_vectors(tx, session_id, RecordedVectors::OfUnanchoredChunks)?;
-        }
-        stats.removed = tx.execute(
-            "DELETE FROM qa_chunks WHERE session_id = ? AND src_rowid_lo IS NULL",
-            [session_id],
-        )?;
-    }
-
-    chunk_state::record_chunked(tx, session_id)?;
-    stats.seconds = start.elapsed().as_secs_f64();
-    Ok(stats)
-}
-
-fn is_unchanged(ctx: &IndexContext, fpath_str: &str, stamp: FileStamp) -> Result<bool> {
-    if !ctx.force
-        && let Some(new_mt) = stamp.mtime_secs()
-        && let Some(entry) = ctx.existing.get(fpath_str)
-        && let Some(old_mt) = entry.mtime
-        && chunk_state::is_current(entry.chunks_indexed)
-        && entry.file_size == Some(stamp.size)
-        && (old_mt - new_mt).abs() < 0.001
-        && !ctx.tx.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM parse_diagnostics WHERE file_path = ? AND read_error = 1)",
-        )?.query_row([fpath_str], |row| row.get::<_, bool>(0))?
-    {
-        return Ok(true);
-    }
-
-    Ok(false)
-}
-
 fn index_file_with_parser(
     ctx: &IndexContext,
     fpath: &Path,
@@ -420,14 +293,21 @@ fn index_file_with_parser(
         save_read_error(ctx.tx, fpath, *source)?;
         return Ok(IndexOutcome::Failed);
     };
-    if is_unchanged(ctx, fpath_str, before)? {
-        return Ok(IndexOutcome::Unchanged);
-    }
-
-    if let Some(entry) = ctx.existing.get(fpath_str)
-        && ctx.embedded_sessions.preserves(&entry.session_id)
-    {
-        return Ok(IndexOutcome::Preserved(entry.session_id.clone()));
+    let previous = ctx.existing.get(fpath_str);
+    if let Some(entry) = previous {
+        if !ctx.force
+            && chunk_state::is_current(entry.chunks_indexed)
+            && entry.file_size == Some(before.size)
+            && entry.mtime.zip(before.mtime_secs()).is_some_and(|(old, new)| (old - new).abs() < 0.001)
+            && !ctx.tx.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM parse_diagnostics WHERE file_path = ? AND read_error = 1)",
+            )?.query_row([fpath_str], |row| row.get::<_, bool>(0))?
+        {
+            return Ok(IndexOutcome::Unchanged);
+        }
+        if ctx.embedded_sessions.preserves(&entry.session_id) {
+            return Ok(IndexOutcome::Preserved(entry.session_id.clone()));
+        }
     }
 
     let mut parsed = match read_log(ctx.tx, fpath, *source, parse)? {
@@ -437,16 +317,12 @@ fn index_file_with_parser(
     };
 
     if parsed.messages.is_empty() {
-        let Some(entry) = ctx.existing.get(fpath_str) else {
-            return Ok(if parsed.diagnostics.is_empty() {
-                IndexOutcome::Empty
-            } else {
-                IndexOutcome::Failed
-            });
-        };
         if !parsed.diagnostics.is_empty() {
             return Ok(IndexOutcome::Failed);
         }
+        let Some(entry) = previous else {
+            return Ok(IndexOutcome::Empty);
+        };
         if parsed.origin.has_records && parsed.metadata.session_id != entry.session_id {
             return Ok(IndexOutcome::Failed);
         }
@@ -464,16 +340,31 @@ fn index_file_with_parser(
     Ok(IndexOutcome::Indexed(upsert_session(
         ctx,
         fpath_str,
+        previous,
         stable_stamp,
         parsed,
     )?))
 }
 
+#[derive(Default)]
 struct IndexTotals {
     indexed: usize,
+    unchanged: usize,
+    empty: usize,
+    failed: usize,
     reuse: ReuseStats,
     preserved_embedded: usize,
     preserved_sessions: HashSet<String>,
+}
+
+impl IndexTotals {
+    fn report_files(&self, observer: &Observer) {
+        observer.count("files_updated", self.indexed);
+        observer.count("files_unchanged", self.unchanged);
+        observer.count("files_empty", self.empty);
+        observer.count("files_failed", self.failed);
+        observer.count("files_deferred", self.preserved_embedded);
+    }
 }
 
 fn index_all(
@@ -482,13 +373,7 @@ fn index_all(
     observer: &Observer,
 ) -> Result<IndexTotals> {
     let stage = observer.stage("parse_fts");
-    let mut unchanged = 0;
-    let mut empty = 0;
-    let mut failed = 0;
-    let mut indexed = 0;
-    let mut reuse = ReuseStats::default();
-    let mut preserved_embedded = 0;
-    let mut preserved_sessions = HashSet::new();
+    let mut totals = IndexTotals::default();
 
     for (position, (fpath, source)) in sources.iter().enumerate() {
         match index_file_with_parser(ctx, fpath, source, |path, source| {
@@ -498,62 +383,34 @@ fn index_all(
             parsed
         })? {
             IndexOutcome::Indexed(stats) => {
-                indexed += 1;
-                reuse.matched += stats.matched;
-                reuse.embedded += stats.embedded;
-                reuse.created += stats.created;
-                reuse.removed += stats.removed;
-                reuse.seconds += stats.seconds;
+                totals.indexed += 1;
+                totals.reuse.matched += stats.matched;
+                totals.reuse.embedded += stats.embedded;
+                totals.reuse.created += stats.created;
+                totals.reuse.removed += stats.removed;
+                totals.reuse.seconds += stats.seconds;
             }
-            IndexOutcome::Unchanged => unchanged += 1,
-            IndexOutcome::Empty => empty += 1,
-            IndexOutcome::Failed => failed += 1,
+            IndexOutcome::Unchanged => totals.unchanged += 1,
+            IndexOutcome::Empty => totals.empty += 1,
+            IndexOutcome::Failed => totals.failed += 1,
             IndexOutcome::Preserved(session_id) => {
-                preserved_embedded += 1;
-                preserved_sessions.insert(session_id);
+                totals.preserved_embedded += 1;
+                totals.preserved_sessions.insert(session_id);
             }
         }
         observer.count("files_remaining", sources.len() - position - 1);
-        observer.count("files_updated", indexed);
-        observer.count("files_unchanged", unchanged);
-        observer.count("files_empty", empty);
-        observer.count("files_failed", failed);
-        observer.count("files_deferred", preserved_embedded);
+        totals.report_files(observer);
         stage.progress(position + 1, sources.len());
     }
 
     stage.finish("processed; awaiting FTS transaction commit");
     if sources.is_empty() {
-        observer.count("files_updated", 0);
-        observer.count("files_unchanged", 0);
-        observer.count("files_empty", 0);
-        observer.count("files_failed", 0);
-        observer.count("files_deferred", 0);
+        totals.report_files(observer);
     }
-    Ok(IndexTotals {
-        indexed,
-        reuse,
-        preserved_embedded,
-        preserved_sessions,
-    })
+    Ok(totals)
 }
 
-const BULK_RUN_MIN_FILES: usize = 500;
-
-pub(crate) fn is_bulk_run(indexed: usize, force: bool) -> bool {
-    force || indexed >= BULK_RUN_MIN_FILES
-}
-
-fn finalize_fts(conn: &mut Connection, indexed: usize, force: bool) -> Result<()> {
-    if is_bulk_run(indexed, force) {
-        conn.execute("INSERT INTO messages(messages) VALUES('optimize')", [])?;
-    }
-    conn.execute(
-        "INSERT INTO messages(messages, rank) VALUES('automerge', 4)",
-        [],
-    )?;
-    Ok(())
-}
+pub(crate) const BULK_RUN_MIN_FILES: usize = 500;
 
 #[cfg(test)]
 pub(crate) fn index_from_dirs(
@@ -579,16 +436,11 @@ pub(crate) fn index_from_dirs_observed(
 
     let enumeration = observer.stage("enumeration");
     let scan = collect_sources(opts);
-    observer.count("files_discovered", scan.sources.len());
-    observer.count("files_remaining", scan.sources.len());
+    let sources = &scan.inputs;
+    observer.count("files_discovered", sources.len());
+    observer.count("files_remaining", sources.len());
     observer.count("files_updated_committed", 0);
     enumeration.finish("complete; unavailable roots reported separately");
-    let sources = &scan.sources;
-    let source_paths: HashSet<&Path> = sources
-        .iter()
-        .map(|(p, _)| p.as_path())
-        .chain(scan.set_aside.iter().map(PathBuf::as_path))
-        .collect();
 
     info!(count = sources.len(), "Found source files");
 
@@ -613,14 +465,9 @@ pub(crate) fn index_from_dirs_observed(
         embedded_sessions,
     };
     let totals = index_all(&ctx, sources, observer)?;
-    cleanup_orphans(
-        &tx,
-        &existing,
-        &source_paths,
-        &scan.removal,
-        &totals.preserved_sessions,
-    )?;
-    let parse_diagnostics = cleanup_parse_diagnostics(&tx, &source_paths, &scan.removal)?;
+    let skipped_roots =
+        reconcile_unseen_sessions(&tx, &existing, &scan, &totals.preserved_sessions)?;
+    let parse_diagnostics = cleanup_parse_diagnostics(&tx, &scan)?;
     tx.commit().context("Failed to commit transaction")?;
 
     observer.count("files_updated_committed", totals.indexed);
@@ -635,7 +482,14 @@ pub(crate) fn index_from_dirs_observed(
         (observer.seconds("fts_transaction") - observer.seconds("parse")).max(0.0),
     );
     let optimize = observer.stage("fts_finalize");
-    finalize_fts(conn, totals.indexed, opts.force)?;
+    let bulk_run = opts.force || totals.indexed >= BULK_RUN_MIN_FILES;
+    if bulk_run {
+        conn.execute("INSERT INTO messages(messages) VALUES('optimize')", [])?;
+    }
+    conn.execute(
+        "INSERT INTO messages(messages, rank) VALUES('automerge', 4)",
+        [],
+    )?;
     optimize.finish("complete");
 
     let total_sessions = {
@@ -644,18 +498,14 @@ pub(crate) fn index_from_dirs_observed(
     };
 
     Ok(IndexStats {
+        bulk_run,
         indexed: totals.indexed,
         parse_diagnostics,
         total_sessions,
         elapsed_secs: start.elapsed().as_secs_f64(),
-        skipped_roots: summarize_skipped_roots(
-            &existing,
-            &source_paths,
-            &scan.skipped,
-            &scan.removal,
-        ),
+        skipped_roots,
         preserved_embedded: totals.preserved_embedded,
-        logs_read_this_run: scan.sources.into_iter().map(|(path, _)| path).collect(),
+        backfill_sources: scan.inputs.into_iter().map(|(path, _)| path).collect(),
     })
 }
 
@@ -682,11 +532,8 @@ pub(crate) fn settle(
     let on_backfill_progress = |done: usize, total: usize| {
         backfill.progress(done, total);
     };
-    let scanned_backfilled = backfill_session_files(
-        conn,
-        &scanned.logs_read_this_run,
-        Some(&on_backfill_progress),
-    )?;
+    let scanned_backfilled =
+        backfill_session_files(conn, &scanned.backfill_sources, Some(&on_backfill_progress))?;
     let parse_diagnostics = load_parse_diagnostics(conn)?;
     if scanned_backfilled > 0 {
         debug!(
@@ -722,36 +569,27 @@ fn embedded_session_ids(conn: &Connection) -> Result<HashSet<String>> {
         .map_err(Into::into)
 }
 
-fn summarize_skipped_roots(
+fn reconcile_unseen_sessions(
+    tx: &Transaction,
     existing: &HashMap<String, SessionEntry>,
-    source_paths: &HashSet<&Path>,
-    skipped: &HashMap<Source, SkippedReason>,
-    removal: &RemovalGate,
-) -> Vec<SkippedRoot> {
-    [Source::Claude, Source::Codex]
-        .into_iter()
-        .filter_map(|source| {
-            let reason = *skipped.get(&source)?;
-            let preserved_sessions = existing
-                .iter()
-                .filter(|(fp, e)| {
-                    let fp = Path::new(fp.as_str());
-                    e.source == Some(source)
-                        && !source_paths.contains(fp)
-                        && !removal.allows(e.source, fp)
-                })
-                .count();
-            let emit = match reason {
-                SkippedReason::MissingRoot { .. } => preserved_sessions > 0,
-                SkippedReason::IncompleteEnumeration => true,
-            };
-            emit.then_some(SkippedRoot {
-                source,
-                preserved_sessions,
-                reason,
-            })
-        })
-        .collect()
+    scan: &ScanCoverage,
+    deferred: &HashSet<String>,
+) -> Result<Vec<SkippedRoot>> {
+    let mut unverified = HashMap::<Source, usize>::new();
+    for (path, entry) in existing {
+        match scan.presence(entry.source, Path::new(path)) {
+            LogPresence::ConfirmedMissing if !deferred.contains(&entry.session_id) => {
+                delete_session(tx, &entry.session_id, path)?;
+            }
+            LogPresence::Unverified => {
+                if let Some(source) = entry.source {
+                    *unverified.entry(source).or_default() += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(scan.skipped_roots(&unverified))
 }
 
 fn load_existing_sessions(conn: &Connection) -> Result<HashMap<String, SessionEntry>> {
@@ -759,50 +597,20 @@ fn load_existing_sessions(conn: &Connection) -> Result<HashMap<String, SessionEn
         "SELECT file_path, session_id, source, mtime, file_size, chunks_indexed FROM sessions",
     )?;
     let rows = stmt.query_map([], |row| {
+        let source: String = row.get(2)?;
+        let size: Option<i64> = row.get(4)?;
         Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, Option<f64>>(3)?,
-            row.get::<_, Option<i64>>(4)?,
-            row.get::<_, Option<i64>>(5)?,
+            row.get(0)?,
+            SessionEntry {
+                session_id: row.get(1)?,
+                source: Source::from_db(&source),
+                mtime: row.get(3)?,
+                file_size: size.and_then(|n| n.try_into().ok()),
+                chunks_indexed: row.get(5)?,
+            },
         ))
     })?;
-    let mut map = HashMap::new();
-    for row in rows {
-        let (fp, sid, src, mt, size, chunks_indexed) = row?;
-        map.insert(
-            fp,
-            SessionEntry {
-                session_id: sid,
-                source: Source::from_db(&src),
-                mtime: mt,
-                file_size: size.and_then(|size| u64::try_from(size).ok()),
-                chunks_indexed,
-            },
-        );
-    }
-    Ok(map)
-}
-
-fn cleanup_orphans(
-    tx: &Transaction,
-    existing: &HashMap<String, SessionEntry>,
-    source_paths: &HashSet<&Path>,
-    removal: &RemovalGate,
-    preserved_sessions: &HashSet<String>,
-) -> Result<()> {
-    for (fp, entry) in existing {
-        if !removal.allows(entry.source, Path::new(fp.as_str()))
-            || preserved_sessions.contains(&entry.session_id)
-        {
-            continue;
-        }
-        if !source_paths.contains(Path::new(fp.as_str())) {
-            delete_session(tx, &entry.session_id, fp)?;
-        }
-    }
-    Ok(())
+    Ok(rows.collect::<StdResult<_, _>>()?)
 }
 
 #[cfg(test)]

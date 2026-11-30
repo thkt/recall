@@ -3,7 +3,6 @@ use std::borrow::Cow;
 use serde::{Serialize, Serializer};
 
 use crate::ansi;
-use crate::error::ErrorCode;
 
 #[derive(Debug)]
 pub(crate) struct CommandOutput {
@@ -85,22 +84,6 @@ impl Serialize for StringValuesStripped<'_> {
     }
 }
 
-#[derive(Debug, Serialize)]
-pub(crate) struct ErrorEnvelope {
-    pub error: ErrorPayload,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct ErrorPayload {
-    pub code: ErrorCode,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_step: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub candidates: Vec<String>,
-    pub retryable: bool,
-}
-
 pub(crate) fn render_json_success(out: &CommandOutput) -> String {
     let env = SuccessEnvelope {
         data: StringValuesStripped(&out.data),
@@ -112,23 +95,6 @@ pub(crate) fn render_json_success(out: &CommandOutput) -> String {
             .collect(),
     };
     serde_json::to_string(&env).expect("SuccessEnvelope is always serializable")
-}
-
-pub(crate) fn render_text_notes(out: &CommandOutput) -> String {
-    out.notes
-        .iter()
-        .filter(|note| !note.shown)
-        .map(|note| {
-            format!(
-                "note: {}\n",
-                ansi::strip_control_chars(&note.text).replace('\n', " ")
-            )
-        })
-        .collect()
-}
-
-pub(crate) fn render_json_error(env: &ErrorEnvelope) -> String {
-    serde_json::to_string(env).expect("ErrorEnvelope is always serializable")
 }
 
 #[cfg(test)]

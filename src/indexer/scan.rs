@@ -1,127 +1,182 @@
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::ffi::OsString;
 use std::fs::{self, DirEntry};
 use std::io;
-use std::mem;
 use std::path::{Path, PathBuf};
 
 use tracing::{debug, warn};
 
-use super::{IndexOptions, SkippedReason};
+use super::IndexOptions;
 use crate::parser::{Source, is_compressed_log, is_session_log};
 
-pub(crate) fn resolve_claude_dir_with<F>(home: &Path, get: F) -> PathBuf
-where
-    F: Fn(&str) -> Option<OsString>,
-{
-    if let Some(dir) = get("RECALL_CLAUDE_DIR") {
-        return PathBuf::from(dir);
-    }
-    if let Some(dir) = get("CLAUDE_CONFIG_DIR") {
-        return PathBuf::from(dir).join("projects");
-    }
-    home.join(".claude").join("projects")
+pub(crate) struct SessionRoots {
+    pub claude: PathBuf,
+    pub codex: PathBuf,
+    pub archive: Option<PathBuf>,
 }
 
-pub(crate) fn resolve_claude_dir(home: &Path) -> PathBuf {
-    resolve_claude_dir_with(home, |key| env::var_os(key))
-}
-
-pub(crate) fn resolve_codex_dir_with<F>(home: &Path, get: F) -> PathBuf
-where
-    F: Fn(&str) -> Option<OsString>,
-{
-    get("RECALL_CODEX_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".codex").join("sessions"))
-}
-
-pub(crate) fn resolve_codex_dir(home: &Path) -> PathBuf {
-    resolve_codex_dir_with(home, |key| env::var_os(key))
-}
-
-pub(crate) fn resolve_codex_archived_dir_with<F>(home: &Path, get: F) -> Option<PathBuf>
-where
-    F: Fn(&str) -> Option<OsString>,
-{
-    if let Some(dir) = get("RECALL_CODEX_ARCHIVED_DIR") {
-        return (!dir.is_empty()).then(|| PathBuf::from(dir));
-    }
-    get("RECALL_CODEX_DIR")
-        .is_none()
-        .then(|| home.join(".codex").join("archived_sessions"))
-}
-
-pub(crate) fn resolve_codex_archived_dir(home: &Path) -> Option<PathBuf> {
-    resolve_codex_archived_dir_with(home, |key| env::var_os(key))
-}
-
-pub(super) struct ScanOutcome {
-    pub(super) sources: Vec<(PathBuf, Source)>,
-    pub(super) set_aside: Vec<PathBuf>,
-    pub(super) removal: RemovalGate,
-    pub(super) skipped: HashMap<Source, SkippedReason>,
-}
-
-#[derive(Default)]
-pub(super) struct RemovalGate {
-    fully_read: HashSet<Source>,
-    missing_roots: Vec<(Source, PathBuf)>,
-}
-
-impl RemovalGate {
-    #[cfg(test)]
-    pub(super) fn fully_read(sources: impl IntoIterator<Item = Source>) -> Self {
+impl SessionRoots {
+    pub(crate) fn resolve(home: &Path, get: impl Fn(&str) -> Option<OsString>) -> Self {
+        let claude = get("RECALL_CLAUDE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                get("CLAUDE_CONFIG_DIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".claude"))
+                    .join("projects")
+            });
+        let codex = get("RECALL_CODEX_DIR").map(PathBuf::from);
+        let archive = match get("RECALL_CODEX_ARCHIVED_DIR") {
+            Some(dir) => (!dir.is_empty()).then(|| PathBuf::from(dir)),
+            None => codex
+                .is_none()
+                .then(|| home.join(".codex/archived_sessions")),
+        };
         Self {
-            fully_read: sources.into_iter().collect(),
-            missing_roots: Vec::new(),
+            claude,
+            codex: codex.unwrap_or_else(|| home.join(".codex/sessions")),
+            archive,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SkippedRoot {
+    pub source: Source,
+    pub preserved_sessions: usize,
+    pub reason: SkippedReason,
+}
+
+impl SkippedRoot {
+    pub(crate) fn note(&self) -> String {
+        let source = self.source.as_str();
+        let preserved = self.preserved_sessions;
+        match self.reason {
+            SkippedReason::SomeRootsMissing => format!(
+                "a {source} root is unavailable — preserved {preserved} existing session(s) under it and reconciled the rest; re-run `recall index` once the root is back so a full scan can reconcile them"
+            ),
+            SkippedReason::AllRootsMissing => format!(
+                "{source} root unavailable — preserved {preserved} existing session(s), none deleted this run; re-run `recall index` once the root is back so a full scan can reconcile any genuinely deleted sessions"
+            ),
+            SkippedReason::IncompleteEnumeration if preserved == 0 => format!(
+                "{source} root could not be fully read; some sessions may be missing from the index. check that the root is an absolute path and check the directory's permissions and access, then re-run `recall index`"
+            ),
+            SkippedReason::IncompleteEnumeration => format!(
+                "{source} root could not be fully read — preserved {preserved} existing session(s), none deleted this run; check that the root is an absolute path and check the directory's permissions and access, then re-run `recall index` so the next full scan can reconcile any genuinely deleted sessions"
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkippedReason {
+    AllRootsMissing,
+    SomeRootsMissing,
+    IncompleteEnumeration,
+}
+
+impl SkippedReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            SkippedReason::AllRootsMissing | SkippedReason::SomeRootsMissing => "missing_root",
+            SkippedReason::IncompleteEnumeration => "incomplete_enumeration",
+        }
+    }
+}
+
+pub(super) enum RootScan {
+    ReadExcept(Vec<PathBuf>),
+    Missing,
+    Incomplete,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum LogPresence {
+    Seen,
+    ConfirmedMissing,
+    Unverified,
+}
+
+pub(super) struct ScanCoverage {
+    pub(super) inputs: Vec<(PathBuf, Source)>,
+    seen: HashSet<PathBuf>,
+    roots: HashMap<Source, RootScan>,
+}
+
+impl ScanCoverage {
+    pub(super) fn new(
+        mut inputs: Vec<(PathBuf, Source)>,
+        roots: HashMap<Source, RootScan>,
+    ) -> Self {
+        let seen: HashSet<_> = inputs.iter().map(|(path, _)| path.clone()).collect();
+        // A shadowed compressed copy still protects its stored rows from cleanup.
+        inputs.retain(|(path, _)| {
+            !is_compressed_log(path) || !seen.contains(&path.with_extension(""))
+        });
+        Self {
+            inputs,
+            seen,
+            roots,
         }
     }
 
-    pub(super) fn allows(&self, source: Option<Source>, path: &Path) -> bool {
-        source.is_some_and(|source| {
-            self.fully_read.contains(&source)
-                && !self
-                    .missing_roots
-                    .iter()
-                    .any(|(owner, root)| *owner == source && path.starts_with(root))
-        })
+    pub(super) fn skipped_roots(&self, unverified: &HashMap<Source, usize>) -> Vec<SkippedRoot> {
+        [Source::Claude, Source::Codex]
+            .into_iter()
+            .filter_map(|source| {
+                let preserved_sessions = unverified.get(&source).copied().unwrap_or(0);
+                let reason = match self.roots.get(&source)? {
+                    RootScan::Incomplete => SkippedReason::IncompleteEnumeration,
+                    RootScan::Missing if preserved_sessions > 0 => SkippedReason::AllRootsMissing,
+                    RootScan::ReadExcept(paths) if preserved_sessions > 0 && !paths.is_empty() => {
+                        SkippedReason::SomeRootsMissing
+                    }
+                    _ => return None,
+                };
+                Some(SkippedRoot {
+                    source,
+                    preserved_sessions,
+                    reason,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn presence(&self, source: Option<Source>, path: &Path) -> LogPresence {
+        if self.seen.contains(path) {
+            return LogPresence::Seen;
+        }
+        match source.and_then(|s| self.roots.get(&s)) {
+            Some(RootScan::ReadExcept(missing))
+                if !missing.iter().any(|root| path.starts_with(root)) =>
+            {
+                LogPresence::ConfirmedMissing
+            }
+            _ => LogPresence::Unverified,
+        }
     }
 }
 
-pub(super) fn collect_sources(opts: &IndexOptions) -> ScanOutcome {
-    let mut out = ScanOutcome {
-        sources: Vec::new(),
-        set_aside: Vec::new(),
-        removal: RemovalGate::default(),
-        skipped: HashMap::new(),
-    };
-    classify_roots(Source::Claude, &[opts.claude_dir], &mut out);
-    let codex_roots: Vec<&Path> = [opts.codex_dir]
-        .into_iter()
-        .chain(opts.codex_archived_dir)
-        .collect();
-    classify_roots(Source::Codex, &codex_roots, &mut out);
-    out.set_aside = set_aside_compressed_copies_of_plain_logs(&mut out.sources);
-    out
+pub(super) fn collect_sources(opts: &IndexOptions) -> ScanCoverage {
+    let mut sources = Vec::new();
+    let claude = scan_roots(Source::Claude, [opts.claude_dir], &mut sources);
+    let codex = scan_roots(
+        Source::Codex,
+        [opts.codex_dir].into_iter().chain(opts.codex_archived_dir),
+        &mut sources,
+    );
+    ScanCoverage::new(
+        sources,
+        HashMap::from([(Source::Claude, claude), (Source::Codex, codex)]),
+    )
 }
 
-fn set_aside_compressed_copies_of_plain_logs(sources: &mut Vec<(PathBuf, Source)>) -> Vec<PathBuf> {
-    let plain: HashSet<PathBuf> = sources
-        .iter()
-        .filter(|(path, _)| !is_compressed_log(path))
-        .map(|(path, _)| path.clone())
-        .collect();
-    let (kept, set_aside): (Vec<_>, Vec<_>) =
-        mem::take(sources).into_iter().partition(|(path, _)| {
-            !is_compressed_log(path) || !plain.contains(&path.with_extension(""))
-        });
-    *sources = kept;
-    set_aside.into_iter().map(|(path, _)| path).collect()
-}
-
-fn classify_roots(source: Source, roots: &[&Path], out: &mut ScanOutcome) {
+fn scan_roots<'a>(
+    source: Source,
+    roots: impl IntoIterator<Item = &'a Path>,
+    logs: &mut Vec<(PathBuf, Source)>,
+) -> RootScan {
+    let mut missing = Vec::new();
     let mut any_present = false;
     let mut all_read = true;
     for root in roots {
@@ -137,7 +192,7 @@ fn classify_roots(source: Source, roots: &[&Path], out: &mut ScanOutcome) {
         match fs::metadata(root) {
             Ok(meta) if meta.is_dir() => {
                 any_present = true;
-                all_read &= collect_jsonl_files(root, &mut out.sources, source, 0);
+                all_read &= collect_jsonl_files(root, logs, source, 0);
             }
             Err(e)
                 if !matches!(
@@ -148,29 +203,15 @@ fn classify_roots(source: Source, roots: &[&Path], out: &mut ScanOutcome) {
                 warn!(path = %root.display(), error = %e, "cannot inspect root");
                 all_read = false;
             }
-            _ => out.removal.missing_roots.push((source, root.to_path_buf())),
+            _ => missing.push(root.to_path_buf()),
         }
     }
     if !all_read {
-        out.skipped
-            .insert(source, SkippedReason::IncompleteEnumeration);
+        RootScan::Incomplete
     } else if any_present {
-        out.removal.fully_read.insert(source);
-        if out.removal.missing_roots.iter().any(|(s, _)| *s == source) {
-            out.skipped.insert(
-                source,
-                SkippedReason::MissingRoot {
-                    others_reconciled: true,
-                },
-            );
-        }
+        RootScan::ReadExcept(missing)
     } else {
-        out.skipped.insert(
-            source,
-            SkippedReason::MissingRoot {
-                others_reconciled: false,
-            },
-        );
+        RootScan::Missing
     }
 }
 

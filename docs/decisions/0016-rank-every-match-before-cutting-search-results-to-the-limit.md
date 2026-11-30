@@ -7,6 +7,8 @@ scope: "src/search.rs candidate selection: the keyword-only path and the hybrid 
 
 # Rank Every Match Before Cutting Search Results to the Limit
 
+Keyword matches now accumulate per session while SQLite returns rows. Both ranking paths use `ranked_sessions` for the recency adjustment, cutoff, and skipped-session bound. DR 0018 supersedes the tie-position example below. See the [current search contracts](../search-routing.md).
+
 ## Context and Problem Statement
 
 `recall search --limit 1` could return a different session from the first result of the default limit (#416). The search cut its candidates to `3 x limit` first, and only then applied the recency blend (and, in hybrid search, the RRF fusion). The cut did not account for the score transforms that came after it. A session that the blend or the fusion would have lifted to the front never reached those steps.

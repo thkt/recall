@@ -1,6 +1,5 @@
 mod claude;
 mod codex;
-mod provenance;
 
 pub use claude::parse_claude_session;
 pub use codex::parse_codex_session;
@@ -82,12 +81,33 @@ pub struct Message {
     pub text: String,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SessionOrigin {
+    automation_observed: bool,
+    pub identity_conflict: bool,
+    pub has_records: bool,
+}
+
+impl SessionOrigin {
+    pub fn automated(&self) -> bool {
+        self.automation_observed && !self.identity_conflict
+    }
+}
+
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
 pub struct ParseResult {
     pub metadata: SessionData,
     pub messages: Vec<Message>,
     pub scanned_files: Vec<String>,
     pub diagnostics: LineDiagnostics,
-    pub origin: provenance::SessionOrigin,
+    pub origin: SessionOrigin,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -137,7 +157,7 @@ pub(crate) fn parse_session_including_empty(
 
 pub(crate) struct ClassificationRead {
     pub session_id: String,
-    pub origin: provenance::SessionOrigin,
+    pub origin: SessionOrigin,
     pub diagnostics: LineDiagnostics,
 }
 
@@ -146,27 +166,25 @@ pub(crate) fn parse_classification(
     path: &Path,
     source: Source,
 ) -> Result<Option<ClassificationRead>> {
-    use provenance::{ClaudeOrigin, CodexOrigin};
     let Some(session_id) = session_id_from_path(path) else {
         return Ok(None);
     };
     let reader = session_log_reader(file, path)?;
     let (session_id, origin, diagnostics) = match source {
         Source::Claude => {
-            let mut origin = ClaudeOrigin::new(path, &session_id);
+            let mut log = claude::ClaudeOrigin::new(path, &session_id);
             let diagnostics = scan_jsonl_reader(reader, |entry| {
-                origin.observe(&claude::ClaudeEntry::from_json(entry));
+                log.observe(entry);
             })?;
-            let origin = origin.finish();
+            let origin = log.origin;
             (session_id, origin, diagnostics)
         }
         Source::Codex => {
-            let mut origin = CodexOrigin::new(session_id);
+            let mut log = codex::CodexLog::new(session_id);
             let diagnostics = scan_jsonl_reader(reader, |entry| {
-                origin.observe(&codex::CodexEntry::from_json(entry));
+                log.observe(entry);
             })?;
-            let (session_id, origin) = origin.finish();
-            (session_id, origin, diagnostics)
+            (log.session_id, log.origin, diagnostics)
         }
     };
     Ok(Some(ClassificationRead {
@@ -394,4 +412,22 @@ fn assert_classification_matches(path: &Path, source: Source, full: &ParseResult
     assert_eq!(classification.session_id, full.metadata.session_id);
     assert_eq!(classification.origin, full.origin);
     assert_eq!(classification.diagnostics, full.diagnostics);
+}
+
+#[cfg(test)]
+fn turns(parsed: &ParseResult) -> Vec<(Role, &str)> {
+    parsed
+        .messages
+        .iter()
+        .map(|m| (m.role, m.text.as_str()))
+        .collect()
+}
+
+#[cfg(test)]
+fn parse_checked_session(path: &Path, source: Source) -> ParseResult {
+    let parsed = parse_session_including_empty(path, source)
+        .unwrap()
+        .unwrap();
+    assert_classification_matches(path, source, &parsed);
+    parsed
 }

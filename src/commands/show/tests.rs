@@ -1,240 +1,71 @@
-use std::process::ExitCode;
+use serde_json::json;
 
 use crate::commands::open_or_create_db;
 use crate::db;
-use crate::test_support::{bare_empty_db, printed_envelope, reported};
+use crate::test_support::{bare_empty_db, command_index, printed_envelope};
 
 use super::*;
 
-fn index_where_abc_456_shares_the_prefix_of_abc_123() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::TempDir::new().unwrap();
-    let db_path = dir.path().join("recall.db");
-    open_or_create_db(&db_path)
-        .unwrap()
-        .execute_batch(
-            "INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime) VALUES
-                 ('abc-123', 'claude', '/path/f.jsonl', '/proj', 'my-slug', 1709251200000, 0.0),
-                 ('abc-456', 'claude', '/path/g.jsonl', '/proj', 'other-slug', 1709251200000, 0.0);
-             INSERT INTO messages (session_id, role, text) VALUES
-                 ('abc-123', 'user', 'hello world'),
-                 ('abc-123', 'assistant', 'hi there');",
-        )
-        .unwrap();
-    (dir, db_path)
+fn assert_usage_error(error: &anyhow::Error, expected: &str) {
+    assert!(
+        matches!(error.downcast_ref(), Some(RecallError::Usage(message)) if message == expected),
+        "{error:#}"
+    );
 }
 
 #[test]
-fn show_prints_every_message_of_an_exactly_matching_session_under_its_metadata() {
-    let (_dir, db_path) = index_where_abc_456_shares_the_prefix_of_abc_123();
+fn an_unknown_stored_source_is_shown_as_claude() {
+    let (_dir, path) = command_index(|conn| {
+        db::seed_session(conn, "xyz");
+        conn.execute("UPDATE sessions SET source='bogus'", [])
+            .unwrap();
+    });
+    let out = run_show("xyz", false, None, 0, &Some(path)).unwrap();
+    assert!(out.markdown.contains("- source: claude\n"));
+    assert_eq!(out.data["source"], "claude");
+    assert_eq!(out.data["messages"], serde_json::json!([]));
+}
 
-    let out = run_show("abc-123", false, None, DEFAULT_WINDOW, &Some(db_path)).unwrap();
-
-    assert_eq!(
-        out.markdown,
-        concat!(
-            "# my-slug\n",
-            "- session_id: abc-123\n",
-            "- date: 2024-03-01\n",
-            "- project: /proj\n",
-            "- source: claude\n",
-            "\n",
-            "## [user]\n",
-            "hello world\n",
-            "\n",
-            "## [assistant]\n",
-            "hi there\n",
-            "\n",
-        )
+// Expected output for a session inserted by db::seed_session.
+fn assert_window(
+    out: &CommandOutput,
+    session: &str,
+    chunk: i64,
+    window: i64,
+    file_line: &str,
+    rows: &[(i64, &str, &str, bool)],
+) {
+    let mut markdown = format!(
+        "# slug\n- session_id: {session}\n- date: 1970-01-01\n- project: /p\n- source: claude\n- chunk: {chunk}\n- window: {window}\n{file_line}\n"
     );
+    let mut messages = Vec::new();
+    for &(rowid, role, text, in_chunk) in rows {
+        let marker = if in_chunk { " (chunk)" } else { "" };
+        writeln!(markdown, "## [{role}]{marker}\n{text}\n").unwrap();
+        messages.push(
+            serde_json::json!({ "rowid": rowid, "role": role, "text": text, "in_chunk": in_chunk }),
+        );
+    }
+    assert_eq!(out.markdown, markdown);
     assert_eq!(
-        printed_envelope(&out),
+        printed_envelope(out),
         serde_json::json!({
             "data": {
-                "messages": [
-                    { "role": "user", "text": "hello world" },
-                    { "role": "assistant", "text": "hi there" },
-                ],
-                "project": "/proj",
-                "session_id": "abc-123",
-                "slug": "my-slug",
-                "source": "claude",
-                "timestamp": 1709251200000_i64,
+                "chunk": chunk, "window": window, "messages": messages,
+                "project": "/p", "session_id": session, "slug": "slug", "source": "claude", "timestamp": 0,
             },
-            "degraded": false,
-            "notes": [],
-        })
-    );
-}
-
-#[test]
-fn show_of_a_unique_id_prefix_prints_that_session() {
-    let (_dir, db_path) = index_where_abc_456_shares_the_prefix_of_abc_123();
-
-    let out = run_show("abc-1", false, None, DEFAULT_WINDOW, &Some(db_path)).unwrap();
-
-    assert_eq!(
-        out.markdown,
-        concat!(
-            "# my-slug\n",
-            "- session_id: abc-123\n",
-            "- date: 2024-03-01\n",
-            "- project: /proj\n",
-            "- source: claude\n",
-            "\n",
-            "## [user]\n",
-            "hello world\n",
-            "\n",
-            "## [assistant]\n",
-            "hi there\n",
-            "\n",
-        )
-    );
-    assert_eq!(
-        printed_envelope(&out),
-        serde_json::json!({
-            "data": {
-                "messages": [
-                    { "role": "user", "text": "hello world" },
-                    { "role": "assistant", "text": "hi there" },
-                ],
-                "project": "/proj",
-                "session_id": "abc-123",
-                "slug": "my-slug",
-                "source": "claude",
-                "timestamp": 1709251200000_i64,
-            },
-            "degraded": false,
-            "notes": [],
-        })
-    );
-}
-
-#[test]
-fn show_of_a_prefix_shared_by_two_sessions_is_a_usage_error_listing_both() {
-    let (_dir, db_path) = index_where_abc_456_shares_the_prefix_of_abc_123();
-
-    let err = run_show("abc", false, None, DEFAULT_WINDOW, &Some(db_path)).unwrap_err();
-
-    assert_eq!(
-        reported(&err),
-        (
-            ExitCode::from(64),
-            r#"{"error":{"code":"USAGE_ERROR","message":"Multiple sessions match 'abc':\n  abc-123  my-slug\n  abc-456  other-slug\nNarrow the session ID prefix to match exactly one session","next_step":"See `recall --help`; if the index is missing, run `recall index` first.","retryable":false}}"#.to_owned()
-        )
-    );
-}
-
-#[test]
-fn show_of_an_unknown_id_is_a_usage_error_naming_it() {
-    let (_dir, db_path) = index_where_abc_456_shares_the_prefix_of_abc_123();
-
-    let err = run_show("zzz", false, None, DEFAULT_WINDOW, &Some(db_path)).unwrap_err();
-
-    assert_eq!(
-        reported(&err),
-        (
-            ExitCode::from(64),
-            r#"{"error":{"code":"USAGE_ERROR","message":"No session found matching 'zzz'","next_step":"See `recall --help`; if the index is missing, run `recall index` first.","retryable":false}}"#.to_owned()
-        )
-    );
-}
-
-#[test]
-fn verbose_show_adds_the_session_file_to_the_header() {
-    let (_dir, db_path) = index_where_abc_456_shares_the_prefix_of_abc_123();
-
-    let out = run_show("abc-123", true, None, DEFAULT_WINDOW, &Some(db_path)).unwrap();
-
-    assert_eq!(
-        out.markdown,
-        concat!(
-            "# my-slug\n",
-            "- session_id: abc-123\n",
-            "- date: 2024-03-01\n",
-            "- project: /proj\n",
-            "- source: claude\n",
-            "- file: /path/f.jsonl\n",
-            "\n",
-            "## [user]\n",
-            "hello world\n",
-            "\n",
-            "## [assistant]\n",
-            "hi there\n",
-            "\n",
-        )
-    );
-    assert_eq!(
-        printed_envelope(&out),
-        serde_json::json!({
-            "data": {
-                "messages": [
-                    { "role": "user", "text": "hello world" },
-                    { "role": "assistant", "text": "hi there" },
-                ],
-                "project": "/proj",
-                "session_id": "abc-123",
-                "slug": "my-slug",
-                "source": "claude",
-                "timestamp": 1709251200000_i64,
-            },
-            "degraded": false,
-            "notes": [],
-        })
-    );
-}
-
-#[test]
-fn show_prints_an_unknown_stored_source_as_claude() {
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = db_dir.path().join("recall.db");
-    open_or_create_db(&db_path)
-        .unwrap()
-        .execute(
-            "INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime)
-                 VALUES ('xyz-1', 'bogus', '/f', '/p', 'odd-slug', 1709251200000, 0.0)",
-            [],
-        )
-        .unwrap();
-
-    let out = run_show("xyz-1", false, None, DEFAULT_WINDOW, &Some(db_path)).unwrap();
-
-    assert_eq!(
-        out.markdown,
-        concat!(
-            "# odd-slug\n",
-            "- session_id: xyz-1\n",
-            "- date: 2024-03-01\n",
-            "- project: /p\n",
-            "- source: claude\n",
-            "\n",
-        )
-    );
-    assert_eq!(
-        printed_envelope(&out),
-        serde_json::json!({
-            "data": {
-                "messages": [],
-                "project": "/p",
-                "session_id": "xyz-1",
-                "slug": "odd-slug",
-                "source": "claude",
-                "timestamp": 1709251200000_i64,
-            },
-            "degraded": false,
-            "notes": [],
+            "degraded": false, "notes": [],
         })
     );
 }
 
 #[test]
 fn windowed_show_prints_only_same_session_messages_within_the_window() {
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = db_dir.path().join("recall.db");
-    let conn = open_or_create_db(&db_path).unwrap();
-    db::seed_session(&conn, "sessA");
-    db::seed_session(&conn, "sessB");
-    conn.execute_batch(
-        "INSERT INTO messages (rowid, session_id, role, text) VALUES
+    let (_dir, db_path) = command_index(|conn| {
+        db::seed_session(conn, "sessA");
+        db::seed_session(conn, "sessB");
+        conn.execute_batch(
+            "INSERT INTO messages (rowid, session_id, role, text) VALUES
              (1, 'sessA', 'user', 'AMSG0'), (2, 'sessB', 'user', 'BMSG0'),
              (3, 'sessA', 'user', 'AMSG1'), (4, 'sessB', 'user', 'BMSG1'),
              (5, 'sessA', 'user', 'AMSG2'), (6, 'sessB', 'user', 'BMSG2'),
@@ -244,297 +75,105 @@ fn windowed_show_prints_only_same_session_messages_within_the_window() {
              (13, 'sessA', 'user', 'AMSG6'), (14, 'sessB', 'user', 'BMSG6');
          INSERT INTO qa_chunks (id, session_id, content, timestamp, src_rowid_lo, src_rowid_hi)
              VALUES (100, 'sessA', 'AMSG3_BODY', 0, 7, 7);",
-    )
-    .unwrap();
-    drop(conn);
+        )
+        .unwrap();
+    });
 
     let out = run_show("sessA", false, Some(100), 2, &Some(db_path)).unwrap();
 
-    assert_eq!(
-        out.markdown,
-        concat!(
-            "# slug\n",
-            "- session_id: sessA\n",
-            "- date: 1970-01-01\n",
-            "- project: /p\n",
-            "- source: claude\n",
-            "- chunk: 100\n",
-            "- window: 2\n",
-            "\n",
-            "## [user]\n",
-            "AMSG1\n",
-            "\n",
-            "## [user]\n",
-            "AMSG2\n",
-            "\n",
-            "## [user] (chunk)\n",
-            "AMSG3_BODY\n",
-            "\n",
-            "## [user]\n",
-            "AMSG4\n",
-            "\n",
-            "## [user]\n",
-            "AMSG5\n",
-            "\n",
-        )
-    );
-    assert_eq!(
-        printed_envelope(&out),
-        serde_json::json!({
-            "data": {
-                "chunk": 100,
-                "messages": [
-                    { "in_chunk": false, "role": "user", "rowid": 3, "text": "AMSG1" },
-                    { "in_chunk": false, "role": "user", "rowid": 5, "text": "AMSG2" },
-                    { "in_chunk": true, "role": "user", "rowid": 7, "text": "AMSG3_BODY" },
-                    { "in_chunk": false, "role": "user", "rowid": 9, "text": "AMSG4" },
-                    { "in_chunk": false, "role": "user", "rowid": 11, "text": "AMSG5" },
-                ],
-                "project": "/p",
-                "session_id": "sessA",
-                "slug": "slug",
-                "source": "claude",
-                "timestamp": 0,
-                "window": 2,
-            },
-            "degraded": false,
-            "notes": [],
-        })
-    );
-}
-
-#[test]
-fn verbose_show_of_a_chunk_without_a_message_range_prints_its_body_and_points_to_the_full_show() {
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = db_dir.path().join("recall.db");
-    let conn = open_or_create_db(&db_path).unwrap();
-    db::seed_session(&conn, "s1");
-    db::seed_chunk(&conn, 200, "legacy chunk body");
-    drop(conn);
-
-    let out = run_show("s1", true, Some(200), 3, &Some(db_path)).unwrap();
-
-    assert_eq!(
-        out.markdown,
-        concat!(
-            "# slug\n",
-            "- session_id: s1\n",
-            "- date: 1970-01-01\n",
-            "- project: /p\n",
-            "- source: claude\n",
-            "- chunk: 200\n",
-            "- file: /f\n",
-            "\n",
-            "legacy chunk body\n",
-            "\n",
-            "This chunk predates message-range tracking; run `recall show s1` for the full conversation.\n",
-        )
-    );
-    assert_eq!(
-        printed_envelope(&out),
-        serde_json::json!({
-            "data": {
-                "chunk": 200,
-                "content": "legacy chunk body",
-                "next_step": "This chunk predates message-range tracking; run `recall show s1` for the full conversation.",
-                "project": "/p",
-                "session_id": "s1",
-                "slug": "slug",
-                "source": "claude",
-                "timestamp": 0,
-                "windowed": false,
-            },
-            "degraded": false,
-            "notes": [],
-        })
-    );
-}
-
-#[test]
-fn windowed_show_errors_when_chunk_id_is_absent() {
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = db_dir.path().join("recall.db");
-    db::seed_session(&open_or_create_db(&db_path).unwrap(), "w1");
-
-    let err = run_show("w1", false, Some(999), 2, &Some(db_path)).unwrap_err();
-
-    assert_eq!(
-        reported(&err),
-        (
-            ExitCode::from(64),
-            r#"{"error":{"code":"USAGE_ERROR","message":"No chunk found with id 999","next_step":"See `recall --help`; if the index is missing, run `recall index` first.","retryable":false}}"#.to_owned()
-        )
-    );
-}
-
-#[test]
-fn windowed_show_errors_when_chunk_belongs_to_another_session() {
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = db_dir.path().join("recall.db");
-    let conn = open_or_create_db(&db_path).unwrap();
-    db::seed_session(&conn, "w1");
-    db::seed_session(&conn, "w2");
-    conn.execute_batch(
-        "INSERT INTO messages (rowid, session_id, role, text) VALUES (1, 'w2', 'user', 'body');
-         INSERT INTO qa_chunks (id, session_id, content, timestamp, src_rowid_lo, src_rowid_hi)
-             VALUES (50, 'w2', 'body', 0, 1, 1);",
-    )
-    .unwrap();
-    drop(conn);
-
-    let err = run_show("w1", false, Some(50), 2, &Some(db_path)).unwrap_err();
-
-    assert_eq!(
-        reported(&err),
-        (
-            ExitCode::from(64),
-            r#"{"error":{"code":"USAGE_ERROR","message":"chunk 50 belongs to session 'w2', not 'w1'","next_step":"See `recall --help`; if the index is missing, run `recall index` first.","retryable":false}}"#.to_owned()
-        )
+    assert_window(
+        &out,
+        "sessA",
+        100,
+        2,
+        "",
+        &[
+            (3, "user", "AMSG1", false),
+            (5, "user", "AMSG2", false),
+            (7, "user", "AMSG3_BODY", true),
+            (9, "user", "AMSG4", false),
+            (11, "user", "AMSG5", false),
+        ],
     );
 }
 
 #[test]
 fn windowed_show_cuts_a_message_at_4000_characters_and_marks_the_cut() {
     let three_bytes_in_utf8 = "界";
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = db_dir.path().join("recall.db");
-    let conn = open_or_create_db(&db_path).unwrap();
-    db::seed_session(&conn, "w1");
-    conn.execute(
-        "INSERT INTO messages (rowid, session_id, role, text) VALUES
+    let (_dir, db_path) = command_index(|conn| {
+        db::seed_session(conn, "w1");
+        conn.execute(
+            "INSERT INTO messages (rowid, session_id, role, text) VALUES
              (1, 'w1', 'user', ?1),
              (2, 'w1', 'user', ?2)",
-        [
-            format!("{}{}", "a".repeat(3990), three_bytes_in_utf8.repeat(10)),
-            format!("{}{}", "a".repeat(3990), three_bytes_in_utf8.repeat(11)),
-        ],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO qa_chunks (id, session_id, content, timestamp, src_rowid_lo, src_rowid_hi)
+            [
+                format!("{}{}", "a".repeat(3990), three_bytes_in_utf8.repeat(10)),
+                format!(
+                    "{}\x1b[31m{}",
+                    "a".repeat(3990),
+                    three_bytes_in_utf8.repeat(11)
+                ),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO qa_chunks (id, session_id, content, timestamp, src_rowid_lo, src_rowid_hi)
              VALUES (60, 'w1', 'body', 0, 2, 2)",
-        [],
-    )
-    .unwrap();
-    drop(conn);
+            [],
+        )
+        .unwrap();
+    });
 
     let out = run_show("w1", false, Some(60), 1, &Some(db_path)).unwrap();
 
-    assert_eq!(
-        out.markdown,
-        format!(
-            concat!(
-                "# slug\n",
-                "- session_id: w1\n",
-                "- date: 1970-01-01\n",
-                "- project: /p\n",
-                "- source: claude\n",
-                "- chunk: 60\n",
-                "- window: 1\n",
-                "\n",
-                "## [user]\n",
-                "{}{}\n",
-                "\n",
-                "## [user] (chunk)\n",
-                "{}{}…\n",
-                "\n",
+    assert_window(
+        &out,
+        "w1",
+        60,
+        1,
+        "",
+        &[
+            (
+                1,
+                "user",
+                &format!("{}{}", "a".repeat(3990), three_bytes_in_utf8.repeat(10)),
+                false,
             ),
-            "a".repeat(3990),
-            three_bytes_in_utf8.repeat(10),
-            "a".repeat(3990),
-            three_bytes_in_utf8.repeat(10),
-        )
-    );
-    assert_eq!(
-        printed_envelope(&out),
-        serde_json::json!({
-            "data": {
-                "chunk": 60,
-                "messages": [
-                    {
-                        "in_chunk": false,
-                        "role": "user",
-                        "rowid": 1,
-                        "text": format!("{}{}", "a".repeat(3990), three_bytes_in_utf8.repeat(10)),
-                    },
-                    {
-                        "in_chunk": true,
-                        "role": "user",
-                        "rowid": 2,
-                        "text": format!("{}{}…", "a".repeat(3990), three_bytes_in_utf8.repeat(10)),
-                    },
-                ],
-                "project": "/p",
-                "session_id": "w1",
-                "slug": "slug",
-                "source": "claude",
-                "timestamp": 0,
-                "window": 1,
-            },
-            "degraded": false,
-            "notes": [],
-        })
+            (
+                2,
+                "user",
+                &format!("{}{}…", "a".repeat(3990), three_bytes_in_utf8.repeat(10)),
+                true,
+            ),
+        ],
     );
 }
 
 #[test]
 fn windowed_show_renders_metadata_only_when_range_matches_no_message() {
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = db_dir.path().join("recall.db");
-    let conn = open_or_create_db(&db_path).unwrap();
-    db::seed_session(&conn, "w1");
-    conn.execute_batch(
-        "INSERT INTO messages (rowid, session_id, role, text) VALUES
+    let (_dir, db_path) = command_index(|conn| {
+        db::seed_session(conn, "w1");
+        conn.execute_batch(
+            "INSERT INTO messages (rowid, session_id, role, text) VALUES
              (1, 'w1', 'user', 'M0'),
              (2, 'w1', 'user', 'M1');
          INSERT INTO qa_chunks (id, session_id, content, timestamp, src_rowid_lo, src_rowid_hi)
              VALUES (70, 'w1', 'orphan-range', 0, 100000, 100001);",
-    )
-    .unwrap();
-    drop(conn);
+        )
+        .unwrap();
+    });
 
     let out = run_show("w1", false, Some(70), 2, &Some(db_path)).unwrap();
 
-    assert_eq!(
-        out.markdown,
-        concat!(
-            "# slug\n",
-            "- session_id: w1\n",
-            "- date: 1970-01-01\n",
-            "- project: /p\n",
-            "- source: claude\n",
-            "- chunk: 70\n",
-            "- window: 2\n",
-            "\n",
-        )
-    );
-    assert_eq!(
-        printed_envelope(&out),
-        serde_json::json!({
-            "data": {
-                "chunk": 70,
-                "messages": [],
-                "project": "/p",
-                "session_id": "w1",
-                "slug": "slug",
-                "source": "claude",
-                "timestamp": 0,
-                "window": 2,
-            },
-            "degraded": false,
-            "notes": [],
-        })
-    );
+    assert_window(&out, "w1", 70, 2, "", &[]);
 }
 
 #[test]
 fn verbose_windowed_show_prints_the_file_and_flags_the_chunk_messages() {
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = db_dir.path().join("recall.db");
-    let conn = open_or_create_db(&db_path).unwrap();
-    db::seed_session(&conn, "s1");
-    conn.execute_batch(
-        "INSERT INTO messages (rowid, session_id, role, text) VALUES
+    let (_dir, db_path) = command_index(|conn| {
+        db::seed_session(conn, "s1");
+        conn.execute_batch(
+            "INSERT INTO messages (rowid, session_id, role, text) VALUES
              (1, 's1', 'user', 'm0'),
              (2, 's1', 'assistant', 'm1'),
              (3, 's1', 'user', 'm2'),
@@ -542,59 +181,24 @@ fn verbose_windowed_show_prints_the_file_and_flags_the_chunk_messages() {
              (5, 's1', 'user', 'm4');
          INSERT INTO qa_chunks (id, session_id, content, timestamp, src_rowid_lo, src_rowid_hi)
              VALUES (1, 's1', 'm1 m2', 0, 2, 3);",
-    )
-    .unwrap();
-    drop(conn);
+        )
+        .unwrap();
+    });
 
     let out = run_show("s1", true, Some(1), 1, &Some(db_path)).unwrap();
 
-    assert_eq!(
-        out.markdown,
-        concat!(
-            "# slug\n",
-            "- session_id: s1\n",
-            "- date: 1970-01-01\n",
-            "- project: /p\n",
-            "- source: claude\n",
-            "- chunk: 1\n",
-            "- window: 1\n",
-            "- file: /f\n",
-            "\n",
-            "## [user]\n",
-            "m0\n",
-            "\n",
-            "## [assistant] (chunk)\n",
-            "m1\n",
-            "\n",
-            "## [user] (chunk)\n",
-            "m2\n",
-            "\n",
-            "## [assistant]\n",
-            "m3\n",
-            "\n",
-        )
-    );
-    assert_eq!(
-        printed_envelope(&out),
-        serde_json::json!({
-            "data": {
-                "chunk": 1,
-                "messages": [
-                    { "in_chunk": false, "role": "user", "rowid": 1, "text": "m0" },
-                    { "in_chunk": true, "role": "assistant", "rowid": 2, "text": "m1" },
-                    { "in_chunk": true, "role": "user", "rowid": 3, "text": "m2" },
-                    { "in_chunk": false, "role": "assistant", "rowid": 4, "text": "m3" },
-                ],
-                "project": "/p",
-                "session_id": "s1",
-                "slug": "slug",
-                "source": "claude",
-                "timestamp": 0,
-                "window": 1,
-            },
-            "degraded": false,
-            "notes": [],
-        })
+    assert_window(
+        &out,
+        "s1",
+        1,
+        1,
+        "- file: /f\n",
+        &[
+            (1, "user", "m0", false),
+            (2, "assistant", "m1", true),
+            (3, "user", "m2", true),
+            (4, "assistant", "m3", false),
+        ],
     );
 }
 
@@ -605,21 +209,12 @@ fn show_on_a_database_file_without_tables_is_a_usage_error_asking_to_run_index()
 
     let err = run_show("deadbeef", false, None, DEFAULT_WINDOW, &Some(db_path)).unwrap_err();
 
-    assert_eq!(
-        reported(&err),
-        (
-            ExitCode::from(64),
-            r#"{"error":{"code":"USAGE_ERROR","message":"Database not found. Run `recall index` first.","next_step":"See `recall --help`; if the index is missing, run `recall index` first.","retryable":false}}"#.to_owned()
-        )
-    );
+    assert_usage_error(&err, "Database not found. Run `recall index` first.");
 }
 
 fn index_with_control_characters() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::TempDir::new().unwrap();
-    let db_path = dir.path().join("recall.db");
-    open_or_create_db(&db_path)
-        .unwrap()
-        .execute_batch(
+    command_index(|conn| {
+        conn.execute_batch(
             "INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime)
                  VALUES ('abc' || char(7) || '-123', 'claude', '/logs/' || char(27) || '[2Jf.jsonl',
                          '/work/' || char(27) || ']0;PROJ' || char(7) || 'app',
@@ -632,140 +227,96 @@ fn index_with_control_characters() -> (tempfile::TempDir, PathBuf) {
                  (2, 'abc' || char(7) || '-123', 'legacy ' || char(27) || '[31mbody' || char(27) || '[0m', 1709251200000, NULL, NULL);",
         )
         .unwrap();
-    (dir, db_path)
+    })
 }
 
 #[test]
-fn show_strips_control_characters_from_the_session_fields_and_messages_it_prints() {
-    let (_dir, db_path) = index_with_control_characters();
-
-    let out = run_show("abc", true, None, DEFAULT_WINDOW, &Some(db_path)).unwrap();
-
-    assert_eq!(
-        out.markdown,
-        concat!(
-            "# fix-login\n",
-            "- session_id: abc-123\n",
-            "- date: 2024-03-01\n",
-            "- project: /work/app\n",
-            "- source: claude\n",
-            "- file: /logs/f.jsonl\n",
-            "\n",
-            "## [user]\n",
-            "run make\n",
-            "\n",
-            "## [assistant]\n",
-            "done\n",
-            "\n",
-        )
-    );
-    assert_eq!(
-        printed_envelope(&out),
-        serde_json::json!({
-            "data": {
-                "messages": [
-                    { "role": "user", "text": "run make" },
-                    { "role": "assistant", "text": "done" },
-                ],
-                "project": "/work/app",
-                "session_id": "abc-123",
-                "slug": "fix-login",
-                "source": "claude",
-                "timestamp": 1709251200000_i64,
-            },
-            "degraded": false,
-            "notes": [],
-        })
-    );
-}
-
-#[test]
-fn windowed_show_strips_control_characters_from_the_session_fields_and_messages_it_prints() {
-    let (_dir, db_path) = index_with_control_characters();
-
-    let out = run_show("abc", false, Some(1), 3, &Some(db_path)).unwrap();
-
-    assert_eq!(
-        out.markdown,
-        concat!(
-            "# fix-login\n",
-            "- session_id: abc-123\n",
-            "- date: 2024-03-01\n",
-            "- project: /work/app\n",
-            "- source: claude\n",
-            "- chunk: 1\n",
-            "- window: 3\n",
-            "\n",
-            "## [user] (chunk)\n",
-            "run make\n",
-            "\n",
-            "## [assistant] (chunk)\n",
-            "done\n",
-            "\n",
-        )
-    );
-    assert_eq!(
-        printed_envelope(&out),
-        serde_json::json!({
-            "data": {
-                "chunk": 1,
-                "messages": [
-                    { "in_chunk": true, "role": "user", "rowid": 1, "text": "run make" },
-                    { "in_chunk": true, "role": "assistant", "rowid": 2, "text": "done" },
-                ],
-                "project": "/work/app",
-                "session_id": "abc-123",
-                "slug": "fix-login",
-                "source": "claude",
-                "timestamp": 1709251200000_i64,
-                "window": 3,
-            },
-            "degraded": false,
-            "notes": [],
-        })
-    );
-}
-
-#[test]
-fn show_of_a_chunk_without_a_message_range_strips_control_characters_from_the_session_fields_and_body()
- {
-    let (_dir, db_path) = index_with_control_characters();
-
-    let out = run_show("abc", false, Some(2), 3, &Some(db_path)).unwrap();
-
-    assert_eq!(
-        out.markdown,
-        concat!(
-            "# fix-login\n",
-            "- session_id: abc-123\n",
-            "- date: 2024-03-01\n",
-            "- project: /work/app\n",
-            "- source: claude\n",
+fn full_window_and_legacy_outputs_keep_their_fields_and_strip_controls() {
+    let (_dir, path) = index_with_control_characters();
+    let path = Some(path);
+    let header = "# fix-login\n- session_id: abc-123\n- date: 2024-03-01\n- project: /work/app\n- source: claude\n";
+    let hint = "This chunk predates message-range tracking; run `recall show abc-123` for the full conversation.";
+    for (chunk, extra, body, fields) in [
+        (
+            None,
+            "",
+            "## [user]\nrun make\n\n## [assistant]\ndone\n\n".to_owned(),
+            json!({"messages": [
+                {"role": "user", "text": "run make"},
+                {"role": "assistant", "text": "done"}
+            ]}),
+        ),
+        (
+            Some(1),
+            "- chunk: 1\n- window: 3\n",
+            "## [user] (chunk)\nrun make\n\n## [assistant] (chunk)\ndone\n\n".to_owned(),
+            json!({"chunk": 1, "window": 3, "messages": [
+                {"role": "user", "text": "run make", "rowid": 1, "in_chunk": true},
+                {"role": "assistant", "text": "done", "rowid": 2, "in_chunk": true}
+            ]}),
+        ),
+        (
+            Some(2),
             "- chunk: 2\n",
-            "\n",
-            "legacy body\n",
-            "\n",
-            "This chunk predates message-range tracking; run `recall show abc-123` for the full conversation.\n",
+            format!("legacy body\n\n{hint}\n"),
+            json!({"chunk": 2, "content": "legacy body", "windowed": false, "next_step": hint}),
+        ),
+    ] {
+        let mut expected = json!({"session_id":"abc-123","slug":"fix-login","source":"claude",
+            "project":"/work/app","timestamp":1709251200000_i64});
+        expected
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        for (id, verbose, file) in [
+            ("abc", false, ""),
+            ("abc\x07-123", true, "- file: /logs/f.jsonl\n"),
+        ] {
+            let out = run_show(id, verbose, chunk, 3, &path).unwrap();
+            assert_eq!(out.markdown, format!("{header}{extra}{file}\n{body}"));
+            assert_eq!(
+                printed_envelope(&out),
+                json!({"data":expected,"degraded":false,"notes":[]})
+            );
+        }
+    }
+}
+
+#[test]
+fn a_partial_saved_range_uses_the_legacy_body_and_the_radius_is_bounded() {
+    let (_dir, path) = index_with_control_characters();
+    let conn = open_or_create_db(&path).unwrap();
+    for (requested, expected) in [(-1, 0), (51, 50)] {
+        let (_, content) = read::load(&conn, "abc", Some(1), requested).unwrap();
+        let Content::Messages {
+            window: Some(w), ..
+        } = content
+        else {
+            panic!("expected a message window")
+        };
+        assert_eq!(w.radius, expected);
+    }
+    for (lo, hi) in [(Some(1), None), (None, Some(2))] {
+        conn.execute(
+            "UPDATE qa_chunks SET src_rowid_lo=?1, src_rowid_hi=?2 WHERE id=2",
+            [lo, hi],
         )
-    );
-    assert_eq!(
-        printed_envelope(&out),
-        serde_json::json!({
-            "data": {
-                "chunk": 2,
-                "content": "legacy body",
-                "next_step": "This chunk predates message-range tracking; run `recall show abc-123` for the full conversation.",
-                "project": "/work/app",
-                "session_id": "abc-123",
-                "slug": "fix-login",
-                "source": "claude",
-                "timestamp": 1709251200000_i64,
-                "windowed": false,
-            },
-            "degraded": false,
-            "notes": [],
-        })
-    );
+        .unwrap();
+        let (_, content) = read::load(&conn, "abc", Some(2), 3).unwrap();
+        assert!(matches!(content, Content::Legacy { chunk: 2, .. }));
+    }
+}
+
+#[test]
+fn missing_session_or_chunk_reports_which_id_failed() {
+    let (_dir, path) = index_with_control_characters();
+    let path = Some(path);
+    for (id, chunk, expected) in [
+        ("zzz", None, "No session found matching 'zzz'"),
+        ("abc", Some(999), "No chunk found with id 999"),
+    ] {
+        assert_usage_error(&run_show(id, false, chunk, 0, &path).unwrap_err(), expected);
+    }
 }
 
 #[test]
@@ -783,12 +334,9 @@ fn show_of_a_prefix_shared_by_two_sessions_strips_control_characters_from_the_li
 
     let err = run_show("abc", false, None, DEFAULT_WINDOW, &Some(db_path)).unwrap_err();
 
-    assert_eq!(
-        reported(&err),
-        (
-            ExitCode::from(64),
-            r#"{"error":{"code":"USAGE_ERROR","message":"Multiple sessions match 'abc':\n  abc-123  fix-login\n  abc-456  other\nNarrow the session ID prefix to match exactly one session","next_step":"See `recall --help`; if the index is missing, run `recall index` first.","retryable":false}}"#.to_owned()
-        )
+    assert_usage_error(
+        &err,
+        "Multiple sessions match 'abc':\n  abc-123  fix-login\n  abc-456  other\nNarrow the session ID prefix to match exactly one session",
     );
 }
 
@@ -799,75 +347,28 @@ fn windowed_show_of_another_sessions_chunk_strips_control_characters_from_the_ow
 
     let err = run_show("w1", false, Some(1), 2, &Some(db_path)).unwrap_err();
 
-    assert_eq!(
-        reported(&err),
-        (
-            ExitCode::from(64),
-            r#"{"error":{"code":"USAGE_ERROR","message":"chunk 1 belongs to session 'abc-123', not 'w1'","next_step":"See `recall --help`; if the index is missing, run `recall index` first.","retryable":false}}"#.to_owned()
-        )
-    );
+    assert_usage_error(&err, "chunk 1 belongs to session 'abc-123', not 'w1'");
 }
 
 #[test]
-fn windowed_show_removes_control_characters_before_cutting_a_message_at_4000_characters() {
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = db_dir.path().join("recall.db");
-    let conn = open_or_create_db(&db_path).unwrap();
-    db::seed_session(&conn, "w1");
-    conn.execute(
-        "INSERT INTO messages (rowid, session_id, role, text) VALUES (1, 'w1', 'user', ?1)",
-        [format!("{}\x1b[31mtail", "a".repeat(3997))],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO qa_chunks (id, session_id, content, timestamp, src_rowid_lo, src_rowid_hi)
-             VALUES (60, 'w1', 'body', 0, 1, 1)",
-        [],
-    )
-    .unwrap();
-    drop(conn);
-
-    let out = run_show("w1", false, Some(60), 0, &Some(db_path)).unwrap();
-
-    assert_eq!(
-        out.markdown,
-        format!(
-            concat!(
-                "# slug\n",
-                "- session_id: w1\n",
-                "- date: 1970-01-01\n",
-                "- project: /p\n",
-                "- source: claude\n",
-                "- chunk: 60\n",
-                "- window: 0\n",
-                "\n",
-                "## [user] (chunk)\n",
-                "{}tai…\n",
-                "\n",
-            ),
-            "a".repeat(3997),
-        )
-    );
-    assert_eq!(
-        printed_envelope(&out),
-        serde_json::json!({
-            "data": {
-                "chunk": 60,
-                "messages": [{
-                    "in_chunk": true,
-                    "role": "user",
-                    "rowid": 1,
-                    "text": format!("{}tai…", "a".repeat(3997)),
-                }],
-                "project": "/p",
-                "session_id": "w1",
-                "slug": "slug",
-                "source": "claude",
-                "timestamp": 0,
-                "window": 0,
-            },
-            "degraded": false,
-            "notes": [],
-        })
-    );
+fn unreadable_saved_messages_keep_the_full_and_windowed_column_diagnostics() {
+    let (_dir, conn) = db::setup_test_db();
+    db::seed_session(&conn, "s1");
+    conn.execute_batch("INSERT INTO messages (rowid, session_id, role, text) VALUES (1, 's1', 'user', 'q');
+        INSERT INTO qa_chunks (id, session_id, content, src_rowid_lo, src_rowid_hi) VALUES (1, 's1', 'q', 1, 1);").unwrap();
+    for (column, position) in [("role", 0), ("text", 1)] {
+        conn.execute_batch(&format!("UPDATE messages SET {column} = NULL"))
+            .unwrap();
+        for (chunk, index) in [(None, position), (Some(1), position + 1)] {
+            let error = read::load(&conn, "s1", chunk, 0)
+                .err()
+                .expect("invalid column");
+            assert_eq!(
+                error.to_string(),
+                format!("Invalid column type Null at index: {index}, name: {column}")
+            );
+        }
+        conn.execute_batch(&format!("UPDATE messages SET {column} = 'value'"))
+            .unwrap();
+    }
 }

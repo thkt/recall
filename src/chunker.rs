@@ -2,9 +2,7 @@ use crate::parser::{Message, Role};
 
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct QAChunk {
-    pub session_id: String,
     pub content: String,
-    pub timestamp: Option<i64>,
     pub src_rowid_lo: i64,
     pub src_rowid_hi: i64,
 }
@@ -26,23 +24,18 @@ fn split_text(text: &str, max_body_bytes: usize, prefix: &str) -> Vec<String> {
     chunks
 }
 
-fn build_content(user_text: &str, assistant_text: Option<&str>) -> Vec<String> {
-    match assistant_text {
-        None => split_text(user_text, MAX_CHUNK_BYTES, ""),
-        Some(a) => {
-            let header = format!("{user_text}\n");
-            if header.len() + a.len() <= MAX_CHUNK_BYTES {
-                return vec![format!("{header}{a}")];
-            }
-            let available = MAX_CHUNK_BYTES.saturating_sub(header.len());
-            if available >= 4 {
-                return split_text(a, available, &header);
-            }
-            let mut chunks = split_text(user_text, MAX_CHUNK_BYTES, "");
-            chunks.extend(split_text(a, MAX_CHUNK_BYTES, ""));
-            chunks
-        }
+fn build_content(question: &str, answer: &str) -> Vec<String> {
+    if answer.is_empty() {
+        return split_text(question, MAX_CHUNK_BYTES, "");
     }
+    let header = format!("{question}\n");
+    let available = MAX_CHUNK_BYTES.saturating_sub(header.len());
+    if answer.len() <= available || available >= 4 {
+        return split_text(answer, available, &header);
+    }
+    let mut chunks = split_text(question, MAX_CHUNK_BYTES, "");
+    chunks.extend(split_text(answer, MAX_CHUNK_BYTES, ""));
+    chunks
 }
 
 fn find_split_boundary(text: &str, max_bytes: usize) -> usize {
@@ -59,53 +52,28 @@ fn find_split_boundary(text: &str, max_bytes: usize) -> usize {
     }
 }
 
-pub(crate) fn chunk_messages(
-    session_id: &str,
-    messages: &[(i64, Message)],
-    timestamp: Option<i64>,
-) -> Vec<QAChunk> {
+pub(crate) fn chunk_messages(messages: &[(i64, Message)]) -> Vec<QAChunk> {
     let mut chunks = Vec::new();
-    let mut i = 0;
-
-    while i < messages.len() {
-        let (lo, msg) = (messages[i].0, &messages[i].1);
-
-        if msg.role != Role::User {
-            i += 1;
+    for turn in messages.chunk_by(|_, next| next.1.role == Role::Assistant) {
+        let (lo, question) = &turn[0];
+        if question.role != Role::User || question.text.is_empty() {
             continue;
         }
-
-        if msg.text.is_empty() {
-            i += 1;
-            continue;
-        }
-
-        let mut hi = lo;
-        let mut assistant_parts = Vec::new();
-        while i + 1 < messages.len() && messages[i + 1].1.role == Role::Assistant {
-            i += 1;
-            hi = messages[i].0;
-            let text = messages[i].1.text.as_str();
-            if !text.is_empty() {
-                assistant_parts.push(text);
-            }
-        }
-        let merged_assistant = (!assistant_parts.is_empty()).then(|| assistant_parts.join("\n"));
-
-        let contents = build_content(&msg.text, merged_assistant.as_deref());
-        for content in contents {
+        let answer = turn[1..]
+            .iter()
+            .map(|(_, message)| message.text.as_str())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let hi = turn[turn.len() - 1].0;
+        for content in build_content(&question.text, &answer) {
             chunks.push(QAChunk {
-                session_id: session_id.to_owned(),
                 content,
-                timestamp,
-                src_rowid_lo: lo,
+                src_rowid_lo: *lo,
                 src_rowid_hi: hi,
             });
         }
-
-        i += 1;
     }
-
     chunks
 }
 

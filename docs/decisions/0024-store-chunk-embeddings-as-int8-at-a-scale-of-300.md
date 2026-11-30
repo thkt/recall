@@ -66,8 +66,8 @@ Chosen option: "Store int8 at a scale of 300", because it cuts the table to abou
 - `a_new_index_stores_embeddings_as_768_int8_components` (src/db/tests.rs) checks the definition of a new index
 - `opening_an_index_with_float32_embeddings_for_writing_stores_each_one_as_int8_in_place` and `reopening_a_migrated_index_for_writing_runs_no_ddl_and_keeps_every_embedding_byte` (src/db/tests.rs) check the upgrade and that it runs once
 - `the_recorded_rowid_range_of_a_chunk_deletes_its_migrated_embeddings` (src/db/tests.rs) checks that DR 0020's ranges still delete the upgraded rows
-- `int8_levels_round_half_away_from_zero_and_saturate_beyond_127_over_300` and `indexing_stores_each_embedding_component_times_300_rounded_into_int8` (src/embedder/tests.rs) check the conversion and the write path
-- `hybrid_search_on_an_int8_index_finds_a_vector_only_match_without_degrading` and `hybrid_search_on_a_read_only_index_with_float32_embeddings_finds_a_vector_only_match` (src/search/tests.rs) check both shapes of search
+- `indexing_stores_each_embedding_component_times_300_rounded_into_int8` (src/embedder/tests.rs) checks the conversion and the write path
+- `read_only_hybrid_search_preserves_both_vector_storage_formats` (src/search/tests.rs) checks both storage formats
 
 ## Pros and Cons of the Options
 

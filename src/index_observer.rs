@@ -43,6 +43,10 @@ impl Observer {
         self.counts.borrow_mut().insert(key, value);
     }
 
+    pub(crate) fn increment(&self, key: &'static str, amount: usize) {
+        *self.counts.borrow_mut().entry(key).or_default() += amount;
+    }
+
     pub(crate) fn add_seconds(&self, key: &'static str, seconds: f64) {
         *self.seconds.borrow_mut().entry(key).or_default() += seconds;
     }

@@ -10,16 +10,16 @@ informed: AI agent integrators (retry policy consumers)
 
 ## Context and Problem Statement
 
-recall stays anyhow-based internally, yet at the CLI boundary it must hand AI agents a stable signal: agents branch on the process exit code and the JSON `error.code` string to decide whether to retry, fix the invocation, or give up. scout ADR-0066 sorts the CLI family (scout / xr / notch / rurico / amici / sae / yomu / recall / Hook tool) into error-topology groups and places recall in Group 2 (local semantic search), whose baseline is the sysexits-derived set 0 / 64 / 65 / 70 / 73 / 74 / 75 / 104 built on `amici::cli::exit_code::codes`. recall applies that baseline through `classify_exit_code` and `to_error_envelope` (error.rs:135-159), distinguishing six classes (`UsageError` / `DataError` / `Internal` / `IoError` / `TempFailure` / `Unknown`, error.rs:31-44) with `retryable` true only for `TempFailure` (error.rs:117, 156).
+recall stays anyhow-based internally, yet at the CLI boundary it must hand AI agents a stable signal: agents branch on the process exit code and the JSON `error.code` string to decide whether to retry, fix the invocation, or give up. scout ADR-0066 sorts the CLI family (scout / xr / notch / rurico / amici / sae / yomu / recall / Hook tool) into error-topology groups and places recall in Group 2 (local semantic search), whose baseline is the sysexits-derived set 0 / 64 / 65 / 70 / 73 / 74 / 75 / 104 built on `amici::cli::exit_code::codes`. At the CLI boundary, `error_envelope` in `src/error.rs` assigns one of six classes (UsageError, DataError, Internal, IoError, TempFailure or Unknown). The report supplies both the exit code and the JSON payload. Only TempFailure allows a retry.
 
-scout ADR-0066 and scout ADR-0060 are external family-registry references; they have no record inside recall/docs/decisions/ (only 0001-0005 exist). The recall-specific routing therefore has no local anchor: its history lives only in the module doc and the issues that shaped it (the replaced `USER_ERROR_MARKERS` stderr-string match that broke on reworded `bail!`, #26 / #82 / #83, error.rs:6-8; the `--json` envelope, #67 Phase 2). An agent integrator or a refactoring contributor cannot read, from one place, which fault maps to which code and why retry is gated to `TempFailure`. A refactor of the classifier could silently shift a class and break agent retry logic.
+scout ADR-0066 and scout ADR-0060 are external family-registry references; they had no record inside recall/docs/decisions/ when this decision was adopted. The recall-specific routing therefore has no local anchor: its prior history was recorded in the issues that shaped it (the replaced `USER_ERROR_MARKERS` stderr-string match that broke on reworded `bail!`, #26 / #82 / #83; the `--json` envelope, #67 Phase 2). An agent integrator or a refactoring contributor cannot read, from one place, which fault maps to which code and why retry is gated to `TempFailure`. A refactor of the classifier could silently shift a class and break agent retry logic.
 
 ## Decision Drivers
 
 - AI agent retry policy must stay stable: agents branch on the `error.code` string and the exit code, so the class-to-code mapping is a public contract that must survive refactors
 - recall must not drift from the shared Group 2 baseline (`amici::cli::exit_code`), which sae / yomu / rurico / amici also consume
 - The `error.code` string tokens intersect ADR-0002 (frozen string tokens) and ADR-0001 (frozen envelope shape); the routing record must point at that intersection
-- The JSON `error.code` and the process exit code must never disagree, and that invariant spans two emit sites (`to_error_envelope` and the anyhow `error_envelope`, error.rs:117, 156)
+- The JSON `error.code` token and the process exit code must identify the same error class.
 
 ## Considered Options
 
@@ -41,31 +41,33 @@ Chosen option: "Local ADR anchoring recall's routing", because scout ADR-0066 an
 
 ### Confirmation
 
-The class-to-code table, the serde string tokens, and the retryable rule are pinned by unit tests in src/error/tests.rs. Each test passes one error class through the two entry points main uses, `classify_exit_code` and `error_envelope`, and compares the exit code and the full `--json` error envelope with literals: `a_usage_error_exits_64_and_points_at_the_help`, `a_rejected_query_exits_65_and_asks_to_revise_it`, `an_unreadable_index_exits_65_without_a_query_hint`, `an_internal_fault_exits_70_and_is_not_retryable`, `an_io_failure_exits_74`, `a_transient_failure_exits_75_and_invites_a_retry` and `an_unclassified_error_exits_104`. `query_sanitizer_failures_exit_by_cause` and `a_failed_model_download_is_retryable_but_a_missing_backend_is_not` pin the mapped error types. At the real process boundary, tests/cli_integration.rs pins only `USAGE_ERROR` (64, `no_subcommand_json_emits_error_envelope_on_stderr`) and success (0); the `DataError` / `Internal` / `IoError` / `TempFailure` / `Unknown` arms are not exercised through the spawned binary, so at the process level they rest on the src/error/tests.rs unit table plus code review. A classifier refactor must keep both emit sites (`to_error_envelope`, `error_envelope`) agreeing with this table.
+Tests in `src/error/tests.rs` check the process code and serialized payload together, including retryability and the optional fields. The spawned CLI tests in `tests/cli_integration.rs` also check success, usage, data and I/O failures.
 
 ## More Information
 
 ### Routing Table (recall-local extension of scout ADR-0066 Group 2)
 
-| Exit | `error.code` | Group 2 baseline        | recall routing                                                                                        | source                   |
-| ---- | ------------ | ----------------------- | ----------------------------------------------------------------------------------------------------- | ------------------------ |
-| 0    | (none)       | Ok                      | success                                                                                               | ADR-0066 G2              |
-| 64   | USAGE_ERROR  | bad invocation          | `RecallError::Usage` (missing query, unresolved/ambiguous id, no index)                               | error.rs:64-66, 82       |
-| 65   | DATA_ERROR   | malformed input         | `RecallError::DataError`; `RecallError::DatabaseRead` (unreadable preview structure or WAL); `SanitizeError::EmptyInput` / `NoSearchableTerms` | [error.rs](../../src/error.rs) (`error_code`, `classify`) |
-| 70   | INTERNAL     | invariant violation     | `RecallError::Internal`; `SanitizeError::InvalidVocabTable`; `ModelDownloadError::BackendUnavailable` | error.rs:70-73, 168, 188 |
-| 73   | CANT_CREAT   | output-create failure   | absent: DB / IO failures map to `IoError`, no distinct create path                                    | error.rs:10-12           |
-| 74   | IO_ERROR     | sqlite / IO failure     | raw `io::Error` / `rusqlite::Error`; `SanitizeError::VocabLookupFailed`                               | error.rs:167, 172-175    |
-| 75   | TEMP_FAILURE | retryable transient     | `RecallError::TempFailure`; `ModelDownloadError::DownloadFailed` / `ProbeFailed` (retry may succeed)  | error.rs:74-76, 185-186  |
-| 104  | UNKNOWN      | unclassified (fallback) | unmapped anyhow error; signals a path to promote to a typed variant                                   | error.rs:42-43, 176      |
+The mapping lives in [error.rs](../../src/error.rs). `ErrorCode::code` supplies the number, Serde supplies the token, and `error_envelope` uses the same class for both.
 
-The 2026-09-27 `classify --dry-run` repair adds `DatabaseRead` to the existing 65 / `DATA_ERROR` route. It remains non-retryable and carries recovery guidance in `message`, omitting the query-specific `next_step`. `DataError` retains its query guidance. This table maintenance follows the variant-update rule above; the Confirmation section records the verification available when this ADR was adopted.
+| Exit | `error.code` | Recall routing |
+| --- | --- | --- |
+| 0 | (none) | Success, including a closed output pipe |
+| 64 | USAGE_ERROR | Invalid invocation or `RecallError::Usage` |
+| 65 | DATA_ERROR | `DataError`, `QuerySyntax`, `DatabaseRead`, or an empty or unsearchable sanitized query |
+| 70 | INTERNAL | `Internal`, including a model download on an unavailable backend |
+| 73 | CANT_CREAT | Unused in recall. Output and database I/O failures use 74. |
+| 74 | IO_ERROR | Raw I/O or SQLite errors, including vocabulary lookup failures |
+| 75 | TEMP_FAILURE | `TempFailure`, including transient download or model probe failures |
+| 104 | UNKNOWN | An unclassified error |
+
+Clap handles argument parsing before command dispatch. Once a command runs, its typed error controls its JSON message and recovery hint. Only `QuerySyntax` supplies query syntax guidance. A failed database read can carry recovery guidance in its message.
 
 ### Routing Invariants
 
-- retryable is true only for `TempFailure`, asserted identically at both emit sites so the JSON and the exit code never disagree (error.rs:117, 156, 142-144)
-- `download_error` keeps the permanent MLX `BackendUnavailable` mismatch off the retry path (Internal, 70) and routes only the re-runnable download / probe failures to `TempFailure` (75), so a hardware mismatch never invites a retry (error.rs:182-190)
-- `Unknown` (104) is reserved for anyhow errors with no mapping; reaching it is the signal to add a typed `RecallError` variant rather than to widen a mapping (error.rs:42-43, 176)
-- The `error.code` strings are emitted string tokens frozen by ADR-0002; their key and shape in the envelope are frozen by ADR-0001. A renamed token or class breaks both contracts
+- Only `TempFailure` is retryable. The serialized report and the doctor check use the same predicate.
+- A permanent backend mismatch maps to `Internal`. A failed download or probe maps to `TempFailure`.
+- `Unknown` identifies faults that have no typed mapping.
+- ADR-0002 freezes the error tokens. ADR-0001 freezes the JSON keys carrying them.
 
 ### Reassessment Triggers
 

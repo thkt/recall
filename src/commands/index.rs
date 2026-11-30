@@ -1,8 +1,10 @@
+use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use clap::Args;
 use rusqlite::Connection;
 
 use crate::commands::{
@@ -24,7 +26,22 @@ fn preserved_embedded_note(count: usize) -> Option<String> {
     })
 }
 
-pub(crate) fn embed_options_from_flags(
+#[derive(Debug, Args)]
+pub(crate) struct EmbedFlags {
+    /// Forward-pass token budget override; smaller values shorten each GPU
+    /// forward so the host stays responsive during large embed runs. Gemma
+    /// packing is capped at 8192 tokens; one attention window remains atomic.
+    #[arg(long, env = "RECALL_TOKEN_BUDGET")]
+    token_budget: Option<usize>,
+
+    /// Pause (in milliseconds) after each GPU forward pass, yielding the GPU
+    /// to interactive processes; trades throughput for host responsiveness
+    /// during large embed runs.
+    #[arg(long, env = "RECALL_FORWARD_PAUSE_MS")]
+    forward_pause_ms: Option<u64>,
+}
+
+fn embed_options_from_flags(
     token_budget: Option<usize>,
     forward_pause_ms: Option<u64>,
 ) -> embedder::EmbedOptions {
@@ -37,23 +54,21 @@ pub(crate) fn embed_options_from_flags(
 pub(crate) fn index_and_report(
     db_path: &Option<PathBuf>,
     force: bool,
-    embed_options: embedder::EmbedOptions,
-) -> Result<IndexOutcome> {
+    flags: &EmbedFlags,
+) -> Result<CommandOutput> {
     let home = home_dir().context("Could not determine home directory")?;
-    let claude_dir = indexer::resolve_claude_dir(&home);
-    let codex_dir = indexer::resolve_codex_dir(&home);
-    let codex_archived_dir = indexer::resolve_codex_archived_dir(&home);
+    let roots = indexer::SessionRoots::resolve(&home, |key| env::var_os(key));
     let opts = indexer::IndexOptions {
         force,
-        claude_dir: &claude_dir,
-        codex_dir: &codex_dir,
-        codex_archived_dir: codex_archived_dir.as_deref(),
+        claude_dir: &roots.claude,
+        codex_dir: &roots.codex,
+        codex_archived_dir: roots.archive.as_deref(),
     };
     let outcome = index_and_report_observed(
         db_path,
         &opts,
         || index_embedder(&model::HOST),
-        embed_options,
+        embed_options_from_flags(flags.token_budget, flags.forward_pause_ms),
         &index_observer::Observer::stderr(),
     )?;
     if let Some(note) = outcome.degraded_note() {
@@ -62,7 +77,7 @@ pub(crate) fn index_and_report(
     if let Some(note) = preserved_embedded_note(outcome.preserved_embedded) {
         cli_info(&note);
     }
-    Ok(outcome)
+    Ok(index_command_output(&outcome))
 }
 
 pub(crate) fn index_embedder(host: &ModelHost<'_>) -> Result<Arc<dyn Embed>, DegradedReason> {
@@ -203,7 +218,6 @@ where
     let embed_capable = load_result.is_ok();
 
     let stats = indexer::index_from_dirs_observed(&mut conn, opts, embed_capable, observer)?;
-    let bulk_run = indexer::is_bulk_run(stats.indexed, opts.force);
     observer.count("sessions_stored", stats.total_sessions);
     report_indexed_sessions(&stats);
 
@@ -220,51 +234,37 @@ where
     } else {
         done("Chunks up to date");
     }
-    let skipped_roots = stats.skipped_roots;
-    let parse_diagnostics = settled.parse_diagnostics;
-
     if opts.force {
         fix_orphan_embeddings(&conn)?;
     }
 
-    let preserved_embedded = stats.preserved_embedded;
-    let mut outcome = match load_result {
-        Ok(embedder) => {
-            let result = embedder::embed_pending_observed(
-                &mut conn,
-                embedder.as_ref(),
-                None,
-                &embed_options,
-                observer,
-            )?;
-            IndexOutcome {
-                embed: EmbedPass::Ran(result),
-                skipped_roots,
-                preserved_embedded,
-                parse_diagnostics,
-                observations: serde_json::Value::Null,
-            }
-        }
+    let embed = match load_result {
+        Ok(embedder) => EmbedPass::Ran(embedder::embed_pending_observed(
+            &mut conn,
+            embedder.as_ref(),
+            None,
+            &embed_options,
+            observer,
+        )?),
         Err(reason) => {
             let extraction = observer.stage("pending_extraction");
             let pending_total = embedder::pending_count(&conn)?;
             extraction.finish("complete");
             observer.start_embedding(pending_total);
-            IndexOutcome {
-                embed: EmbedPass::Deferred(search_degraded_note(reason)),
-                skipped_roots,
-                preserved_embedded,
-                parse_diagnostics,
-                observations: serde_json::Value::Null,
-            }
+            EmbedPass::Deferred(search_degraded_note(reason))
         }
     };
-    if bulk_run {
+    if stats.bulk_run {
         compact_index(&conn, observer);
     }
     pipeline.finish("complete; see counts for deferred or failed work");
-    outcome.observations = observer.snapshot();
-    Ok(outcome)
+    Ok(IndexOutcome {
+        embed,
+        skipped_roots: stats.skipped_roots,
+        preserved_embedded: stats.preserved_embedded,
+        parse_diagnostics: settled.parse_diagnostics,
+        observations: observer.snapshot(),
+    })
 }
 
 fn compact_index(conn: &Connection, observer: &index_observer::Observer) {
@@ -278,8 +278,8 @@ fn compact_index(conn: &Connection, observer: &index_observer::Observer) {
         Err(error) => {
             compaction.finish("failed; indexed data kept uncompacted");
             observer.warn(&format!(
-                "could not compact the index ({}); indexed sessions and embeddings are kept, and the next `recall rebuild` or `recall index` that ingests 500 or more files compacts it again",
-                format!("{error:#}").replace(['\n', '\r'], " ")
+                "could not compact the index ({}); indexed sessions and embeddings are kept, and the next `recall rebuild` or `recall index` that ingests {} or more files compacts it again",
+                format!("{error:#}").replace(['\n', '\r'], " "), indexer::BULK_RUN_MIN_FILES
             ))
         }
     }

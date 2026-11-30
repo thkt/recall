@@ -54,8 +54,7 @@ impl SyntheticModel {
         spec: &ModelSpec,
         check: ArtifactCheck,
     ) -> Result<ResolvedArtifacts, DegradedReason> {
-        let records = ArtifactRecords::new(self.records_dir());
-        resolve_artifacts(check, &self.root, spec, Some(&records), || {
+        resolve_artifacts(check, &self.root, spec, Some(&self.records_dir()), || {
             self.hashes.set(self.hashes.get() + 1);
             cache::cached_artifacts("recall", spec, &self.root)
         })
@@ -83,9 +82,7 @@ impl SyntheticModel {
     }
 
     fn record_path(&self) -> PathBuf {
-        ArtifactRecords::new(self.records_dir())
-            .record(&self.root, &self.spec)
-            .path
+        ArtifactRecord::for_model(&self.records_dir(), &self.root, &self.spec).path
     }
 }
 
@@ -95,6 +92,22 @@ fn search_loader(model_host: &ModelHost<'_>) -> Result<Arc<dyn Embed>, DegradedR
 
 fn no_recover() -> Result<(), RecallError> {
     panic!("model recovery must not run")
+}
+
+#[test]
+fn search_rechecks_only_the_missing_record() {
+    let model = SyntheticModel::new();
+    let host = FakeHost::healthy();
+    model.search(&host).unwrap();
+    assert_eq!((model.hashes.get(), host.probes.get()), (1, 1));
+
+    fs::remove_file(model.record_path()).unwrap();
+    model.search(&host).unwrap();
+    assert_eq!((model.hashes.get(), host.probes.get()), (2, 1));
+
+    fs::remove_file(model.probe_dir().join("env.ok")).unwrap();
+    model.search(&host).unwrap();
+    assert_eq!((model.hashes.get(), host.probes.get()), (2, 2));
 }
 
 #[test]
@@ -270,32 +283,49 @@ fn a_failed_parent_self_check_on_the_probe_path_after_a_skipped_hash_clears_the_
 
 #[test]
 fn a_failed_load_after_a_skipped_hash_clears_the_record_and_the_next_search_hashes() {
-    let failures: [FakeHost; 3] = [
-        FakeHost {
-            gpu: || anyhow::bail!("backend init failed"),
-            ..FakeHost::healthy()
-        },
-        FakeHost {
-            model: || anyhow::bail!("model load failed"),
-            ..FakeHost::healthy()
-        },
-        FakeHost {
-            model: || Ok(Arc::new(MockEmbedder::failing_after(0))),
-            ..FakeHost::healthy()
-        },
+    let failures = [
+        (
+            FakeHost {
+                gpu: || Ok(false),
+                ..FakeHost::healthy()
+            },
+            DegradedReason::BackendUnavailable,
+            0,
+        ),
+        (
+            FakeHost {
+                gpu: || anyhow::bail!("backend init failed"),
+                ..FakeHost::healthy()
+            },
+            DegradedReason::ProbeFailed,
+            0,
+        ),
+        (
+            FakeHost {
+                model: || anyhow::bail!("model load failed"),
+                ..FakeHost::healthy()
+            },
+            DegradedReason::ProbeFailed,
+            1,
+        ),
+        (
+            FakeHost {
+                model: || Ok(Arc::new(MockEmbedder::failing_after(0))),
+                ..FakeHost::healthy()
+            },
+            DegradedReason::ProbeFailed,
+            1,
+        ),
     ];
-    for failing in failures {
+    for (failing, reason, loads) in failures {
         let model = SyntheticModel::new();
         let healthy = FakeHost::healthy();
         assert!(model.search(&healthy).is_ok());
-
-        let failed = model.search(&failing);
-        let after_failure = (model.hashes.get(), model.record_count());
+        assert_eq!(model.search(&failing).err(), Some(reason));
+        assert_eq!((failing.probes.get(), failing.loads.get()), (0, loads));
+        assert_eq!((model.hashes.get(), model.record_count()), (1, 0));
+        assert!(!model.probe_dir().join("env.ok").exists());
         assert!(model.search(&healthy).is_ok());
-
-        assert_eq!(
-            (failed.err(), after_failure, model.hashes.get()),
-            (Some(DegradedReason::ProbeFailed), (1, 0), 2)
-        );
+        assert_eq!((model.hashes.get(), healthy.probes.get()), (2, 2));
     }
 }

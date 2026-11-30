@@ -2,7 +2,7 @@
 status: "accepted"
 date: "2026-11-28"
 decision-makers: "thkt"
-scope: "How a plain (no uppercase operator) query becomes an FTS5 MATCH string: the hiragana rule in fts_expand_short_terms and the shape MatchFtsQuery::to_trigram_match writes (src/fts_query.rs)"
+scope: "How a plain (no uppercase operator) query becomes an FTS5 MATCH string: the hiragana rule in expand_short_terms and the shape trigram_match writes (src/fts_query.rs)"
 ---
 
 # Factor Out Vocabulary Candidates and Drop Short Hiragana Words
@@ -43,12 +43,33 @@ The two rules are as follows.
 
 | Rule | Where | Behavior |
 | --- | --- | --- |
-| Factor out | `MatchFtsQuery::to_trigram_match` | Writes `fixed AND (candidate OR candidate ...) AND fixed ...` in query order. Each fixed term appears once. A group with one candidate is written bare, without parentheses. Fixed terms under three characters are dropped, a group whose candidates are all under three characters is skipped, and on overflow every group is dropped, all as before |
-| Drop short hiragana | `fts_expand_short_terms` | Before expanding, checks whether any `Piece::Word` or `Piece::Phrase` of the query has three or more characters (lowercase `and` and `not` count). If one does, a `Piece::Word` of one or two characters whose every character `classify_script` puts in `Script::Hiragana` is dropped without a vocabulary lookup. A quoted `Piece::Phrase` is never dropped. `ー` classifies as Katakana, so `のー` is still expanded |
+| Factor out | `trigram_match` | Writes `fixed AND (candidate OR candidate ...) AND fixed ...` in query order. Each fixed term appears once. A group with one candidate is written bare, without parentheses. Fixed terms under three characters are dropped, a group whose candidates are all under three characters is skipped, and on overflow every group is dropped, all as before |
+| Drop short hiragana | `expand_short_terms` | Before expanding, checks whether any `Piece::Word` or `Piece::Phrase` of the query has three or more characters (lowercase `and` and `not` count). If one does, a `Piece::Word` of one or two characters whose every character `classify_script` puts in `Script::Hiragana` is dropped without a vocabulary lookup. Quoted phrases bypass vocabulary expansion. A phrase shorter than three characters contributes no trigram to MATCH. `ー` classifies as Katakana, so `のー` is still expanded |
 
 For `GitHub Actions のワークフロー`, dropping `の` leaves no candidate group, and the MATCH string becomes `"GitHub" AND "Actions" AND "ワークフロー"`. Factoring out therefore shows on queries such as `GitHub Actions 設定`.
 
 `MAX_TRIGRAM_COMBINATIONS` stays at 100 and still compares the product of the group sizes. After factoring out, the string grows with the sum of the group sizes, so the cap no longer bounds the size of the string. It stays only to keep DR 0010's behavior of searching by the long terms alone on overflow.
+
+### Plain query preparation
+
+The plain path keeps words and quoted phrases as slices of the input through normalization. Whitespace-delimited groups stay together until dangling operators have been removed. The keyword search and the excluded-session count consume the same final SQLite MATCH expression.
+
+```mermaid
+flowchart TD
+    A[Plain input] --> B{Any terms after normalization?}
+    B -->|No| E[Return no hits and skip query embedding]
+    B -->|Yes| V[Look up eligible short words]
+    V -->|SQLite error| F[Report vocabulary failure]
+    V -->|Success| C{More than 100 candidate combinations?}
+    C -->|Yes| G[Keep only fixed terms]
+    C -->|No| H[Keep fixed terms and candidate groups]
+    G --> R{Any indexable terms?}
+    H --> R
+    R -->|Yes| M[Run MATCH and allow vector search]
+    R -->|No| N[Skip MATCH and allow vector search]
+```
+
+An empty quoted phrase is a term during normalization. It has no trigram, so that query can still reach vector search. Empty input or a removed NEAR group exits before that point.
 
 ### Consequences
 
@@ -61,13 +82,13 @@ For `GitHub Actions のワークフロー`, dropping `の` leaves no candidate g
 
 ### Confirmation
 
-Tests in src/fts_query/tests.rs and src/search/tests.rs cover the decision, run by `cargo nextest run --profile ci --locked`.
+Tests in src/fts_query/tests.rs, src/search/tests/syntax.rs and src/search/tests.rs cover the decision, run by `cargo nextest run --profile ci --locked`.
 
-- `the_match_string_writes_each_fixed_word_once_and_each_candidate_group_as_one_or_group_in_query_order` compares the whole string, covering a one-candidate group without parentheses, a dropped short fixed term and a skipped all-short group.
+- `the_match_string_writes_each_fixed_word_once_and_each_candidate_group_as_one_or_group_in_query_order` compares the whole string, covering a one-candidate group without parentheses and a skipped all-short group. Short literal terms are filtered before rendering.
 - `the_match_string_keeps_candidate_groups_at_100_combinations_and_drops_them_at_101` pins the overflow boundary of `MAX_TRIGRAM_COMBINATIONS`.
-- `the_factored_match_string_finds_the_same_sessions_as_the_product_of_its_clauses` runs both forms on the bundled SQLite against the production schema and compares the sets of sessions. A test-only helper keeps the old product of clauses.
-- `a_query_with_a_long_word_finds_a_session_without_any_word_that_starts_with_its_short_hiragana_word` checks the recovered rows. It failed before the change.
-- `a_query_with_a_long_word_narrows_by_the_words_that_start_with_its_short_kanji_word` checks that `設定` is still expanded.
+- `the_factored_match_string_finds_the_same_sessions_as_the_product_of_its_clauses` runs both forms on the bundled SQLite against the production schema and compares the sets of sessions. The fixture spells out the four equivalent clauses independently of the query builder.
+- `multilingual_terms_match_indexed_text` checks the recovered rows.
+- `multilingual_terms_match_indexed_text` checks that `設定` is still expanded.
 - `a_query_whose_short_parts_match_too_many_words_is_searched_by_its_long_part_alone` checks the cap. Its query changed from `Rust校正する` to `Rust 校正 設定`, because dropping `する` would keep `Rust校正する` under the cap. The test seeds 15 words starting with `校正` and 15 starting with `設定`, and the matching message adds one trigram for each, so the query expands to 16 × 16 = 256 combinations. It passes with the cap at 255 and fails at 256 (checked on 2026-11-28). This keeps DR 0010's link: at a cap of 256 or more, the `校正する` gate test stops detecting a missing gate, and this test fails first.
 
 ## Pros and Cons of the Options

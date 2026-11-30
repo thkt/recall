@@ -53,7 +53,7 @@ Chosen option: "Resolve each match from the stored rowid ranges", because it rea
   - Any session row has a `session_id` that is not UTF-8 text, or a `lo` or `hi` that is not an integer
 - A matched row whose `session_id` is an integer, a real, a blob, or text that is not valid UTF-8 counts as an unreadable row. It sets `unreadable_rows`, which adds the "results may be incomplete" note, whatever filters are active. The search does not fail, and the automated count leaves the row out. Before this change, the same row failed the whole search with `DataError` under `--include-automated` and was dropped silently by the SQL filters otherwise. thkt agreed on 2026-11-25 not to keep that behavior
 
-Both modes produce the same list of `(rowid, rank, session_id)`, and the rest of the search runs on that list.
+Both modes now aggregate each match as it is read. Each session retains its best rank, the earliest rowid at that rank, and its first matching rowid. See the [current search contracts](../search-routing.md).
 
 - the best rank per session, sorted by rank, then by session id
 - the best and the first matching message of each top session, for the excerpt
@@ -62,7 +62,7 @@ Both modes produce the same list of `(rowid, rank, session_id)`, and the rest of
 
 The filters now run once over the matched session ids instead of once per matched row. They pass the ids through `json_each` and reuse `append_search_filters` on `j.value`. A NULL session id and a session without a `sessions` row therefore meet the same SQL conditions as before.
 
-`search_with_embedder` and `count_excluded_automated` each run inside one read transaction (`unchecked_transaction`, deferred). Ranges and matches then come from one snapshot. Otherwise, a `recall index` that commits between the two reads could delete a session and give its rowids to a new one; FTS5 does not use AUTOINCREMENT.
+`search_awaiting_embedder` and `count_excluded_automated` each run inside one read transaction (`unchecked_transaction`, deferred). Ranges and matches then come from one snapshot. Otherwise, a `recall index` that commits between the two reads could delete a session and give its rowids to a new one; FTS5 does not use AUTOINCREMENT.
 
 ### Consequences
 

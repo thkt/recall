@@ -32,28 +32,7 @@ struct PendingIdentity {
     bytes: usize,
 }
 
-#[derive(Default)]
-struct EmbeddingProgress {
-    total: usize,
-    attempted: usize,
-    stale: usize,
-    batches: usize,
-    inferred: usize,
-    save_failed: usize,
-    first_save_error: Option<anyhow::Error>,
-    result: EmbedResult,
-}
-
-impl EmbeddingProgress {
-    fn finish(self) -> Result<EmbedResult> {
-        match self.first_save_error {
-            Some(error) => Err(error),
-            None => Ok(self.result),
-        }
-    }
-}
-
-pub(crate) struct PendingChunk {
+struct PendingChunk {
     id: i64,
     content: String,
     generation: i64,
@@ -75,100 +54,22 @@ pub(crate) fn quantize_int8(v: &[f32]) -> Vec<u8> {
         .collect()
 }
 
-#[cfg(test)]
-pub(crate) fn embed_chunks(
-    conn: &mut Connection,
-    embedder: &dyn Embed,
-    chunks: &[PendingChunk],
-    on_progress: Option<&dyn Fn(usize, usize)>,
-    options: &EmbedOptions,
-) -> Result<EmbedResult> {
-    embed_chunks_observed(
-        conn,
-        embedder,
-        chunks,
-        on_progress,
-        options,
-        &Observer::default(),
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn embed_chunks_observed(
-    conn: &mut Connection,
-    embedder: &dyn Embed,
-    chunks: &[PendingChunk],
-    on_progress: Option<&dyn Fn(usize, usize)>,
-    options: &EmbedOptions,
-    observer: &Observer,
-) -> Result<EmbedResult> {
-    observer.start_embedding(chunks.len());
-    let mut progress = EmbeddingProgress {
-        total: chunks.len(),
-        ..Default::default()
-    };
-    embed_page(
-        conn,
-        embedder,
-        chunks,
-        on_progress,
-        options,
-        observer,
-        &mut progress,
-    );
-    progress.finish()
-}
-
-fn embed_page(
-    conn: &mut Connection,
-    embedder: &dyn Embed,
-    chunks: &[PendingChunk],
-    on_progress: Option<&dyn Fn(usize, usize)>,
-    options: &EmbedOptions,
-    observer: &Observer,
-    progress: &mut EmbeddingProgress,
-) {
-    let mut batch_embedder = BatchEmbedder {
-        conn,
-        embedder,
-        on_progress,
-        options,
-        observer,
-        progress,
-    };
-    for batch in chunks.chunks(EMBED_BATCH_SIZE) {
-        let inferred = batch_embedder.infer(batch);
-        batch_embedder.progress.attempted += batch.len();
-        observer.count(
-            "chunks_unattempted",
-            batch_embedder.progress.total - batch_embedder.progress.attempted,
-        );
-        match inferred {
-            Ok(embeddings) => batch_embedder.save(batch, &embeddings),
-            Err(_) => batch_embedder.retry_halves(batch),
-        }
-        observer.embedding_progress();
-    }
-}
-
-struct BatchEmbedder<'a, 'p> {
+struct BatchEmbedder<'a> {
     conn: &'a mut Connection,
     embedder: &'a dyn Embed,
     on_progress: Option<&'a dyn Fn(usize, usize)>,
     options: &'a EmbedOptions,
     observer: &'a Observer,
-    progress: &'p mut EmbeddingProgress,
+    total: usize,
+    result: EmbedResult,
+    first_save_error: Option<anyhow::Error>,
 }
 
-impl BatchEmbedder<'_, '_> {
+impl BatchEmbedder<'_> {
     fn infer(&mut self, batch: &[PendingChunk]) -> StdResult<Vec<ChunkedEmbedding>, EmbedError> {
         let texts: Vec<&str> = batch.iter().map(|chunk| chunk.content.as_str()).collect();
-        self.progress.batches += 1;
-        self.progress.inferred += batch.len();
-        self.observer
-            .count("inference_batches", self.progress.batches);
-        self.observer
-            .count("inference_chunks", self.progress.inferred);
+        self.observer.increment("inference_batches", 1);
+        self.observer.increment("inference_chunks", batch.len());
         let inference = self.observer.stage("inference");
         let result = self.embedder.embed_documents_batch(&texts, self.options);
         inference.finish(if result.is_ok() {
@@ -200,95 +101,29 @@ impl BatchEmbedder<'_, '_> {
     }
 
     fn record_failed(&mut self, count: usize) {
-        let result = &mut self.progress.result;
-        result.failed_count += count;
-        self.observer.count("chunks_failed", result.failed_count);
+        self.result.failed_count += count;
+        self.observer
+            .count("chunks_failed", self.result.failed_count);
     }
 
     fn save(&mut self, batch: &[PendingChunk], embeddings: &[ChunkedEmbedding]) {
         let observer = self.observer;
-        let progress = &mut *self.progress;
         let save = observer.stage("embedding_db_save");
-        let saved: Result<usize> = (|| {
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let mut current = Vec::new();
-            {
-                let mut check = tx.prepare_cached(
-                    "SELECT vec_rowid_lo, vec_rowid_hi FROM qa_chunks \
-                 WHERE id = ?1 AND content = ?2 AND generation = ?3",
-                )?;
-                for (chunked, chunk) in embeddings.iter().zip(batch) {
-                    if let Some(recorded) = check
-                        .query_row(
-                            rusqlite::params![chunk.id, chunk.content, chunk.generation],
-                            |row| {
-                                Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?))
-                            },
-                        )
-                        .optional()?
-                    {
-                        current.push((chunked, chunk.id, recorded));
-                    }
-                }
-            }
-            if current.is_empty() {
-                return Ok(0);
-            }
-            for (_, id, recorded) in &current {
-                if let (Some(lo), Some(hi)) = *recorded {
-                    delete_chunk_vectors(&tx, *id, lo, hi)?;
-                }
-            }
-            let mut insert = tx.prepare_cached(
-                "INSERT INTO vec_chunks (embedding, chunk_id, sub_idx) VALUES (vec_int8(?1), ?2, ?3)",
-            )?;
-            let mut record = tx.prepare_cached(
-                "UPDATE qa_chunks SET vec_rowid_lo = ?1, vec_rowid_hi = ?2 WHERE id = ?3",
-            )?;
-            for (chunked, id, _) in &current {
-                let mut range: Option<(i64, i64)> = None;
-                for (sub_idx, sub_emb) in chunked.chunks().iter().enumerate() {
-                    insert.execute(rusqlite::params![
-                        quantize_int8(sub_emb),
-                        id,
-                        sub_idx as i64
-                    ])?;
-                    let rowid = tx.last_insert_rowid();
-                    range = Some(range.map_or((rowid, rowid), |(lo, _)| (lo, rowid)));
-                }
-                let (lo, hi) = range.expect("a ChunkedEmbedding holds at least one embedding");
-                ensure!(
-                    is_contiguous_range(lo, hi, chunked.chunks().len()),
-                    "embeddings of chunk {id} received rowids {lo}..={hi} that are not consecutive"
-                );
-                record.execute(rusqlite::params![lo, hi, id])?;
-            }
-            drop(insert);
-            drop(record);
-            tx.commit()?;
-            Ok(current.len())
-        })();
-        let saved = match saved {
+        let saved = match save_embeddings(self.conn, batch, embeddings) {
             Ok(saved) => saved,
             Err(error) => {
-                progress.save_failed += batch.len();
-                observer.count("chunks_save_failed", progress.save_failed);
-                if progress.first_save_error.is_none() {
-                    progress.first_save_error = Some(error);
-                }
+                observer.increment("chunks_save_failed", batch.len());
+                self.first_save_error.get_or_insert(error);
                 save.finish("failed; batch rolled back");
                 return;
             }
         };
-        progress.stale += batch.len() - saved;
-        progress.result.embedded += saved;
-        observer.count("chunks_stale", progress.stale);
-        observer.count("chunks_saved", progress.result.embedded);
+        observer.increment("chunks_stale", batch.len() - saved);
+        self.result.embedded += saved;
+        observer.count("chunks_saved", self.result.embedded);
         observer.count(
             "chunks_remaining_snapshot",
-            progress.total - progress.result.embedded,
+            self.total - self.result.embedded,
         );
         save.finish(if saved == 0 {
             "no current results to save"
@@ -298,9 +133,71 @@ impl BatchEmbedder<'_, '_> {
         if saved > 0
             && let Some(cb) = &self.on_progress
         {
-            cb(progress.result.embedded, progress.total);
+            cb(self.result.embedded, self.total);
         }
     }
+}
+
+fn save_embeddings(
+    conn: &mut Connection,
+    batch: &[PendingChunk],
+    embeddings: &[ChunkedEmbedding],
+) -> Result<usize> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut current = Vec::new();
+    {
+        let mut check = tx.prepare_cached(
+            "SELECT vec_rowid_lo, vec_rowid_hi FROM qa_chunks \
+                 WHERE id = ?1 AND content = ?2 AND generation = ?3",
+        )?;
+        for (chunked, chunk) in embeddings.iter().zip(batch) {
+            if let Some(recorded) = check
+                .query_row(
+                    rusqlite::params![chunk.id, chunk.content, chunk.generation],
+                    |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
+                )
+                .optional()?
+            {
+                current.push((chunked, chunk.id, recorded));
+            }
+        }
+    }
+    if current.is_empty() {
+        return Ok(0);
+    }
+    for (_, id, recorded) in &current {
+        if let (Some(lo), Some(hi)) = *recorded {
+            delete_chunk_vectors(&tx, *id, lo, hi)?;
+        }
+    }
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO vec_chunks (embedding, chunk_id, sub_idx) VALUES (vec_int8(?1), ?2, ?3)",
+    )?;
+    let mut record = tx.prepare_cached(
+        "UPDATE qa_chunks SET vec_rowid_lo = ?1, vec_rowid_hi = ?2 WHERE id = ?3",
+    )?;
+    for (chunked, id, _) in &current {
+        let mut range: Option<(i64, i64)> = None;
+        for (sub_idx, sub_emb) in chunked.chunks().iter().enumerate() {
+            insert.execute(rusqlite::params![
+                quantize_int8(sub_emb),
+                id,
+                sub_idx as i64
+            ])?;
+            let rowid = tx.last_insert_rowid();
+            range = Some(range.map_or((rowid, rowid), |(lo, _)| (lo, rowid)));
+        }
+        let (lo, hi) = range.expect("a ChunkedEmbedding holds at least one embedding");
+        ensure!(
+            is_contiguous_range(lo, hi, chunked.chunks().len()),
+            "embeddings of chunk {id} received rowids {lo}..={hi} that are not consecutive"
+        );
+        record.execute(rusqlite::params![lo, hi, id])?;
+    }
+    drop(insert);
+    drop(record);
+    tx.commit()?;
+    Ok(current.len())
 }
 
 fn pending_snapshot(conn: &Connection) -> Result<Vec<PendingIdentity>> {
@@ -358,10 +255,17 @@ pub(crate) fn embed_pending_observed(
     observer.count("pending_body_bytes_peak", 0);
     observer.count("pending_page_chunks_peak", 0);
     observer.count("pending_pages", 0);
-    let mut progress = EmbeddingProgress {
+    let mut run = BatchEmbedder {
+        conn,
+        embedder,
+        on_progress,
+        options,
+        observer,
         total: pending.len(),
-        ..Default::default()
+        result: EmbedResult::default(),
+        first_save_error: None,
     };
+    let mut unattempted = pending.len();
     let mut offset = 0;
     let mut pages = 0;
     let mut peak_bytes = 0;
@@ -378,12 +282,11 @@ pub(crate) fn embed_pending_observed(
             bytes += next;
             end += 1;
         }
-        let chunks = load_page(conn, &pending[offset..end])?;
+        let chunks = load_page(run.conn, &pending[offset..end])?;
         let disappeared = end - offset - chunks.len();
-        progress.stale += disappeared;
-        progress.attempted += disappeared;
-        observer.count("chunks_stale", progress.stale);
-        observer.count("chunks_unattempted", progress.total - progress.attempted);
+        observer.increment("chunks_stale", disappeared);
+        unattempted -= disappeared;
+        observer.count("chunks_unattempted", unattempted);
         peak_bytes = peak_bytes.max(chunks.iter().map(|chunk| chunk.content.len()).sum());
         peak_chunks = peak_chunks.max(chunks.len());
         pages += 1;
@@ -391,27 +294,25 @@ pub(crate) fn embed_pending_observed(
         observer.count("pending_page_chunks_peak", peak_chunks);
         observer.count("pending_pages", pages);
         extraction.finish("page loaded");
-        embed_page(
-            conn,
-            embedder,
-            &chunks,
-            on_progress,
-            options,
-            observer,
-            &mut progress,
-        );
+        for batch in chunks.chunks(EMBED_BATCH_SIZE) {
+            let inferred = run.infer(batch);
+            unattempted -= batch.len();
+            observer.count("chunks_unattempted", unattempted);
+            match inferred {
+                Ok(embeddings) => run.save(batch, &embeddings),
+                Err(_) => run.retry_halves(batch),
+            }
+            observer.embedding_progress();
+        }
         offset = end;
         if chunks.is_empty() {
             observer.embedding_progress();
         }
     }
-    progress.finish()
-}
-
-#[cfg(test)]
-pub(crate) fn pending_chunks(conn: &Connection, budget: usize) -> Result<Vec<PendingChunk>> {
-    let pending = pending_snapshot(conn)?;
-    load_page(conn, &pending[..pending.len().min(budget)])
+    match run.first_save_error {
+        Some(error) => Err(error),
+        None => Ok(run.result),
+    }
 }
 
 pub(crate) fn pending_count(conn: &Connection) -> Result<usize> {
@@ -446,19 +347,13 @@ fn visit_pending(
 }
 
 #[cfg(test)]
-pub(crate) fn embed_recent_chunks(
-    conn: &mut Connection,
-    embedder: &dyn Embed,
-    budget: usize,
-    on_progress: Option<&dyn Fn(usize, usize)>,
-) -> Result<EmbedResult> {
-    let missing = pending_chunks(conn, budget)?;
-    embed_chunks(
+pub(crate) fn embed_pending(conn: &mut Connection, embedder: &dyn Embed) -> Result<EmbedResult> {
+    embed_pending_observed(
         conn,
         embedder,
-        &missing,
-        on_progress,
+        None,
         &EmbedOptions::default(),
+        &Observer::default(),
     )
 }
 
@@ -511,10 +406,6 @@ impl MockEmbedder {
 
     pub(crate) fn calls(&self) -> usize {
         self.call_count.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn captured_options(&self) -> Option<EmbedOptions> {
-        self.captured_options.lock().unwrap().last().copied()
     }
 
     pub(crate) fn captured_batch_options(&self) -> Vec<EmbedOptions> {
