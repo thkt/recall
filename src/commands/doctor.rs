@@ -4,14 +4,15 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use rusqlite::Connection;
 
-use crate::commands::{ReadIndex, resolve_db_path, try_load_embedder_cached_with};
+use crate::commands::{
+    ReadIndex, report_missing_index, resolve_db_path, try_load_embedder_cached_with,
+};
 use crate::db;
 use crate::db::fix_orphan_embeddings;
 use crate::embedding::EMBEDDING_DIMS;
 use crate::envelope::{CommandOutput, Note};
 use crate::error::{RecallError, download_error};
 use crate::model::{self, DegradedReason, IndexIdentityError, download_and_verify_model};
-use crate::runtime::info as cli_info;
 
 mod report;
 use report::{CheckStatus, DoctorCheck, render_doctor_report};
@@ -135,8 +136,7 @@ pub(crate) fn run_doctor_in(
     let path = resolve_db_path(db_path)?;
 
     if !path.exists() {
-        cli_info(&format!("database not found at {}", path.display()));
-        cli_info("run `recall index` to create the index.");
+        report_missing_index(&path);
         return Ok(CommandOutput::with_notes(
             String::new(),
             serde_json::json!({

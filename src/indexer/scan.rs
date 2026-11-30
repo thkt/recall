@@ -231,6 +231,7 @@ fn collect_jsonl_files(
         );
         return false;
     }
+    // Appending to a log does not update its parent directory’s mtime.
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) => {

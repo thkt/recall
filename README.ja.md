@@ -125,7 +125,7 @@ recall rebuild          # 存在する全セッションを再解析・再embedd
 
 チャンク生成はQ&Aが0件でも完了を記録し、変更のない会話の本文再取得・チャンク化を省きます。チャンクを持つ完了済み会話を再解析すると、同じ会話内で新旧チャンクの本文を完全一致で照合します。一致するチャンクのID・世代・embeddingを維持し、メッセージrowidの範囲とtimestampを本文更新と同じtransactionで更新します。assistantの追記では最後のQ&Aグループを作り直し、新規・変更チャンクだけを推論します。本文が同じmtime更新ではembeddingを維持します。切詰め・差し替えでは一致しないチャンクとベクトルを削除し、一致部分は重複する本文も別々の出現として保持します。
 
-本文・チャンク更新の失敗や中断では同じtransactionをrollbackします。commit後は再利用したベクトルが検索可能なまま残り、embeddingがない部分は未処理になります。推論・保存失敗の後は `recall index` で再試行できます。残件は既存のsnapshot件数とnotesで確認します。新規・従来空・無効化された会話は、チャンクと完了状態を一緒にcommitするバッチ処理を使います。`rebuild` は再利用をせず意図的に再生成します。再利用には、パーサー・チャンク規則・固定モデルの処理版が一致する必要があります。[無効化条件と計測方法](docs/index-observability.md#チャンク再利用の条件と追記計測)も参照してください。モデル不在・probe失敗時は引き続き、embeddingを持つ会話の更新を保留します。
+本文・チャンク更新の失敗や中断では同じtransactionをrollbackします。commit後は再利用したベクトルが検索可能なまま残り、embeddingがない部分は未処理になります。推論・保存失敗の後は `recall index` で再試行できます。残件は既存のsnapshot件数とnotesで確認します。新規・従来空・無効化された会話は、チャンクと完了状態を一緒にcommitするバッチ処理を使います。`rebuild` は再利用をせず意図的に再生成します。再利用には、パーサー・チャンク規則・固定モデルの処理版が一致する必要があります。モデル不在・probe失敗時は引き続き、embeddingを持つ会話の更新を保留します。
 
 embeddingを持つ会話の更新は、embeddingが利用可能になるまで延期します。別パスの置換ファイルを解析してメッセージと同じセッションIDを確認できた場合は、旧ファイルが削除されていても、保存済み本文・チャンク・embedding・記録済み編集対象パスを保持します。こうした更新延期の対象は、その実行では上記の削除対象から除外します。この条件を満たす置換を確認できない削除済みログには、上記の削除条件が適用されます。
 
@@ -135,13 +135,15 @@ embedding にはモデルが必要です。`recall model download`（約558MB＋
 
 v0.14.0 より前のスキーマの索引は、どのコマンドも拒否し、ファイルを変更しません。別の `--db-path` で `recall index` を実行して新しい索引を作るか、recall 0.16.1 の `recall classify` を古いファイルに一度実行して形を上げてください。この方法で形を上げられるのは、埋め込みを持たない索引だけです。
 
+対応する索引に float32 の埋め込みが残っている場合、`index`、`rebuild`、または `--dry-run` を付けずに実行した `classify` が int8 に変換します。読み取り専用のコマンドはどちらの形式も使えます。recall 0.17.2 以前に戻す予定があれば、変換前の索引のコピーを残してください。旧版で変換後の索引を開くと、検索は全文検索のみになり、埋め込みを保存できません。
+
 以前のリリースの索引を `index`・`rebuild`・`classify` が初めて開くと、会話ごとにメッセージの保存位置を記録します。以後の実行は、会話の古いメッセージを、全メッセージを読まずに削除します。この処理は1行の note を出し、保存済みのメッセージをすべて読み、どの会話にも属さないメッセージを削除します。そのメッセージは検索結果に出ていません。同じように、初回の実行はチャンクごとに埋め込みの保存位置も記録します。以後の実行は、チャンクの埋め込みを、全埋め込みを読まずに削除します。この処理は別の1行の note を出し、保存済みの埋め込みを1回すべて読みます。埋め込みの保存位置が連続していないチャンクは埋め込みを失い、次の `recall index` で埋め込み直します。`search`・`status`・`show` はこの処理なしで索引を読めます。
 
 モデルごとの索引パスと旧Ruriからの切替は[モデル](#モデル)を参照してください。
 
-埋め込み待ち本文は最大1,024件・8 MiBのページ単位で取得し、処理後に解放してから次を取得します。8 MiBを超える単一チャンクは切り捨てず単独で処理します。ID・世代・長さの一覧は未処理件数に比例し、モデルや他の索引処理のメモリは別です。推論・保存に失敗したバッチは再試行対象に残し、後続を処理します。推論に失敗したバッチは半分に分けて推論し直すため、失敗し続けるチャンクだけが未処理に残ります。前半と後半の両方が失敗した範囲は、それ以上分けずに全件を未処理に残します。保存エラーは一覧の処理後に返します。[保持量と比較計測](docs/index-observability.md#未処理本文の有限ページと比較計測)を参照してください。
+埋め込み待ち本文は最大1,024件・8 MiBのページ単位で取得し、処理後に解放してから次を取得します。8 MiBを超える単一チャンクは切り捨てず単独で処理します。ID・世代・長さの一覧は未処理件数に比例し、モデルや他の索引処理のメモリは別です。推論・保存に失敗したバッチは再試行対象に残し、後続を処理します。推論に失敗したバッチは半分に分けて推論し直すため、失敗し続けるチャンクだけが未処理に残ります。前半と後半の両方が失敗した範囲は、それ以上分けずに全件を未処理に残します。保存エラーは一覧の処理後に返します。
 
-indexとrebuildは、モデルロード/probe、未処理抽出を含む段階の開始をTTY・非TTYともstderrへ表示します。transaction途中の処理件数とcommit済み件数を区別し、埋め込みは保存済み・推論失敗・保存失敗・競合による破棄・未試行を確認できます。`--json` は外側のenvelopeを維持し、`data.observations` に時間と件数を追加します。埋め込み残数は抽出時の集合に対する値で、現在のDB全体を再走査した総数ではありません。[計測の定義とホストでの4ケース比較手順](docs/index-observability.md)に、時間の重複、空完了、中断、比較条件を記載しています。
+indexとrebuildは、モデルロード/probe、未処理抽出を含む段階の開始をTTY・非TTYともstderrへ表示します。transaction途中の処理件数とcommit済み件数を区別し、埋め込みは保存済み・推論失敗・保存失敗・競合による破棄・未試行を確認できます。`--json` は外側のenvelopeを維持し、`data.observations` に時間と件数を追加します。埋め込み残数は抽出時の集合に対する値で、現在のDB全体を再走査した総数ではありません。
 
 1回の実行で500件以上のファイルを取り込んだときと `rebuild` のときは、埋め込みの段階の後に `VACUUM` で索引ファイルを詰め直し、続けてwrite-ahead logを空にします。削除・置換で生じた空きページがなくなり、ベクトルの保存位置が連続するため、索引がOSのファイルキャッシュから外れた後の最初の検索でディスクから読む量が減ります。stderrには `compaction` の段階として表示します。500件未満の差分実行では実行せず、この段階も表示しません。詰め直しの間は書き込みロックを持ちます（1.7 GBの索引で約25秒）。その間に始めた `index` は30秒待ってから終了コード74で失敗します。一時ファイルとwrite-ahead logのために、索引とほぼ同じ大きさの空きディスク容量を使います。この時点より前にエラーで止まった実行では詰め直しません。ディスク不足などで詰め直し自体が失敗した場合は、警告を1行表示し、終了コードと `--json` の結果を変えず、取り込みと埋め込みの結果を残します。次に500件以上を取り込む実行か `recall rebuild` で再び詰め直します。詰め直しが成功した後、実行中の `recall search` など別の接続が30秒まで待ってもwrite-ahead logを読み続けている場合は、空きページはすでになくなっており、logだけが空になりません。このとき段階は `compacted; write-ahead log not emptied` で終わり、logを空にできなかったことを示す別の警告を1行表示します。この場合も終了コードと `--json` の結果は変えません。次の `recall index` が索引に書き込むまで、検索が遅いままになることがあります。
 
@@ -150,6 +152,14 @@ indexとrebuildは、モデルロード/probe、未処理抽出を含む段階�
 ```sh
 recall model download                       # 固定artifactを取得・検証
 recall model manifest > gemma-manifest.json   # 対応するモデル・索引と一緒に保管
+```
+
+モデルを更新する前に、manifest と一緒にバイナリ、モデル、tokenizer、対応する索引を保存してください。以前のモデルで検索するには、保存した組み合わせを指定します。
+
+```sh
+RECALL_MODEL_DIR=/absolute/previous/model \
+  /absolute/previous/recall --model-manifest /absolute/previous/gemma-manifest.json \
+  --db-path /absolute/previous/index.db search 'query'
 ```
 
 重みとtokenizerはロード前にSHA-256を検証します。2つのファイルが検証に通ると、`search`、`index`、`rebuild`、`doctor` は
@@ -175,9 +185,6 @@ recall model manifest > gemma-manifest.json   # 対応するモデル・索引�
 旧Ruriから切り替える場合は、旧バイナリと `~/.local/share/recall/recall.db` を切戻し用に保持します。
 旧 `RECALL_DB` 指定を解除するか新しい `--db-path` を選び、`recall model download` と
 `recall index` でセッションログからGemma用の索引を構築してください。旧vectorは変換しません。この版はRuriの索引を開きません。
-
-`--model-manifest` / `RECALL_MODEL_MANIFEST` による更新・切戻しと独立した検証用索引については、
-[モデルの検証・更新手順](docs/gemma-model-updates.md)を参照してください。
 
 ### セッション表示
 
@@ -308,7 +315,7 @@ src/
 
 ## パフォーマンス
 
-Gemma製品版の時間・スループットはデータ量・機器・checksum確認・独立probeで変わります。`index`・`rebuild`・`doctor`・`model download` は毎回probeの子プロセスを実行します。`recall search` は、同じ環境（バイナリ・manifest・macOSのビルド番号・機種・`GGML_*` の環境変数）でprobe・モデルの読み込み・確認用の埋め込みが成功した後は、probeを省きます。probeを省いた読み込みの最中に異常終了・停止した環境では、以後のsearchで毎回probeを実行します。[DR 0013](docs/decisions/0013-skip-the-isolated-model-probe-on-search-in-a-verified-environment.md)を参照してください。固定BF16重みは557,950,176 bytesで、tokenizerは別です。計測条件は[indexの計測手順](docs/index-observability.md)を参照してください。
+Gemma製品版の時間・スループットはデータ量・機器・checksum確認・独立probeで変わります。`index`・`rebuild`・`doctor`・`model download` は毎回probeの子プロセスを実行します。`recall search` は、同じ環境（バイナリ・manifest・macOSのビルド番号・機種・`GGML_*` の環境変数）でprobe・モデルの読み込み・確認用の埋め込みが成功した後は、probeを省きます。probeを省いた読み込みの最中に異常終了・停止した環境では、以後のsearchで毎回probeを実行します。固定BF16重みは557,950,176 bytesで、tokenizerは別です。
 
 ## 制限事項
 
@@ -345,9 +352,13 @@ cargo nextest run --profile ci --locked
 cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
 
-`cargo-nextest` は別途インストールしてください。モデルの推論・CLIテストはローカルではopt-inで、
-CIのcoverageジョブでも実行します。[検証・計測スクリプト](scripts/README.md)にartifactの準備と用途、
-[vendorの説明](vendor/README.md)に固定backendの組み合わせをまとめています。別のMetalライブラリや常駐サービスは不要です。
+`cargo-nextest` は別途インストールしてください。実モデルを使う推論・CLIテストはローカルで必要なときに実行します。
+CIでの実行条件とモデルの準備手順は[CIのcoverageジョブ](.github/workflows/ci.yml)にあります。
+バックエンドを更新するときは[vendorの更新手順](vendor/README.md)を参照してください。別のMetalライブラリや常駐サービスは不要です。
+
+### リリース
+
+`Cargo.toml` と `Cargo.lock` のバージョン更新をマージし、そのコミットに `vX.Y.Z` タグを付けてプッシュします。[リリースワークフロー](.github/workflows/release.yml)の完了後、`brew upgrade recall` で更新し、`brew list --versions recall` でバージョンを確認します。
 
 ## 謝辞
 

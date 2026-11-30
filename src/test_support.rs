@@ -71,3 +71,38 @@ pub(crate) fn reported(err: &anyhow::Error) -> (ExitCode, String) {
     let report = error_envelope(err);
     (report.exit_code(), report.json())
 }
+
+pub(crate) fn assert_healthy_chunk_result(out: &CommandOutput) {
+    assert_eq!(
+        out.markdown,
+        concat!(
+            "Found 1 sessions:\n",
+            "\n",
+            "[1] 1970-01-01 | slug | p [claude]\n",
+            "    /p\n",
+            "    ID: s1\n",
+            "    > healthy chunk\n",
+            "    inspect: recall show s1 --chunk 1 --window 3\n",
+            "\n",
+        )
+    );
+    assert_eq!(
+        printed_envelope(out),
+        serde_json::json!({
+            "data": {
+                "results": [{
+                    "chunk": 1,
+                    "excerpt": "healthy chunk",
+                    "inspect": "recall show s1 --chunk 1 --window 3",
+                    "project": "/p",
+                    "session_id": "s1",
+                    "slug": "slug",
+                    "source": "claude",
+                    "timestamp": 0,
+                }],
+            },
+            "degraded": false,
+            "notes": [],
+        })
+    );
+}

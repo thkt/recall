@@ -147,11 +147,8 @@ pub(super) fn load_parse_diagnostics(conn: &Connection) -> Result<Vec<FileParseD
         .map_err(Into::into)
 }
 
-pub(super) fn cleanup_parse_diagnostics(
-    tx: &Transaction,
-    scan: &ScanCoverage,
-) -> Result<Vec<FileParseDiagnostics>> {
-    let mut remaining = Vec::new();
+pub(super) fn cleanup_parse_diagnostics(tx: &Transaction, scan: &ScanCoverage) -> Result<usize> {
+    let mut remaining = 0;
     for diagnostic in load_parse_diagnostics(tx)? {
         if scan.presence(Some(diagnostic.source), &diagnostic.file_path)
             == LogPresence::ConfirmedMissing
@@ -165,7 +162,7 @@ pub(super) fn cleanup_parse_diagnostics(
                 continue;
             }
         }
-        remaining.push(diagnostic);
+        remaining += 1;
     }
     Ok(remaining)
 }

@@ -63,50 +63,6 @@ fn reindexing_unchanged_logs_indexes_nothing_and_leaves_stored_rows_unchanged() 
     );
 }
 
-#[test]
-fn a_log_that_grew_since_the_last_run_is_parsed_again_into_the_same_session() {
-    let (_dir, mut conn) = setup_test_db();
-    let log = OneLog::new("claude", "s.jsonl");
-    fs::write(
-            &log.file,
-            concat!(
-                r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"first question"},"timestamp":"2026-03-01T00:00:00Z"}"#,
-                "\n",
-            ),
-        )
-        .unwrap();
-    let opts = log.opts();
-    index_from_dirs(&mut conn, &opts, true).unwrap();
-
-    let mut all = fs::read_to_string(&log.file).unwrap();
-    all.push_str(
-            r#"{"type":"assistant","cwd":"/proj","message":{"role":"assistant","content":"appended answer"},"timestamp":"2026-03-01T00:00:01Z"}"#,
-        );
-    rewrite_with_mtime(&log.file, &all, SystemTime::now() + Duration::from_secs(10));
-
-    let stats = index_from_dirs(&mut conn, &opts, true).unwrap();
-
-    assert_eq!(stats.indexed, 1, "the appended file must be re-parsed");
-    let sessions = query_i64(&conn, "SELECT COUNT(*) FROM sessions");
-    assert_eq!(
-        sessions, 1,
-        "re-index upserts the session, not duplicates it"
-    );
-    let appended = query_i64(
-        &conn,
-        "SELECT COUNT(*) FROM messages WHERE messages MATCH 'appended answer'",
-    );
-    assert_eq!(appended, 1, "the appended message must be searchable");
-    let original = query_i64(
-        &conn,
-        "SELECT COUNT(*) FROM messages WHERE messages MATCH 'first question'",
-    );
-    assert_eq!(
-        original, 1,
-        "re-parsing the appended file must keep the original message searchable"
-    );
-}
-
 const FRESHNESS_QUESTION: &str = concat!(
     r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"original question"}}"#,
     "\n",
@@ -548,7 +504,7 @@ fn slash_command_first_turn_is_stored_as_automated_and_human_first_turn_as_inter
 }
 
 #[test]
-fn a_new_codex_log_in_an_already_indexed_day_directory_is_indexed_on_the_next_run() {
+fn a_new_codex_log_is_found_even_when_its_day_directory_mtime_is_unchanged() {
     let (_dir, mut conn) = setup_test_db();
     let tmp = TempDir::new().unwrap();
     let claude_dir = tmp.path().join("claude_projects");
@@ -557,34 +513,32 @@ fn a_new_codex_log_in_an_already_indexed_day_directory_is_indexed_on_the_next_ru
     let day_dir = codex_dir.join("2026/04/27");
     fs::create_dir_all(&day_dir).unwrap();
 
-    let s1 = r#"{"timestamp":"2026-04-27T00:00:00Z","type":"session_meta","payload":{"id":"codex-s1","cwd":"/proj"}}
+    let s1 = r#"{"timestamp":"2026-04-27T00:00:00Z","type":"session_meta","payload":{"id":"s1","cwd":"/proj"}}
 {"timestamp":"2026-04-27T00:00:01Z","type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"first codex session"}]}}"#;
     fs::write(day_dir.join("s1.jsonl"), s1).unwrap();
 
-    let stats1 = index_from_dirs(
-        &mut conn,
-        &IndexOptions::incremental(&claude_dir, &codex_dir),
-        true,
-    )
-    .unwrap();
+    let day = fs::File::open(&day_dir).unwrap();
+    let stamp = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    day.set_modified(stamp).unwrap();
+    assert_eq!(day.metadata().unwrap().modified().unwrap(), stamp);
+    let opts = IndexOptions::incremental(&claude_dir, &codex_dir);
+    let stats1 = index_from_dirs(&mut conn, &opts, true).unwrap();
     assert_eq!(stats1.indexed, 1);
     index_chunks(&mut conn).unwrap();
 
-    let s2 = r#"{"timestamp":"2026-04-27T00:00:00Z","type":"session_meta","payload":{"id":"codex-s2","cwd":"/proj"}}
+    let s2 = r#"{"timestamp":"2026-04-27T00:00:00Z","type":"session_meta","payload":{"id":"s2","cwd":"/proj"}}
 {"timestamp":"2026-04-27T00:00:01Z","type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"second codex session"}]}}"#;
     fs::write(day_dir.join("s2.jsonl"), s2).unwrap();
 
-    let stats2 = index_from_dirs(
-        &mut conn,
-        &IndexOptions::incremental(&claude_dir, &codex_dir),
-        true,
-    )
-    .unwrap();
-    assert_eq!(
-        stats2.indexed, 1,
-        "a new session in an existing deep dir must be indexed (parent mtime unchanged)"
-    );
+    day.set_modified(stamp).unwrap();
+    assert_eq!(day.metadata().unwrap().modified().unwrap(), stamp);
+    let stats2 = index_from_dirs(&mut conn, &opts, true).unwrap();
+    assert_eq!(stats2.indexed, 1);
     assert_eq!(stats2.total_sessions, 2);
+    assert_eq!(
+        collect_strings(&conn, "SELECT session_id FROM sessions ORDER BY session_id"),
+        ["s1", "s2"]
+    );
 }
 
 fn seed_claude_and_codex(conn: &mut Connection) -> (TempDir, PathBuf, PathBuf) {
@@ -772,7 +726,7 @@ fn assert_replacement_without_messages(
         assert_only_the_unchanged_codex_session_remains(&conn, &before);
         assert!(stats.skipped_roots.is_empty());
         index_chunks(&mut conn).unwrap();
-        assert_reported_diagnostics(&stats.parse_diagnostics, &conn, diagnostic.as_slice());
+        assert_reported_diagnostics(stats.unresolved_files, &conn, diagnostic.as_slice());
     }
 }
 
@@ -835,7 +789,7 @@ fn codex_session_nested_past_the_depth_limit_is_kept_and_reported_while_a_delete
             skipped_roots(&stats),
             [(Source::Codex, SkippedReason::IncompleteEnumeration, 1)]
         );
-        assert_reported_diagnostics(&stats.parse_diagnostics, &conn, &[]);
+        assert_reported_diagnostics(stats.unresolved_files, &conn, &[]);
     }
 }
 
@@ -866,31 +820,11 @@ fn rebuild_from_roots(conn: &mut Connection, claude: &Path, codex: &Path) -> Ind
 }
 
 #[test]
-fn rebuild_with_a_missing_codex_root_keeps_its_session_and_embeddings_and_reports_it() {
-    let (_dir, mut conn) = setup_test_db();
-    let (tmp, claude, _) = embedded_claude_and_codex_sessions(&mut conn);
-    let before = codex_session_rows(&conn);
-    let stats = rebuild_from_roots(&mut conn, &claude, &tmp.path().join("missing_codex"));
-    assert_eq!(stats.total_sessions, 2);
-    assert_eq!(
-        skipped_roots(&stats),
-        [(Source::Codex, SkippedReason::AllRootsMissing, 1)]
-    );
-    assert_eq!(codex_session_rows(&conn), before);
-    assert_eq!(
-        query_i64(
-            &conn,
-            "SELECT COUNT(*) FROM qa_chunks WHERE session_id = 'c'"
-        ),
-        0
-    );
-}
-
-#[test]
 fn rebuild_with_every_root_missing_keeps_all_sessions_and_embeddings() {
     let (_dir, mut conn) = setup_test_db();
-    let (tmp, _, _) = embedded_claude_and_codex_sessions(&mut conn);
+    let (tmp, live_claude, _) = embedded_claude_and_codex_sessions(&mut conn);
     let before = stored_session_rows(&conn);
+    let codex_before = codex_session_rows(&conn);
     let claude = tmp.path().join("missing_claude");
     let codex = tmp.path().join("missing_codex");
     let (_empty_db, mut empty) = setup_test_db();
@@ -909,6 +843,20 @@ fn rebuild_with_every_root_missing_keeps_all_sessions_and_embeddings() {
         ]
     );
     assert_eq!(stored_session_rows(&conn), before);
+    let resumed = rebuild_from_roots(&mut conn, &live_claude, &codex);
+    assert_eq!(resumed.total_sessions, 2);
+    assert_eq!(
+        skipped_roots(&resumed),
+        [(Source::Codex, SkippedReason::AllRootsMissing, 1)]
+    );
+    assert_eq!(codex_session_rows(&conn), codex_before);
+    assert_eq!(
+        query_i64(
+            &conn,
+            "SELECT COUNT(*) FROM qa_chunks WHERE session_id = 'c'"
+        ),
+        0
+    );
 }
 
 struct CollidingLogs {
@@ -1017,11 +965,7 @@ fn assert_embedded_id_takeover(remove_original: bool) {
             (0, 1, 1)
         );
         index_chunks(&mut conn).unwrap();
-        assert_reported_diagnostics(
-            &stats.parse_diagnostics,
-            &conn,
-            slice::from_ref(&diagnostic),
-        );
+        assert_reported_diagnostics(stats.unresolved_files, &conn, slice::from_ref(&diagnostic));
         assert_eq!(stored_session_rows(&conn), before);
     }
     let resumed = index_from_dirs(&mut conn, &logs.opts(), true).unwrap();
@@ -1035,7 +979,7 @@ fn assert_embedded_id_takeover(remove_original: bool) {
     );
     assert_the_session_holds_only_the_replacement(&mut conn, &logs.replacement);
     let expected = (!remove_original).then_some(diagnostic);
-    assert_reported_diagnostics(&resumed.parse_diagnostics, &conn, expected.as_slice());
+    assert_reported_diagnostics(resumed.unresolved_files, &conn, expected.as_slice());
 
     if !remove_original {
         fs::remove_file(&logs.original).unwrap();
@@ -1044,7 +988,7 @@ fn assert_embedded_id_takeover(remove_original: bool) {
     let removed = index_from_dirs(&mut conn, &logs.opts(), false).unwrap();
     assert_eq!(removed.total_sessions, 0);
     index_chunks(&mut conn).unwrap();
-    assert_reported_diagnostics(&removed.parse_diagnostics, &conn, &[]);
+    assert_reported_diagnostics(removed.unresolved_files, &conn, &[]);
 }
 
 #[test]
@@ -1860,13 +1804,14 @@ fn diagnostic(
 
 #[track_caller]
 fn assert_reported_diagnostics(
-    returned: &[FileParseDiagnostics],
+    unresolved_files: usize,
     conn: &Connection,
     expected: &[FileParseDiagnostics],
 ) {
     assert_eq!(
-        returned, expected,
-        "the list the run returns, which the stderr summary counts"
+        unresolved_files,
+        expected.len(),
+        "unresolved files in the scan summary"
     );
     assert_eq!(
         load_parse_diagnostics(conn).unwrap(),
@@ -1910,7 +1855,7 @@ fn parse_diagnostics_survive_freshness_preservation_and_root_outages_until_repai
     )];
     let stats = scan_and_chunk(&mut conn, &opts, true);
     assert_eq!(stats.indexed, 1);
-    assert_reported_diagnostics(&stats.parse_diagnostics, &conn, &partial);
+    assert_reported_diagnostics(stats.unresolved_files, &conn, &partial);
     embed_test_chunks(&mut conn);
     let chunks = collect_strings(
         &conn,
@@ -1921,7 +1866,7 @@ fn parse_diagnostics_survive_freshness_preservation_and_root_outages_until_repai
     let mut conn = open_db(&db_dir.path().join("test.db")).unwrap();
     let stats = scan_and_chunk(&mut conn, &opts, true);
     assert_eq!(stats.indexed, 0);
-    assert_reported_diagnostics(&stats.parse_diagnostics, &conn, &partial);
+    assert_reported_diagnostics(stats.unresolved_files, &conn, &partial);
     assert_eq!(
         collect_strings(
             &conn,
@@ -1933,7 +1878,7 @@ fn parse_diagnostics_survive_freshness_preservation_and_root_outages_until_repai
     fs::write(&path, valid).unwrap();
     let stats = scan_and_chunk(&mut conn, &opts, false);
     assert_eq!(stats.preserved_embedded, 1);
-    assert_reported_diagnostics(&stats.parse_diagnostics, &conn, &partial);
+    assert_reported_diagnostics(stats.unresolved_files, &conn, &partial);
     assert_eq!(
         collect_strings(&conn, "SELECT hex(embedding) FROM vec_chunks"),
         vectors
@@ -1946,11 +1891,11 @@ fn parse_diagnostics_survive_freshness_preservation_and_root_outages_until_repai
         skipped_roots(&stats),
         [(Source::Claude, SkippedReason::AllRootsMissing, 1)]
     );
-    assert_reported_diagnostics(&stats.parse_diagnostics, &conn, &partial);
+    assert_reported_diagnostics(stats.unresolved_files, &conn, &partial);
     fs::rename(&hidden, &claude_dir).unwrap();
     let stats = scan_and_chunk(&mut conn, &opts, true);
     assert_eq!(stats.indexed, 1);
-    assert_reported_diagnostics(&stats.parse_diagnostics, &conn, &[]);
+    assert_reported_diagnostics(stats.unresolved_files, &conn, &[]);
     assert_eq!(
         collect_strings(&conn, "SELECT text FROM messages"),
         ["retained question"]
@@ -1964,7 +1909,7 @@ fn parse_diagnostics_survive_freshness_preservation_and_root_outages_until_repai
     .unwrap();
     let stats = scan_and_chunk(&mut conn, &opts, true);
     assert_reported_diagnostics(
-        &stats.parse_diagnostics,
+        stats.unresolved_files,
         &conn,
         &[diagnostic(
             &tail,
@@ -1980,7 +1925,7 @@ fn parse_diagnostics_survive_freshness_preservation_and_root_outages_until_repai
         file.write_all(b"\"}}\n").unwrap();
     }
     let stats = scan_and_chunk(&mut conn, &opts, true);
-    assert_reported_diagnostics(&stats.parse_diagnostics, &conn, &[]);
+    assert_reported_diagnostics(stats.unresolved_files, &conn, &[]);
     assert_eq!(stats.total_sessions, 2);
     assert_eq!(
         collect_strings(&conn, "SELECT text FROM messages ORDER BY rowid"),
@@ -1992,7 +1937,7 @@ fn parse_diagnostics_survive_freshness_preservation_and_root_outages_until_repai
     fs::write(&empty, "invalid\n").unwrap();
     let stats = scan_and_chunk(&mut conn, &opts, true);
     assert_reported_diagnostics(
-        &stats.parse_diagnostics,
+        stats.unresolved_files,
         &conn,
         &[diagnostic(
             &empty,
@@ -2004,7 +1949,7 @@ fn parse_diagnostics_survive_freshness_preservation_and_root_outages_until_repai
     assert_eq!(stats.total_sessions, 1);
     fs::remove_file(empty).unwrap();
     let stats = scan_and_chunk(&mut conn, &opts, true);
-    assert_reported_diagnostics(&stats.parse_diagnostics, &conn, &[]);
+    assert_reported_diagnostics(stats.unresolved_files, &conn, &[]);
 }
 
 #[cfg(unix)]
@@ -2030,7 +1975,7 @@ fn read_failure_retains_body_and_line_diagnostics_then_retries_unchanged_metadat
     .unwrap();
     let first = scan_and_chunk(&mut conn, &log.opts(), true);
     assert_reported_diagnostics(
-        &first.parse_diagnostics,
+        first.unresolved_files,
         &conn,
         &[diagnostic(
             &log.file,
@@ -2053,7 +1998,7 @@ fn read_failure_retains_body_and_line_diagnostics_then_retries_unchanged_metadat
     index_chunks(&mut conn).unwrap();
     assert_eq!((unreadable.indexed, unreadable.total_sessions), (0, 1));
     assert_reported_diagnostics(
-        &unreadable.parse_diagnostics,
+        unreadable.unresolved_files,
         &conn,
         &[diagnostic(
             &log.file,
@@ -2073,7 +2018,7 @@ fn read_failure_retains_body_and_line_diagnostics_then_retries_unchanged_metadat
         "a recorded read error makes an unchanged size and mtime read again"
     );
     assert_reported_diagnostics(
-        &retry.parse_diagnostics,
+        retry.unresolved_files,
         &conn,
         &[diagnostic(
             &log.file,
@@ -2090,10 +2035,7 @@ fn colliding_display_paths_keep_independent_diagnostics_until_each_file_is_resol
     use std::os::unix::ffi::OsStringExt;
 
     // why-not: no enumeration, because APFS refuses the file names that are not UTF-8 this test needs
-    fn index_paths_without_enumeration(
-        conn: &mut Connection,
-        paths: &[PathBuf],
-    ) -> Vec<FileParseDiagnostics> {
+    fn index_paths_without_enumeration(conn: &mut Connection, paths: &[PathBuf]) -> usize {
         let existing = load_existing_sessions(conn).unwrap();
         let tx = conn.transaction().unwrap();
         let ctx = IndexContext {
@@ -2133,7 +2075,7 @@ fn colliding_display_paths_keep_independent_diagnostics_until_each_file_is_resol
     fs::write(&paths[2], "invalid JSON\n").unwrap();
     let first = index_paths_without_enumeration(&mut conn, &paths);
     assert_reported_diagnostics(
-        &first,
+        first,
         &conn,
         &[
             diagnostic(&paths[2], Source::Claude, ONE_INVALID_JSON_LINE, false),
@@ -2159,17 +2101,17 @@ fn colliding_display_paths_keep_independent_diagnostics_until_each_file_is_resol
         diagnostic(&paths[0], Source::Claude, NO_LINE_ERRORS, true),
     ];
     let repaired = index_paths_without_enumeration(&mut conn, &paths);
-    assert_reported_diagnostics(&repaired, &conn, &unreadable_only);
+    assert_reported_diagnostics(repaired, &conn, &unreadable_only);
     let unchanged_rerun = index_paths_without_enumeration(&mut conn, &paths);
-    assert_reported_diagnostics(&unchanged_rerun, &conn, &unreadable_only);
+    assert_reported_diagnostics(unchanged_rerun, &conn, &unreadable_only);
     let first_unreadable_gone = index_paths_without_enumeration(&mut conn, &paths[1..]);
     assert_reported_diagnostics(
-        &first_unreadable_gone,
+        first_unreadable_gone,
         &conn,
         &[diagnostic(&paths[1], Source::Claude, NO_LINE_ERRORS, true)],
     );
     let both_unreadable_gone = index_paths_without_enumeration(&mut conn, &paths[2..]);
-    assert_reported_diagnostics(&both_unreadable_gone, &conn, &[]);
+    assert_reported_diagnostics(both_unreadable_gone, &conn, &[]);
     assert_eq!(
         collect_strings(&conn, "SELECT text FROM messages"),
         ["readable"]
@@ -2565,7 +2507,7 @@ fn assert_rollout_relocated(body: &str, archive: bool) {
     assert_eq!(session_identity_without_its_path(&conn), identity);
     assert_eq!(chunk_vectors_without_ids(&conn), vectors);
     index_chunks(&mut conn).unwrap();
-    assert_reported_diagnostics(&stats.parse_diagnostics, &conn, &[]);
+    assert_reported_diagnostics(stats.unresolved_files, &conn, &[]);
 }
 
 #[test]
@@ -2684,7 +2626,7 @@ fn compressed_logs_are_indexed_only_from_codex_roots() {
         [codex_log.to_str().unwrap()]
     );
     index_chunks(&mut conn).unwrap();
-    assert_reported_diagnostics(&stats.parse_diagnostics, &conn, &[]);
+    assert_reported_diagnostics(stats.unresolved_files, &conn, &[]);
 }
 
 #[test]
@@ -2712,7 +2654,7 @@ fn undecodable_compressed_codex_log_is_reported_as_a_read_error_and_other_sessio
     assert_eq!((stats.indexed, stats.total_sessions), (1, 1));
     index_chunks(&mut conn).unwrap();
     assert_reported_diagnostics(
-        &stats.parse_diagnostics,
+        stats.unresolved_files,
         &conn,
         &[diagnostic(&corrupt, Source::Codex, NO_LINE_ERRORS, true)],
     );
@@ -2845,7 +2787,7 @@ fn missing_archived_root_keeps_its_parse_diagnostics_and_still_clears_those_dele
     fs::write(&deleted, &undecodable).unwrap();
     let first = scan_and_chunk(&mut conn, &roots.opts(), true);
     assert_reported_diagnostics(
-        &first.parse_diagnostics,
+        first.unresolved_files,
         &conn,
         &[
             diagnostic(&archived, Source::Codex, NO_LINE_ERRORS, true),
@@ -2857,7 +2799,7 @@ fn missing_archived_root_keeps_its_parse_diagnostics_and_still_clears_those_dele
     fs::remove_file(&deleted).unwrap();
     let second = scan_and_chunk(&mut conn, &roots.opts(), true);
     assert_reported_diagnostics(
-        &second.parse_diagnostics,
+        second.unresolved_files,
         &conn,
         &[diagnostic(&archived, Source::Codex, NO_LINE_ERRORS, true)],
     );

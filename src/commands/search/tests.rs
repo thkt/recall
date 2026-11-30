@@ -3,11 +3,10 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::commands::open_or_create_db;
-use crate::model::tests::FakeHost;
 use crate::output::render_text_notes;
 use crate::test_support::{
-    bare_empty_db, command_index, mock_loader, printed_envelope, search_command,
-    seed_healthy_index, vec_chunk_count,
+    assert_healthy_chunk_result, bare_empty_db, command_index, mock_loader, printed_envelope,
+    search_command, seed_healthy_index, vec_chunk_count,
 };
 use crate::{db, embedder};
 
@@ -361,26 +360,17 @@ fn search_names_the_parent_session_of_a_subagent_log() {
 }
 
 #[test]
-fn search_on_a_database_file_without_tables_returns_no_results() {
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = bare_empty_db(db_dir.path());
-
-    let out = run_search_with(search_command("anything"), &Some(db_path), no_load).unwrap();
-
-    assert_eq!(out.markdown, "");
-    assert_envelope(&out, &serde_json::json!([]), false, &[]);
-}
-
-#[test]
-fn search_on_an_index_without_sessions_returns_no_results_without_loading_the_model() {
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = db_dir.path().join("recall.db");
-    drop(open_or_create_db(&db_path).unwrap());
-
-    let out = run_search_with(search_command("anything"), &Some(db_path), no_load).unwrap();
-
-    assert_eq!(out.markdown, "");
-    assert_envelope(&out, &serde_json::json!([]), false, &[]);
+fn search_without_sessions_returns_no_results_without_loading_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = Some(bare_empty_db(dir.path()));
+    for create_tables in [false, true] {
+        if create_tables {
+            drop(open_or_create_db(path.as_deref().unwrap()).unwrap());
+        }
+        let out = run_search_with(search_command("anything"), &path, no_load).unwrap();
+        assert_eq!(out.markdown, "");
+        assert_envelope(&out, &serde_json::json!([]), false, &[]);
+    }
 }
 
 #[test]
@@ -647,59 +637,6 @@ fn search_shows_a_match_outside_any_chunk_as_a_snippet_with_a_full_show_inspect_
     );
 }
 
-const HEALTHY_CHUNK_HYBRID_MARKDOWN: &str = concat!(
-    "Found 1 sessions:\n",
-    "\n",
-    "[1] 1970-01-01 | slug | p [claude]\n",
-    "    /p\n",
-    "    ID: s1\n",
-    "    > healthy chunk\n",
-    "    inspect: recall show s1 --chunk 1 --window 3\n",
-    "\n",
-);
-
-fn healthy_chunk_hybrid_envelope() -> serde_json::Value {
-    serde_json::json!({
-        "data": {
-            "results": [{
-                "chunk": 1,
-                "excerpt": "healthy chunk",
-                "inspect": "recall show s1 --chunk 1 --window 3",
-                "project": "/p",
-                "session_id": "s1",
-                "slug": "slug",
-                "source": "claude",
-                "timestamp": 0,
-            }],
-        },
-        "degraded": false,
-        "notes": [],
-    })
-}
-
-#[test]
-fn two_searches_in_one_environment_start_the_probe_only_for_the_first() {
-    let (db_dir, db_path) = command_index(seed_healthy_index);
-    let records_dir = db_dir.path().join("probe");
-    let host = FakeHost::healthy();
-
-    for expected_loads in 1..=2 {
-        let out = host
-            .serve(db_dir.path(), &records_dir, |model_host| {
-                run_search_in(
-                    search_command("healthy chunk"),
-                    &Some(db_path.clone()),
-                    model_host,
-                )
-            })
-            .unwrap();
-        assert_eq!(out.markdown, HEALTHY_CHUNK_HYBRID_MARKDOWN);
-        assert_eq!(printed_envelope(&out), healthy_chunk_hybrid_envelope());
-        assert_eq!(host.loads.get(), expected_loads);
-        assert_eq!(host.probes.get(), 1);
-    }
-}
-
 #[test]
 fn search_starts_the_text_search_before_the_model_finishes_loading_and_returns_hybrid_results() {
     let (_dir, db_path) = command_index(seed_healthy_index);
@@ -720,8 +657,7 @@ fn search_starts_the_text_search_before_the_model_finishes_loading_and_returns_h
     )
     .unwrap();
 
-    assert_eq!(out.markdown, HEALTHY_CHUNK_HYBRID_MARKDOWN);
-    assert_eq!(printed_envelope(&out), healthy_chunk_hybrid_envelope());
+    assert_healthy_chunk_result(&out);
 }
 
 #[test]

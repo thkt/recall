@@ -616,22 +616,6 @@ fn rebuild_json_reparses_an_unchanged_session_and_reports_it_unembedded() {
     );
 }
 
-#[test]
-fn status_json_without_index_reports_zero_counts() {
-    let dir = TempDir::new().unwrap();
-
-    assert_json(
-        recall(dir.path()).args(["status", "--json"]),
-        &serde_json::json!({
-            "data": {"embedded": 0, "model_ready": false, "qa_chunks": 0, "sessions": 0},
-            "degraded": false,
-            "notes": [],
-        }),
-        &database_not_found(&dir.path().join("recall.db")),
-    );
-    assert_eq!(listing(dir.path()), Vec::<String>::new());
-}
-
 fn setup_cached_default_model(root: &Path) -> PathBuf {
     let output = recall(root).args(["model", "manifest"]).output().unwrap();
     assert!(output.status.success());
@@ -659,25 +643,30 @@ fn setup_cached_default_model(root: &Path) -> PathBuf {
 }
 
 #[test]
-fn status_json_without_index_reports_model_ready_when_cached() {
+fn status_without_an_index_reports_model_availability_without_creating_the_database() {
     let dir = TempDir::new().unwrap();
     let model_dir = TempDir::new().unwrap();
     let manifest = setup_cached_default_model(model_dir.path());
-
-    assert_json(
-        recall(dir.path())
-            .env("RECALL_MODEL_DIR", model_dir.path())
-            .arg("--model-manifest")
-            .arg(manifest)
-            .args(["status", "--json"]),
-        &serde_json::json!({
-            "data": {"embedded": 0, "model_ready": true, "qa_chunks": 0, "sessions": 0},
-            "degraded": false,
-            "notes": [],
-        }),
-        &database_not_found(&dir.path().join("recall.db")),
-    );
-    assert_eq!(listing(dir.path()), Vec::<String>::new());
+    let hint = database_not_found(&dir.path().join("recall.db"));
+    for cached in [false, true] {
+        let mut cmd = recall(dir.path());
+        if cached {
+            cmd.env("RECALL_MODEL_DIR", model_dir.path())
+                .arg("--model-manifest")
+                .arg(&manifest);
+        }
+        cmd.arg("status");
+        assert_text(&mut cmd, 0, "", &hint);
+        assert_json(
+            cmd.arg("--json"),
+            &serde_json::json!({
+                "data": {"embedded": 0, "model_ready": cached, "qa_chunks": 0, "sessions": 0},
+                "degraded": false, "notes": [],
+            }),
+            &hint,
+        );
+        assert!(listing(dir.path()).is_empty());
+    }
 }
 
 #[test]
@@ -1433,6 +1422,14 @@ fn index_reports_parse_loss_on_json_and_human_surfaces_until_source_repair() {
         ("sessions_stored", 1),
     ];
 
+    let first_text = index_stderr(&dir.path().join("text-run"), &claude);
+    assert_in_order(
+        &first_text,
+        "\nindex: legacy_backfill: committed",
+        &skipped_lines,
+    );
+    assert_in_order(&first_text, &skipped_lines, "\nCreated 1 chunks\n");
+
     for (command, counts) in [
         (
             "index",
@@ -1456,6 +1453,10 @@ fn index_reports_parse_loss_on_json_and_human_surfaces_until_source_repair() {
     }
     let (code, stdout, stderr) = outcome(&mut run(&["index"]));
     assert_eq!((code, stdout), (Some(0), String::new()));
+    assert!(
+        stderr.contains("\n1 sessions stored; 1 file(s) with unresolved parsing diagnostics\n"),
+        "{stderr}"
+    );
     // why-not: a whole-stderr match, because stage timings fill the rest of stderr
     assert!(
         stderr.contains(&format!("\nwarning: {skipped_lines}\n")),
@@ -1619,48 +1620,17 @@ fn index_stderr_summarizes_new_and_unchanged_runs_in_order() {
     let first = index_stderr(dir.path(), &claude_dir);
     assert_in_order(&first, "\nIndexed 1 sessions in ", "\nCreated 1 chunks\n");
 
+    assert_in_order(
+        &first,
+        "\nIndexed 1 sessions in ",
+        "\nindex: chunking: started",
+    );
+
     let second = index_stderr(dir.path(), &claude_dir);
     assert_in_order(
         &second,
         "\n1 sessions up to date\n",
         "\nChunks up to date\n",
-    );
-}
-
-#[test]
-fn index_stderr_summarizes_the_scan_before_chunking_starts() {
-    let dir = TempDir::new().unwrap();
-    let claude_dir = write_session(dir.path(), SESSION_LINE);
-
-    let stderr = index_stderr(dir.path(), &claude_dir);
-
-    assert_in_order(
-        &stderr,
-        "\nIndexed 1 sessions in ",
-        "\nindex: chunking: started",
-    );
-}
-
-#[test]
-fn index_stderr_orders_parse_warnings_and_summarizes_unresolved_files_on_rerun() {
-    let dir = TempDir::new().unwrap();
-    let claude_dir = write_session(dir.path(), &format!("{SESSION_LINE}\nnot json\n"));
-
-    let stderr = index_stderr(dir.path(), &claude_dir);
-
-    let parse_warning = "skipped 1 invalid JSON line(s)";
-    assert_in_order(
-        &stderr,
-        "\nindex: legacy_backfill: committed",
-        parse_warning,
-    );
-    assert_in_order(&stderr, parse_warning, "\nCreated 1 chunks\n");
-
-    let unchanged = index_stderr(dir.path(), &claude_dir);
-
-    assert!(
-        unchanged.contains("\n1 sessions stored; 1 file(s) with unresolved parsing diagnostics\n"),
-        "{unchanged}"
     );
 }
 

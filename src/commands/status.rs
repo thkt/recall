@@ -3,10 +3,11 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
-use crate::commands::{ReadIndex, build_markdown, identity_mismatch_note, resolve_db_path};
+use crate::commands::{
+    ReadIndex, build_markdown, identity_mismatch_note, report_missing_index, resolve_db_path,
+};
 use crate::envelope::CommandOutput;
 use crate::model::{self, ModelHost};
-use crate::runtime::info as cli_info;
 
 pub(crate) fn run_status(verbose: bool, db_path: &Option<PathBuf>) -> Result<CommandOutput> {
     run_status_in(verbose, db_path, &model::HOST)
@@ -38,8 +39,7 @@ pub(crate) fn run_status_with(
     };
 
     if !path.exists() {
-        cli_info(&format!("database not found at {}", path.display()));
-        cli_info("run `recall index` to create the index.");
+        report_missing_index(&path);
         return Ok(CommandOutput::ok(String::new(), counts(0, 0, 0)));
     }
 

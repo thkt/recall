@@ -268,54 +268,31 @@ fn stored_ranges_count_the_same_excluded_automated_sessions() {
 }
 
 #[test]
-fn a_row_that_lies_only_in_another_sessions_range_is_taken_as_that_sessions_row() {
+fn search_uses_the_sole_range_owner_or_the_id_stored_on_the_message() {
     let (_dir, conn) = setup_test_db();
     add_session(&conn, "holder", "claude", "/proj", NOW_MS);
     add_session(&conn, "writer", "claude", "/proj", NOW_MS);
     let first = add_message(&conn, "holder", "plain words");
     let stray = add_message(&conn, "writer", "zebra crossing");
     set_range(&conn, "holder", Some(first), Some(stray));
-    set_range(&conn, "writer", Some(1), Some(0));
+    for (lo, hi, use_ranges, expected_id) in [
+        (Some(1), Some(0), true, "holder"), // only the holder covers this row
+        (Some(stray), Some(stray), true, "writer"), // overlapping ranges
+        (Some(stray), None, false, "writer"), // incomplete stored range
+    ] {
+        set_range(&conn, "writer", lo, hi);
+        assert_eq!(
+            matches!(
+                MessageSessions::load(&conn).unwrap(),
+                MessageSessions::RowidRanges(_)
+            ),
+            use_ranges
+        );
+        let seen = run(&conn, "zebra", &at_now(), false);
+        assert_eq!(sorted_ids(&seen), [expected_id]);
+    }
+    set_range(&conn, "writer", Some(stray), Some(stray));
     assert_reads_ranges(&conn);
-
-    let seen = run(&conn, "zebra", &at_now(), false);
-
-    assert_eq!(
-        sorted_ids(&seen),
-        ["holder"],
-        "a broken range premise attributes the row to the range's session without an error"
-    );
-}
-
-#[test]
-fn a_row_in_two_overlapping_ranges_belongs_to_its_stored_session() {
-    let (_dir, conn) = setup_test_db();
-    add_session(&conn, "wide", "claude", "/proj", NOW_MS);
-    add_session(&conn, "narrow", "claude", "/proj", NOW_MS);
-    let first = add_message(&conn, "wide", "plain words");
-    let shared = add_message(&conn, "narrow", "zebra crossing");
-    set_range(&conn, "wide", Some(first), Some(shared));
-    set_range(&conn, "narrow", Some(shared), Some(shared));
-    assert_reads_ranges(&conn);
-
-    let seen = run(&conn, "zebra", &at_now(), false);
-
-    assert_eq!(sorted_ids(&seen), ["narrow"]);
-}
-
-#[test]
-fn a_row_of_a_session_without_a_range_inside_another_sessions_range_belongs_to_its_stored_session()
-{
-    let (_dir, conn) = setup_test_db();
-    add_session(&conn, "ranged", "claude", "/proj", NOW_MS);
-    add_session(&conn, "unranged", "claude", "/proj", NOW_MS);
-    let first = add_message(&conn, "ranged", "plain words");
-    let inside = add_message(&conn, "unranged", "zebra crossing");
-    set_range(&conn, "ranged", Some(first), Some(inside));
-
-    let seen = run(&conn, "zebra", &at_now(), false);
-
-    assert_eq!(sorted_ids(&seen), ["unranged"]);
 }
 
 #[test]
@@ -367,6 +344,10 @@ fn an_index_without_the_range_columns_opened_read_only_returns_the_same_results(
             .unwrap()
             .contains("message_rowid_lo")
     );
+    assert!(matches!(
+        MessageSessions::load(&conn).unwrap(),
+        MessageSessions::StoredPerRow
+    ));
     let actual: Vec<Seen> = searches
         .iter()
         .map(|(q, opts, hybrid)| run(&conn, q, opts, *hybrid))
@@ -544,12 +525,13 @@ fn a_not_operand_matching_a_row_whose_session_id_is_not_utf8_text_keeps_the_vect
 
 #[test]
 fn a_session_row_that_cannot_hold_a_range_makes_the_search_read_every_session_id() {
-    let session_rows = [
-        "INSERT INTO sessions (session_id, message_rowid_lo, message_rowid_hi) VALUES (x'0102', 1, 0)",
-        "INSERT INTO sessions (session_id, message_rowid_lo, message_rowid_hi) VALUES ('text-range', 'one', 'zero')",
-        "INSERT INTO sessions (session_id, message_rowid_lo, message_rowid_hi) VALUES ('real-range', 1.5, 2.5)",
-    ];
-    for session_row in session_rows {
+    for row in [
+        "(x'0102', 1, 0)",
+        "(NULL, 3, 4)",
+        "(CAST(x'ff' AS TEXT), 3, 4)",
+        "('text-range', 'one', 'zero')",
+        "('real-range', 1.5, 2.5)",
+    ] {
         let (_dir, conn) = setup_test_db();
         seed_corpus(&conn);
         let searches = corpus_searches();
@@ -565,16 +547,22 @@ fn a_session_row_that_cannot_hold_a_range_makes_the_search_read_every_session_id
         let without_ranges = observe(&conn);
         record_message_ranges(&conn);
 
-        conn.execute(session_row, []).unwrap();
+        conn.execute(
+            &format!(
+                "INSERT INTO sessions (session_id, message_rowid_lo, message_rowid_hi) VALUES {row}"
+            ),
+            [],
+        )
+        .unwrap();
 
         assert!(
             matches!(
                 MessageSessions::load(&conn).unwrap(),
                 MessageSessions::StoredPerRow
             ),
-            "{session_row}"
+            "{row}"
         );
-        assert_eq!(observe(&conn), without_ranges, "{session_row}");
+        assert_eq!(observe(&conn), without_ranges, "{row}");
         assert_eq!(without_ranges.1, Ok(1));
     }
 }

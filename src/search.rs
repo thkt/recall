@@ -177,16 +177,11 @@ fn filtered_keyword_rows(
     Ok(rows)
 }
 
-enum Candidate {
-    Readable(SessionData),
-    Skipped { best_factor: f64 },
-}
-
 #[derive(Default)]
 struct KeywordSessions {
     hits: TextHits,
     order: Vec<(String, f64)>,
-    candidates: HashMap<String, Candidate>,
+    candidates: HashMap<String, Option<DecodedSession>>,
     unreadable_rows: bool,
 }
 
@@ -211,26 +206,24 @@ fn find_keyword_sessions(
         match r {
             Ok((session_id, best_rank, session)) => {
                 order.push((session_id.clone(), best_rank));
-                let best_factor = match session {
-                    Ok(Some(DecodedSession::Known(session))) => {
-                        candidates.insert(session_id, Candidate::Readable(session));
-                        continue;
-                    }
-                    Ok(Some(DecodedSession::UnknownSource { timestamp, .. })) => {
-                        unknown_source += 1;
-                        hybrid::recency_factor(now_ms, timestamp)
+                let decoded = match session {
+                    Ok(Some(session)) => {
+                        if matches!(session, DecodedSession::UnknownSource { .. }) {
+                            unknown_source += 1;
+                        }
+                        Some(session)
                     }
                     Ok(None) => {
                         missing_row += 1;
-                        MAX_RECENCY_FACTOR
+                        None
                     }
                     Err(e) => {
                         first_metadata_error.get_or_insert(e);
                         unreadable_metadata += 1;
-                        MAX_RECENCY_FACTOR
+                        None
                     }
                 };
-                candidates.insert(session_id, Candidate::Skipped { best_factor });
+                candidates.insert(session_id, decoded);
             }
             Err(e) => {
                 first_error.get_or_insert(e);
@@ -271,8 +264,7 @@ fn find_keyword_sessions(
 fn fetch_vector_metadata(
     conn: &Connection,
     session_ids: &[&str],
-    candidates: &mut HashMap<String, Candidate>,
-    now_ms: i64,
+    candidates: &mut HashMap<String, Option<DecodedSession>>,
 ) -> Result<()> {
     if session_ids.is_empty() {
         return Ok(());
@@ -291,20 +283,15 @@ fn fetch_vector_metadata(
     let mut db_errors = 0;
     for r in rows {
         match r {
-            Ok(DecodedSession::Known(session)) => {
-                candidates.insert(session.session_id.clone(), Candidate::Readable(session));
-            }
-            Ok(DecodedSession::UnknownSource {
-                session_id,
-                timestamp,
-            }) => {
-                unknown_source += 1;
-                candidates.insert(
-                    session_id,
-                    Candidate::Skipped {
-                        best_factor: hybrid::recency_factor(now_ms, timestamp),
-                    },
-                );
+            Ok(decoded) => {
+                let id = match &decoded {
+                    DecodedSession::Known(session) => &session.session_id,
+                    DecodedSession::UnknownSource { session_id, .. } => {
+                        unknown_source += 1;
+                        session_id
+                    }
+                };
+                candidates.insert(id.clone(), Some(decoded));
             }
             Err(e) => {
                 if db_errors == 0 {
@@ -422,7 +409,7 @@ fn drop_vec_only_sessions_matching_not(
     conn: &Connection,
     message_sessions: &MessageSessions,
     not_operands: &[String],
-    keyword: &HashMap<String, Candidate>,
+    keyword: &HashMap<String, Option<DecodedSession>>,
     merged: &mut Vec<(String, f64)>,
 ) -> bool {
     if not_operands.is_empty() || merged.iter().all(|(id, _)| keyword.contains_key(id)) {
@@ -563,7 +550,7 @@ pub fn search_awaiting_embedder<'e>(
                 .map(|(id, _)| id.as_str())
                 .filter(|id| !candidates.contains_key(*id))
                 .collect();
-            fetch_vector_metadata(conn, &vector_only, &mut candidates, now_ms)?;
+            fetch_vector_metadata(conn, &vector_only, &mut candidates)?;
             vec_chunks = vectors
                 .into_iter()
                 .map(|v| (v.session_id, v.chunk_id))
@@ -598,7 +585,7 @@ pub fn search_awaiting_embedder<'e>(
 
 fn ranked_sessions(
     scores: Vec<(String, f64)>,
-    mut candidates: HashMap<String, Candidate>,
+    mut candidates: HashMap<String, Option<DecodedSession>>,
     ranking: hybrid::Ranking,
     limit: usize,
     now_ms: i64,
@@ -607,12 +594,14 @@ fn ranked_sessions(
     let mut readable = Vec::new();
     let mut best_skipped: Option<f64> = None;
     for (id, score) in scores {
-        let factor = match candidates.remove(&id) {
-            Some(Candidate::Readable(session)) => {
+        let factor = match candidates.remove(&id).flatten() {
+            Some(DecodedSession::Known(session)) => {
                 readable.push((session, score));
                 continue;
             }
-            Some(Candidate::Skipped { best_factor }) => best_factor,
+            Some(DecodedSession::UnknownSource { timestamp, .. }) => {
+                hybrid::recency_factor(now_ms, timestamp)
+            }
             None => MAX_RECENCY_FACTOR,
         };
         let bound = score * factor;
