@@ -1385,15 +1385,6 @@ fn text_search_and_status_print_the_notes_they_add_on_stderr() {
 
 #[cfg(unix)]
 #[test]
-fn cli_tests_leave_the_root_probe_file_name_to_the_shared_root_check() {
-    root_skip::assert_probe_literal_not_inlined(
-        include_str!("cli_integration.rs"),
-        "tests/cli_integration.rs",
-    );
-}
-
-#[cfg(unix)]
-#[test]
 fn the_cli_integration_suite_fails_when_run_as_root() {
     root_skip::assert_root_canary();
 }

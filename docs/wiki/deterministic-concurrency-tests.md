@@ -20,13 +20,3 @@ writer の競合や同時ダウンロードのような並行の不具合は、�
 
 - `src/classify/integration_tests.rs` の `reclassification_retries_after_a_writer_commits_during_source_read`（読み取りのフックの中で別の接続から書き込み、再試行を確かめる）
 - `src/model/cache_tests.rs` の `concurrent_sae_and_recall_download_each_artifact_only_once`（同時ダウンロードの競合）
-
-## 根拠
-
-- #389 分類のテストでは、フックの中で別の接続から書き込む順序を固定した。実際のスレッド間の競合は再現していないことも記録した
-- #342 固定 sleep を使わず、明示した順序かバリアを使う並行テストを完了条件にした
-- #345 writer 予約の旧テストを、読み取りをフックで止めるテストに置き換えた
-- #328 OS プロセス 2 つで競合テストを実行した
-- #331 テストが実行順序を固定しており、実際のスレッド競合は再現しないと明記した
-- [research:issue-342-scope.md](../research/issue-342-scope.md) 固定 sleep を使わない並行テストの要件
-- [research:session-provenance-classification.md](../research/session-provenance-classification.md) writer の並行テストで固定 sleep を使わなかった

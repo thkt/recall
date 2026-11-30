@@ -49,43 +49,10 @@ CLI の JSON ではモデルの不一致・未導入・読み込み失敗、実�
 
 ## 検証
 
-次のテストは一時索引を使う。行範囲を記録した索引と旧形式の索引、キーワード検索とハイブリッド検索のそれぞれで、順位・抜粋・警告を確認できる。
+[検索テスト](../src/search/tests.rs)は一時索引で順位・抜粋・警告を確認する。[順位付けのテスト](../src/hybrid/tests.rs)では同点と新しさの扱いを、[検索式のテスト](../src/fts_query/tests.rs)では語句と演算子の解釈を確認できる。
 
 ```sh
-cargo nextest run --locked --test-threads 3 -E 'test(search::) | test(hybrid::) | test(fts_query::)'
+cargo nextest run --locked -E 'test(search::) | test(hybrid::) | test(fts_query::)'
 ```
 
-| 確認する契約 | テスト名を絞る語句 |
-| --- | --- |
-| モデル読み込みと全文検索の並行実行、早期終了、読み込み中の panic | `before_the_model_finishes_loading`、`no_searchable_term_returns_no_results`、`original_panic_message` |
-| 両検索での順位の境界、同点の平均順位 | `a_skipped_session_tied_at_the_cut`、`share_the_mean_of_the_positions` |
-| 最良の一致行と最初の一致行、根拠のあるチャンク ID | `the_excerpt_of_two_messages`、`snippet_fallback_comes_from_the_first`、`outside_any_chunk` |
-| 検索式の失敗、NOT の適用範囲と照合失敗 | `syntax_tests::` |
-| 旧形式、重なる行範囲、すべての絞り込み、検索中の書き込み | `range_tests::` |
-| モデル不在、ベクトル検索失敗、読み取れない候補 | `without_the_model_installed`、`a_failing_vector_leg`、`unknown_source` |
-
-変更前後の CLI を比べるときは、同じ索引のコピーとモデルを使う。以下は成功時の JSON 全体と終了コードを照合する例である。モデルを入れたディレクトリと空のディレクトリをそれぞれ `RECALL_MODEL_DIR` に指定すれば、両方の経路を確認できる。テストに使う索引には、検索語に一致するセッションとファイルを用意する。
-
-```sh
-RECALL_DB="$INDEX_COPY" python3 - "$BEFORE" "$AFTER" <<'PY'
-import subprocess
-import sys
-
-for args in (["authentication"], ["authentication", "--limit", "1"],
-             ["authentication NOT rollback"], ["--file", "client.rs"],
-             ["authentication", "--include-automated"], ["NOT authentication"]):
-    before, after = (subprocess.run([binary, "search", *args, "--json"],
-                                    capture_output=True) for binary in sys.argv[1:])
-    assert (before.returncode, before.stdout) == (after.returncode, after.stdout), args
-    if args == ["NOT authentication"]:
-        assert after.returncode != 0 and after.stderr, args
-    else:
-        assert after.returncode == 0, args
-PY
-```
-
-同じ索引で変更前後の速度を比べるには、検索語を1行ずつ書いたファイルを用意し、両方のバイナリに同じ索引と検索語を指定する。次のコマンドはキーワード検索とハイブリッド検索を別々に計測する。
-
-```sh
-python3 scripts/measure-search.py "$BINARY" "$QUERIES" --db-path "$INDEX_COPY" --runs 10
-```
+同じ索引で速度を比べるには[検索の計測手順](../scripts/README.md#search-time)を使う。

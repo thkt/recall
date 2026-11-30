@@ -76,7 +76,7 @@ An empty quoted phrase is a term during normalization. It has no trigram, so tha
 - Good, because a mixed-script query with a particle is searched as the AND of its long terms. On the real index copy that AND took 77.7 to 122.8 ms with `rank`, against 3,532.7 to 9,626.3 ms for the 25-clause OR
 - Good, because `GitHub Actions のワークフロー` is expected to match 211 rows instead of 185. The rows lost because they hold none of the top 25 `の` terms match again
 - Good, because a query with a short kanji or katakana word keeps narrowing by that word's candidates while each fixed term is read once
-- Bad, because bm25 scores fewer phrases, so `rank` values change and the order of results can change. On the synthetic index with factoring out alone, 9 of the top 10 rows were the same and their order differed (docs/research/issue-542-mixed-script-keyword-latency.md). The order with both rules applied has not been measured. DR 0009, DR 0016 and DR 0018 decide how ranks are used, not their values, so those rules stand
+- Bad, because bm25 scores fewer phrases, so `rank` values change and the order of results can change. On the synthetic index with factoring out alone, 9 of the top 10 rows were the same and their order differed (#542). The order with both rules applied has not been measured. DR 0009, DR 0016 and DR 0018 decide how ranks are used, not their values, so those rules stand
 - Bad, because a query whose short hiragana word was meant as a content word (`GitHub すし`) no longer filters by it
 - Bad, because `count_excluded_automated` (src/search.rs) also goes through `keyword_query`, so the note counting excluded automated sessions changes in the same way
 
@@ -115,7 +115,7 @@ Candidate 4 of the research document: search `のワークフロー` as one phra
 
 - Good, because the string stays short
 - Bad, because only rows where `の` directly precedes `ワークフロー` match, so rows written as `GitHub Actions ワークフロー` are lost
-  - Verified. Synthetic index of 480,000 rows, 2026-11-28: 0 rows matched (docs/research/issue-542-mixed-script-keyword-latency.md)
+  - Verified. Synthetic index of 480,000 rows, 2026-11-28: 0 rows matched (#542)
 
 ### Lower the `LIMIT 25` of `VOCAB_LOOKUP_SQL`
 
@@ -136,7 +136,7 @@ Leave the MATCH string as an OR of AND clauses.
 ## More Information
 
 - thkt chose "外に出す + 助詞を捨てる (Recommended)" on 2026-11-28 (session d27b59e1-c914-436a-a388-128379db2207), and #544 records that agreement
-- #542 and PR #543 investigated the cause, and docs/research/issue-542-mixed-script-keyword-latency.md holds the synthetic measurements. The real-index measurements above are from the PR #543 comment
+- Issue #542 and PR #543 investigated the cause. The real-index measurements above are from the PR #543 comment
 - The bundled SQLite is 3.54.1 (`libsqlite3-sys` 0.40.0). The real-index measurements used Python sqlite3 3.53.1. `the_factored_match_string_finds_the_same_sessions_as_the_product_of_its_clauses` runs the factored form on 3.54.1
 - The time and row counts on the real index copy for `GitHub Actions のワークフロー` and `GitHub Actions 設定`, before and after this change, are measured on the PR's release build and on v0.18.0 after the PR is published and before it merges (#544)
 - This DR adds to [DR 0010](0010-segment-cjk-queries-at-script-boundaries-with-a-min-anchor-gate.md) without superseding it. DR 0010's gate still decides whether the split form is used, and this DR changes what happens to the short words of an adopted split form

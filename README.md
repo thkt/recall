@@ -36,9 +36,7 @@ recall "authentication"
 
 ## Quick start
 
-EmbeddingGemma 2 BF16 is included from v0.14.0. Versions up to v0.13.0 use the
-previous Ruri backend; keep the old binary and index when [upgrading](#model).
-Requires Apple Silicon. For source builds, see [Development](#development).
+Recall uses EmbeddingGemma 2 BF16 and requires Apple Silicon. For source builds, see [Development](#development).
 
 ```sh
 # Install (or upgrade an existing installation)
@@ -229,7 +227,7 @@ Classification uses the following priority at indexing and during explicit recla
 
 Claude message `sessionId` values must agree with the file's session ID or the parent UUID in the exact layout above. A log with a disagreeing `sessionId` gets no provenance evidence, and an `agent-<ID>.jsonl` log outside that layout is such a log. The saved session ID of an agent log remains `agent-<ID>`; parent-session grouping is unchanged. The same rule applies at indexing and with `classify --all`.
 
-Automated sessions are excluded from ordinary search; `--include-automated` includes them. Classification does not delete messages, exclude files from indexing, or reduce embedding work. See the [provenance evidence and format limits](docs/research/session-provenance-classification.md).
+Automated sessions are excluded from ordinary search; `--include-automated` includes them. Classification does not delete messages, exclude files from indexing, or reduce embedding work.
 
 When reindexing a metadata-only log, records resolving to a different session ID leave the stored session unchanged and pending retry. Metadata for the same ID can update its classification; an empty log without session records still follows the existing empty-body indexing behavior. If another log took over a session ID earlier in the same run, the session stays with that log: a log rewritten under a new session ID and a log left without messages neither delete nor rewrite it, and the log left without messages counts as empty.
 
@@ -243,7 +241,7 @@ Classification reads every original log in the selected set using its stored sou
 
 Log reads do not reserve the DB writer. Apply validates the selected snapshot (`NULL` labels normally, every row with `--all`) and commits it in one transaction. A concurrent DB commit, even one unrelated to classification or restoring the same values, invalidates the entire attempt. Detected log changes also cause a fresh attempt. After the initial attempt and at most two retries, persistent conflicts or writer contention return `TEMP_FAILURE` (exit 75, `retryable: true` in JSON) with no classification changes from this command; rerun with the same options. Other writers' commits and migrations completed before classification are not rolled back. Continuous indexing can prevent classification from finishing. Dry-run is a read-only prediction from its DB snapshot, not a guarantee of the next apply's counts.
 
-File size, modification time, permissions, and openability are checked around reading and again inside the apply transaction. The final file checks still hold the writer reservation, but do not parse log contents. There is no simultaneous DB/file snapshot guarantee, no complete detection of rewrites preserving both size and modification time, and no guarantee against changes after the final file check. Unchanged runs still read the logs; there is no persistent provenance cache. See the [design and synthetic measurement evidence](docs/research/issue-342-scope.md).
+File size, modification time, permissions, and openability are checked around reading and again inside the apply transaction. The final file checks still hold the writer reservation, but do not parse log contents. There is no simultaneous DB/file snapshot guarantee, no complete detection of rewrites preserving both size and modification time, and no guarantee against changes after the final file check. Unchanged runs still read the logs; there is no persistent provenance cache.
 
 ### Doctor
 
@@ -331,7 +329,7 @@ Single binary. SQLite, llama.cpp, and sqlite-vec are statically linked.
 
 ## Performance
 
-Gemma product latency and indexing throughput depend on corpus, hardware, checksum verification and the isolated probe. `index`, `rebuild`, `doctor` and `model download` run the probe child every time. `recall search` skips it once the probe, model load and a self-check embedding have succeeded in the same environment (binary, manifest, macOS build, hardware model and `GGML_*` variables). A crash or hang during a skipped load makes that environment probe on every later search; see [DR 0013](docs/decisions/0013-skip-the-isolated-model-probe-on-search-in-a-verified-environment.md). Earlier Ruri/MLX timings are not Gemma benchmarks. The pinned BF16 model is 557,950,176 bytes, plus its tokenizer. See the [migration validation record](docs/audit/2026-10-16-gemma-validation.json) for scope and the [index measurement procedure](docs/index-observability.md) for timing conditions.
+Gemma product latency and indexing throughput depend on corpus, hardware, checksum verification and the isolated probe. `index`, `rebuild`, `doctor` and `model download` run the probe child every time. `recall search` skips it once the probe, model load and a self-check embedding have succeeded in the same environment (binary, manifest, macOS build, hardware model and `GGML_*` variables). A crash or hang during a skipped load makes that environment probe on every later search; see [DR 0013](docs/decisions/0013-skip-the-isolated-model-probe-on-search-in-a-verified-environment.md). The pinned BF16 model is 557,950,176 bytes, plus its tokenizer. See the [index measurement procedure](docs/index-observability.md) for timing conditions.
 
 ## Limitations
 

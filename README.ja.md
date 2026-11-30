@@ -34,8 +34,7 @@ recall search "authentication"
 
 ## クイックスタート
 
-EmbeddingGemma 2 BF16はv0.14.0から採用しています。v0.13.0以前は旧Ruri backendです。
-[切替時は旧バイナリと索引を保持](#モデル)してください。Apple Siliconが必要です。
+recall は EmbeddingGemma 2 BF16 を使用します。実行には Apple Silicon が必要です。
 ソースからのbuildは[開発](#開発)を参照してください。
 
 ```sh
@@ -207,7 +206,7 @@ recall classify --dry-run   # 変更内容のみ表示し書き込まない
 
 Claude のメッセージの `sessionId` は、ファイルの会話 ID または上記の限定配置の親 UUID と照合します。`sessionId` が一致しないログは、出自の根拠として扱いません。限定配置の外にある `agent-<ID>.jsonl` はこれに当たります。agent のログの保存 ID は `agent-<ID>` のままで、親会話との統合規則は変わりません。同じ規則を初回索引と `classify --all` の両方に適用します。
 
-automated は通常検索から除外され、`--include-automated` で含められます。分類によって本文を削除したり、索引対象を除外したり、埋め込み処理量を減らしたりはしません。[判定根拠と形式の限界](docs/research/session-provenance-classification.md)も参照してください。
+automated は通常検索から除外され、`--include-automated` で含められます。分類によって本文を削除したり、索引対象を除外したり、埋め込み処理量を減らしたりはしません。
 
 メタデータだけのログを再索引する際、レコードから得た会話 ID が保存済み ID と異なる場合は、既存会話を変更せず再試行対象に残します。同一 ID のメタデータは分類の更新に使い、会話レコードのない空ログは従来の空本文の索引処理に従います。同じ実行で別のログが先にその会話 ID を引き継いでいた場合、会話は引き継いだログのものとして残ります。ID を変えたログも、メッセージがなくなったログも、その会話を削除・変更せず、メッセージがなくなったログは空として数えます。
 
@@ -221,7 +220,7 @@ WAL 内のコミット済み変更は通常の読取り専用接続で読み、S
 
 ログ読取り中は DB の writer を予約しません。通常は NULL 行、`--all` は全行のスナップショットを対象にし、検証できた集合を1トランザクションで適用します。分類と無関係な変更や、値を元に戻す変更も含め、別接続の commit を検知すると試行全体を破棄します。検知したログの変更でも最新状態からやり直します。初回と最大2回の再試行後も競合や writer の混雑が続く場合は、今回の分類変更を0件として `TEMP_FAILURE`（終了75、JSON では `retryable: true`）を返します。同じオプションで再実行してください。別 writer の commit や、分類開始前に完了した migration は巻き戻しません。索引更新が続くと分類が完了しない場合があります。dry-run は取得した DB スナップショットに基づく読取り専用の予測であり、その後の適用件数を保証しません。
 
-ログの読取り前後と適用トランザクション内で、サイズ・更新時刻・権限・開けるかどうかを確認します。最後のファイル確認中は writer を保持しますが、ログ本文は解析しません。DB とファイルの同時点スナップショット、同サイズ・同更新時刻を保つ書換え、最終確認後の変更の完全な検知は保証しません。変更がなくてもログは毎回読み、出自の永続キャッシュは持ちません。[設計と合成入力による測定の根拠](docs/research/issue-342-scope.md)も参照してください。
+ログの読取り前後と適用トランザクション内で、サイズ・更新時刻・権限・開けるかどうかを確認します。最後のファイル確認中は writer を保持しますが、ログ本文は解析しません。DB とファイルの同時点スナップショット、同サイズ・同更新時刻を保つ書換え、最終確認後の変更の完全な検知は保証しません。変更がなくてもログは毎回読み、出自の永続キャッシュは持ちません。
 
 ### Doctor
 
@@ -309,7 +308,7 @@ src/
 
 ## パフォーマンス
 
-Gemma製品版の時間・スループットはデータ量・機器・checksum確認・独立probeで変わります。`index`・`rebuild`・`doctor`・`model download` は毎回probeの子プロセスを実行します。`recall search` は、同じ環境（バイナリ・manifest・macOSのビルド番号・機種・`GGML_*` の環境変数）でprobe・モデルの読み込み・確認用の埋め込みが成功した後は、probeを省きます。probeを省いた読み込みの最中に異常終了・停止した環境では、以後のsearchで毎回probeを実行します。[DR 0013](docs/decisions/0013-skip-the-isolated-model-probe-on-search-in-a-verified-environment.md)を参照してください。従来のRuri/MLX計測値をGemmaの性能値としては使いません。固定BF16重みは557,950,176 bytesで、tokenizerは別です。検証範囲は[移行時の検証記録](docs/audit/2026-10-16-gemma-validation.json)、計測条件は[indexの計測手順](docs/index-observability.md)を参照してください。
+Gemma製品版の時間・スループットはデータ量・機器・checksum確認・独立probeで変わります。`index`・`rebuild`・`doctor`・`model download` は毎回probeの子プロセスを実行します。`recall search` は、同じ環境（バイナリ・manifest・macOSのビルド番号・機種・`GGML_*` の環境変数）でprobe・モデルの読み込み・確認用の埋め込みが成功した後は、probeを省きます。probeを省いた読み込みの最中に異常終了・停止した環境では、以後のsearchで毎回probeを実行します。[DR 0013](docs/decisions/0013-skip-the-isolated-model-probe-on-search-in-a-verified-environment.md)を参照してください。固定BF16重みは557,950,176 bytesで、tokenizerは別です。計測条件は[indexの計測手順](docs/index-observability.md)を参照してください。
 
 ## 制限事項
 

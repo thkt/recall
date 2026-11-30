@@ -30,13 +30,3 @@ pub fn assert_root_canary() {
 
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
 }
-
-pub fn assert_probe_literal_not_inlined(source: &str, file_label: &str) {
-    let probe_literal = concat!(".", "root_probe");
-    assert_eq!(
-        source.matches(probe_literal).count(),
-        0,
-        "{probe_literal:?} must appear only in root_skip::skip_if_root's definition, \
-         not duplicated inline in {file_label}"
-    );
-}

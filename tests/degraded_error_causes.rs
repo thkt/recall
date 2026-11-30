@@ -35,7 +35,7 @@ fn scan_bare_map_err_into_degraded(content: &str) -> Vec<usize> {
 }
 
 #[test]
-fn no_bare_cause_erasing_map_err_into_degraded() {
+fn map_err_does_not_discard_the_cause_when_degrading() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     collect_rs_files(&src, &mut files);
@@ -51,8 +51,7 @@ fn no_bare_cause_erasing_map_err_into_degraded() {
 
     assert!(
         offenders.is_empty(),
-        "bare cause-erasing map_err into a degraded reason (ADR-0009 forbids \
-         this; route through degrade_with_warn / record_degraded):\n{}",
+        "map_err discards the cause of a degraded result; use degrade_with_warn to log the error:\n{}",
         offenders.join("\n")
     );
 }

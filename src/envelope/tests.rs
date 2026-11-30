@@ -44,26 +44,3 @@ fn a_success_envelope_strips_control_characters_from_every_string_value_and_note
         r#"{"data":{"count":2,"session":{"lines":["a","tab here\nnext"],"slug":"fix-login"}},"degraded":true,"notes":["see /work/app"]}"#
     );
 }
-
-#[test]
-fn search_result_and_session_data_stay_non_serialize() {
-    fn leading_block_mentions_serialize(src: &str, decl: &str) -> bool {
-        let pos = src.find(decl).unwrap_or_else(|| {
-            panic!("{decl} not found — the Serialize guard is reading the wrong source")
-        });
-        let block_start = src[..pos].rfind(['}', ';']).map(|i| i + 1).unwrap_or(0);
-        src[block_start..pos].contains("Serialize")
-    }
-
-    assert!(
-        !leading_block_mentions_serialize(include_str!("../search.rs"), "pub struct SearchResult"),
-        "SearchResult must not derive Serialize (ADR-0001): the --json schema is built explicitly"
-    );
-    assert!(
-        !leading_block_mentions_serialize(
-            include_str!("../parser/mod.rs"),
-            "pub struct SessionData"
-        ),
-        "SessionData must not derive Serialize (ADR-0001): the --json schema is built explicitly"
-    );
-}

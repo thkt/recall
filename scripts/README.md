@@ -101,6 +101,3 @@ removal. A value above 0 means those searches read part of the file from memory,
 times are shorter than a read from disk. The removal uses `msync` with `MS_INVALIDATE`, which
 empties the cache on macOS only. A failed `msync` or `mincore` stops the run
 because the script cannot verify the cache condition for that sample.
-
-All scripts preserve their results separately from the
-[dated migration validation record](../docs/audit/2026-10-16-gemma-validation.json).

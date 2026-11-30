@@ -62,37 +62,53 @@ fn known_subcommands_covers_every_clap_subcommand() {
 
 #[test]
 fn every_command_a_message_tells_the_user_to_run_exists() {
-    let mut unknown = Vec::new();
-    for (file, word) in commands_named_in(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))) {
-        if !KNOWN_SUBCOMMANDS.contains(&word.as_str()) {
-            unknown.push(format!("{}: `recall {word}`", file.display()));
-        }
+    use commands::doctor::{FIX_ORPHAN_CHUNKS, FIX_ORPHAN_EMBEDDINGS};
+    use commands::search::inspect_hint;
+
+    for command in [
+        model::DOWNLOAD_COMMAND,
+        FIX_ORPHAN_CHUNKS,
+        FIX_ORPHAN_EMBEDDINGS,
+        &inspect_hint("session-id", None),
+        &inspect_hint("session-id", Some(42)),
+    ] {
+        assert_command_parses(command);
     }
-    assert!(
-        unknown.is_empty(),
-        "messages name commands that do not exist, which shorthand expansion runs as a search query (`recall embed` becomes `recall search embed`): {unknown:?}"
-    );
+    check_quoted_commands(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")));
 }
 
-fn commands_named_in(dir: &Path) -> Vec<(PathBuf, String)> {
-    let mut named = Vec::new();
+fn assert_command_parses(command: &str) {
+    assert_eq!(
+        command.split_whitespace().next(),
+        Some("recall"),
+        "{command}"
+    );
+    match Cli::try_parse_from(command.split_whitespace()) {
+        Ok(cli) => assert!(cli.command.is_some(), "missing subcommand in {command}"),
+        Err(error) => assert_eq!(
+            error.kind(),
+            ClapErrorKind::DisplayHelp,
+            "{command}: {error}"
+        ),
+    }
+}
+
+fn check_quoted_commands(dir: &Path) {
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let name = path.file_name().unwrap().to_string_lossy();
         if path.is_dir() {
-            named.extend(commands_named_in(&path));
-        } else if name.ends_with(".rs") && !name.ends_with("tests.rs") {
+            if name != "tests" {
+                check_quoted_commands(&path);
+            }
+        } else if path.extension().is_some_and(|ext| ext == "rs") && !name.ends_with("tests.rs") {
             let source = fs::read_to_string(&path).unwrap();
-            for rest in source.split("`recall ").skip(1) {
-                let word: String = rest
-                    .chars()
-                    .take_while(|c| c.is_ascii_lowercase() || *c == '-')
-                    .collect();
-                if !word.is_empty() && !word.starts_with('-') {
-                    named.push((path.clone(), word));
-                }
+            for (start, _) in source.match_indices("`recall ") {
+                let (command, _) = source[start + 1..]
+                    .split_once('`')
+                    .expect("closing backtick");
+                assert_command_parses(command);
             }
         }
     }
-    named
 }
