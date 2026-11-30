@@ -28,7 +28,6 @@ macro_rules! query_matches {
     };
 }
 
-// The two-letter word "or" is too short for a trigram.
 query_matches!(
     lowercase_and_or_not_in_a_query_are_matched_as_ordinary_words,
     [

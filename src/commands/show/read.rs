@@ -119,7 +119,6 @@ pub(super) fn load(
     } else {
         None
     };
-    // SQLite includes column positions in errors for unreadable saved messages.
     let columns = if window.is_some() {
         "rowid, role, text"
     } else {

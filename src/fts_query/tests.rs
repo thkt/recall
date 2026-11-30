@@ -280,7 +280,6 @@ fn the_factored_match_string_finds_the_same_sessions_as_the_product_of_its_claus
 #[test]
 fn a_trigram_anchor_suppresses_only_unquoted_short_hiragana_lookups() {
     let (_dir, conn) = index_with_messages(&["のりもの", "のーと", "設定を", "テスト", "abc"]);
-    // Isolate vocabulary expansion after segmentation. A quoted short phrase stays literal.
     for (query, expected) in [
         ("の", r#"("のりも" OR "のーと")"#),
         ("の ワークフロー", r#""ワークフロー""#),

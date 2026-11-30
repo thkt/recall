@@ -7,7 +7,6 @@ pub(super) const PARSED_WITH_CHUNKS_PENDING: i64 = -INDEX_RULES_VERSION;
 
 const CHUNKED_UNDER_UNKNOWN_OR_OTHER_RULES: i64 = 0;
 
-// why-not: a const, because `concat!` accepts only literals and cannot splice a const
 macro_rules! chunks_pending {
     () => {
         "(chunks_indexed IS NULL OR chunks_indexed < 0)"

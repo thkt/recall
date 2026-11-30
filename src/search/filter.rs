@@ -96,7 +96,6 @@ impl FilteredSessions {
             sql.push_str(&format!(" AND {column} {op} ?"));
             params.push(id.clone().into());
         }
-        // SQLite exposes these aliases in errors from damaged indexes.
         let label_filter = match scope {
             Scope::Results if opts.include_automated => None,
             Scope::Results => Some(("s3", "<>")),

@@ -833,7 +833,6 @@ fn saving_a_changed_chunk_again_replaces_all_its_old_vectors_and_records_the_new
         ),
         ["[1,5,7]", "[2,3,4]"]
     );
-    // A second worker may save the same generation after this one has committed.
     assert_eq!(save_embeddings(&mut conn, &chunks, &vectors).unwrap(), 1);
     assert_eq!(vec_chunk_count(&conn), 5);
     assert_eq!(

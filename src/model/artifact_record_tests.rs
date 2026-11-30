@@ -56,7 +56,7 @@ impl SyntheticModel {
     ) -> Result<ResolvedArtifacts, DegradedReason> {
         resolve_artifacts(check, &self.root, spec, Some(&self.records_dir()), || {
             self.hashes.set(self.hashes.get() + 1);
-            cache::cached_artifacts("recall", spec, &self.root)
+            cache::cached_artifacts(spec, &self.root)
         })
     }
 

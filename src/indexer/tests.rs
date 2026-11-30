@@ -603,7 +603,6 @@ fn assert_deleted_log_cleanup(force: bool) {
             codex_missing.then_some(skipped).as_slice()
         );
         if force && !codex_missing {
-            // Rebuild has invalidated the live sibling's chunks. The chunk stage runs later.
             for table in ["qa_chunks", "vec_chunks", "session_files"] {
                 assert_eq!(
                     query_i64(&conn, &format!("SELECT COUNT(*) FROM {table}")),
@@ -706,7 +705,6 @@ fn assert_only_the_unchanged_codex_session_remains(conn: &Connection, before: &[
     assert_eq!(vectors, 1);
 }
 
-// The second pass must preserve the same sibling rows and report the same diagnostics.
 fn assert_replacement_without_messages(
     prepare: impl FnOnce(&Path) -> Option<FileParseDiagnostics>,
 ) {
@@ -1424,7 +1422,6 @@ fn legacy_file_backfill_retries_only_unseen_or_unreadable_known_sources() {
     }
     fs::write(path("unseen.jsonl"), LOG_THAT_EDITS_A_FILE).unwrap();
     fs::write(path("empty.jsonl"), "").unwrap();
-    // A nameless Codex log is recognized before trying to decompress these bytes.
     fs::write(path(".jsonl.zst"), LOG_THAT_EDITS_A_FILE).unwrap();
     let mut inputs = HashSet::from([
         path("unreadable.jsonl"),
@@ -1446,7 +1443,6 @@ fn legacy_file_backfill_retries_only_unseen_or_unreadable_known_sources() {
         )]
     );
 
-    // Even discoverable, readable replacements for completed logs must not be read again.
     for (_, _, name) in rows {
         fs::write(path(name), LOG_THAT_EDITS_A_FILE).unwrap();
         inputs.insert(path(name));
@@ -1631,7 +1627,6 @@ fn chunk_pass_with_pending_sessions_reports_its_stage_lines_and_counts_and_store
 
 #[test]
 fn chunk_batches_limit_session_count_and_source_bytes() {
-    // why-not: index_chunks, because reaching 8 MiB through it would need megabytes of message text
     let one_byte = ("s".to_owned(), None, 1);
     let four_mib = ("s".to_owned(), None, 4_194_304);
     let over_eight_mib = ("s".to_owned(), None, 8_388_609);
@@ -2387,7 +2382,6 @@ fn assert_a_session_indexed_after_enumeration_survives_orphan_cleanup(embed_capa
                 &path,
                 &[("user", "new question"), ("assistant", "new answer")],
             );
-            // why-not: unwrap_err, because if the run let the writer in, the outcome asserts must report it
             if let Err(error) = observer_index() {
                 assert_eq!(
                     error
@@ -2405,7 +2399,6 @@ fn assert_a_session_indexed_after_enumeration_survives_orphan_cleanup(embed_capa
         attempted.get(),
         "the writer ran once on this thread, which fixes one order; a second `recall index` would wait for the lock instead"
     );
-    // why-not: unconditional, because indexing again would restore a session the run's cleanup deleted
     if saved.borrow().is_none() {
         index_new().unwrap();
     }
@@ -2733,7 +2726,6 @@ fn missing_archived_root_keeps_its_sessions_and_still_removes_sessions_deleted_e
 
     fs::remove_dir_all(&roots.archived).unwrap();
     fs::remove_file(&deleted).unwrap();
-    // An unreadable part of the live root takes precedence over the missing archive.
     let incomplete = roots.sessions.join("deep");
     fs::create_dir_all(incomplete.join("a/b/c/d/e/f/g/h/i")).unwrap();
     let partial = index_from_dirs(&mut conn, &roots.opts(), true).unwrap();

@@ -27,7 +27,6 @@ fn recall(dir: &Path) -> Command {
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("RECALL_TOKEN_BUDGET")
         .env_remove("RECALL_FORWARD_PAUSE_MS")
-        // why-not: the developer's own model cache and probe record, which a test run must not touch
         .env("XDG_DATA_HOME", dir.join("data"))
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .env("HF_HOME", dir.join("hf"))
@@ -400,8 +399,6 @@ fn index_envelope_without_the_model(
 const MODEL_NOT_INSTALLED_NOTE: &str = "semantic search unavailable: embedding model not installed; run `recall model download` to enable semantic search";
 const STATUS_OF_ONE_SESSION: &str = "Sessions: 1\nQA chunks: 1\nEmbedded: 0/1\nModel: not installed (run `recall model download`)\n";
 
-// Both output modes read the same seeded session. An unread WAL changes the
-// diagnostics, while the visible checkpoint still has exactly the original data.
 fn check_snapshot_outputs(
     args: &[&str],
     data: &serde_json::Value,
@@ -1133,7 +1130,6 @@ fn every_command_refuses_an_index_older_than_v0_14_with_one_message_and_leaves_t
         );
     }
     for command in ["index", "rebuild"] {
-        // why-not: a whole-stderr match, because stage timings fill the rest of stderr
         let (code, stdout, stderr) = outcome(recall(dir.path()).arg(command));
         assert_eq!((code, stdout.as_str()), (Some(65), ""), "recall {command}");
         assert!(stderr.ends_with(&refusal), "recall {command}: {stderr}");
@@ -1354,7 +1350,6 @@ fn text_search_and_status_print_the_notes_they_add_on_stderr() {
         STATUS_OF_ONE_SESSION,
         identity_note,
     );
-    // why-not: a whole-stderr match, because a timestamped tracing line logs the skipped session first
     let (_, _, stderr) =
         outcome(recall(unknown_source.path()).args(["search", "authentication", "--limit", "1"]));
     assert!(
@@ -1457,7 +1452,6 @@ fn index_reports_parse_loss_on_json_and_human_surfaces_until_source_repair() {
         stderr.contains("\n1 sessions stored; 1 file(s) with unresolved parsing diagnostics\n"),
         "{stderr}"
     );
-    // why-not: a whole-stderr match, because stage timings fill the rest of stderr
     assert!(
         stderr.contains(&format!("\nwarning: {skipped_lines}\n")),
         "{stderr}"
@@ -1616,7 +1610,6 @@ fn index_stderr_summarizes_new_and_unchanged_runs_in_order() {
     let dir = TempDir::new().unwrap();
     let claude_dir = write_session(dir.path(), SESSION_LINE);
 
-    // why-not: a whole-stderr match, because stage timings fill it and the first summary line ends in the run's time
     let first = index_stderr(dir.path(), &claude_dir);
     assert_in_order(&first, "\nIndexed 1 sessions in ", "\nCreated 1 chunks\n");
 
@@ -1741,7 +1734,6 @@ fn empty_claude_config_dir_keeps_indexed_sessions_when_cwd_has_a_projects_dir() 
         found_the_session,
         "neither the cwd's projects/ dir nor the default root becomes the Claude root; reading either empty root in full would delete the session"
     );
-    // why-not: a whole-stderr match, because stage timings fill the rest of stderr
     assert!(
         stderr.contains("\nwarning: claude root could not be fully read — preserved 1 existing session(s), none deleted this run; check that the root is an absolute path and check the directory's permissions and access, then re-run `recall index` so the next full scan can reconcile any genuinely deleted sessions\n"),
         "{stderr}"
@@ -1855,7 +1847,6 @@ fn search_with_limit_one_prints_the_first_result_of_the_default_limit() {
     let (code, default_limit, stderr) =
         json_outcome(recall(dir.path()).args(["search", "authentication", "--json"]));
 
-    // why-not: comparing the whole order, because a1 to a5 differ only in age and reorder as they grow older
     assert_eq!(
         (
             code,
