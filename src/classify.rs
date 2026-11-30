@@ -156,100 +156,6 @@ fn read_classify_rows(conn: &Connection, all: bool, dry_run: bool) -> Result<Vec
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-enum Attempt {
-    Completed(Vec<ClassifyOutcome>),
-    Retry,
-}
-
-fn classify_attempt(
-    conn: &mut Connection,
-    all: bool,
-    dry_run: bool,
-    read_origin: &mut impl FnMut(File, &str, &str, &str) -> Result<bool, &'static str>,
-    observe: &mut impl FnMut(ClassifyPhase),
-) -> Result<Attempt> {
-    let version: i64 = conn.query_row("PRAGMA main.data_version", [], |r| r.get(0))?;
-    let rows = read_classify_rows(conn, all, dry_run)?;
-    observe(ClassifyPhase::Snapshot);
-    let mut outcomes = Vec::new();
-    let mut files = Vec::new();
-    let mut unavailable = BTreeMap::<&str, usize>::new();
-    for (session_id, source, path, previous, first_turn) in rows {
-        let (before, file) = open_classification_file(&path);
-        let origin = match file {
-            Ok(file) => {
-                let origin = read_origin(file, &path, &source, &session_id);
-                if before != open_classification_file(&path).0 {
-                    return Ok(Attempt::Retry);
-                }
-                origin
-            }
-            Err(reason) => Err(reason),
-        };
-        if !dry_run {
-            files.push((path, before));
-        }
-        let origin = match origin {
-            Ok(origin) => origin,
-            Err(reason) => {
-                *unavailable.entry(reason).or_default() += 1;
-                if previous.is_some() {
-                    continue;
-                }
-                false
-            }
-        };
-        let first_turn = first_turn.unwrap_or_default();
-        outcomes.push(ClassifyOutcome {
-            session_id,
-            session_type: classify_session(&first_turn, origin),
-            excerpt: if dry_run {
-                ansi::strip_control_chars(&first_turn)
-                    .trim_start()
-                    .chars()
-                    .take(80)
-                    .map(|c| if c == '\n' { ' ' } else { c })
-                    .collect()
-            } else {
-                String::new()
-            },
-        });
-    }
-    observe(ClassifyPhase::Prepared);
-    if !dry_run {
-        let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
-            Ok(tx) => tx,
-            Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
-                return Ok(Attempt::Retry);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let current: i64 = tx.query_row("PRAGMA main.data_version", [], |r| r.get(0))?;
-        if current != version
-            || files
-                .iter()
-                .any(|(path, state)| open_classification_file(path).0 != *state)
-        {
-            tx.rollback()?;
-            return Ok(Attempt::Retry);
-        }
-        {
-            let mut update = tx.prepare("UPDATE sessions SET session_type = ?2 WHERE session_id = ?1 AND session_type IS NOT ?2")?;
-            for o in &outcomes {
-                update.execute(rusqlite::params![o.session_id, o.session_type.as_str()])?;
-                observe(ClassifyPhase::Updated);
-            }
-        }
-        tx.commit()?;
-    }
-    for (reason, count) in unavailable {
-        eprintln!(
-            "warning: provenance unavailable ({reason}): {count} session(s); existing labels retained, unclassified rows use first-turn fallback"
-        );
-    }
-    Ok(Attempt::Completed(outcomes))
-}
-
 fn reclassify_sessions_observed(
     conn: &mut Connection,
     all: bool,
@@ -257,11 +163,90 @@ fn reclassify_sessions_observed(
     mut read_origin: impl FnMut(File, &str, &str, &str) -> Result<bool, &'static str>,
     mut observe: impl FnMut(ClassifyPhase),
 ) -> Result<Vec<ClassifyOutcome>> {
-    for _ in 0..3 {
-        match classify_attempt(conn, all, dry_run, &mut read_origin, &mut observe)? {
-            Attempt::Completed(outcomes) => return Ok(outcomes),
-            Attempt::Retry => observe(ClassifyPhase::Retry),
+    'attempt: for _ in 0..3 {
+        let version: i64 = conn.query_row("PRAGMA main.data_version", [], |r| r.get(0))?;
+        let rows = read_classify_rows(conn, all, dry_run)?;
+        observe(ClassifyPhase::Snapshot);
+        let mut outcomes = Vec::new();
+        let mut files = Vec::new();
+        let mut unavailable = BTreeMap::<&str, usize>::new();
+        for (session_id, source, path, previous, first_turn) in rows {
+            let (before, file) = open_classification_file(&path);
+            let origin = match file {
+                Ok(file) => {
+                    let origin = read_origin(file, &path, &source, &session_id);
+                    if before != open_classification_file(&path).0 {
+                        observe(ClassifyPhase::Retry);
+                        continue 'attempt;
+                    }
+                    origin
+                }
+                Err(reason) => Err(reason),
+            };
+            if !dry_run {
+                files.push((path, before));
+            }
+            let origin = match origin {
+                Ok(origin) => origin,
+                Err(reason) => {
+                    *unavailable.entry(reason).or_default() += 1;
+                    if previous.is_some() {
+                        continue;
+                    }
+                    false
+                }
+            };
+            let first_turn = first_turn.unwrap_or_default();
+            outcomes.push(ClassifyOutcome {
+                session_id,
+                session_type: classify_session(&first_turn, origin),
+                excerpt: if dry_run {
+                    ansi::strip_control_chars(&first_turn)
+                        .trim_start()
+                        .chars()
+                        .take(80)
+                        .map(|c| if c == '\n' { ' ' } else { c })
+                        .collect()
+                } else {
+                    String::new()
+                },
+            });
         }
+        observe(ClassifyPhase::Prepared);
+        if !dry_run {
+            let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                Ok(tx) => tx,
+                Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
+                    observe(ClassifyPhase::Retry);
+                    continue 'attempt;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let current: i64 = tx.query_row("PRAGMA main.data_version", [], |r| r.get(0))?;
+            if current != version
+                || files
+                    .iter()
+                    .any(|(path, state)| open_classification_file(path).0 != *state)
+            {
+                tx.rollback()?;
+                observe(ClassifyPhase::Retry);
+                continue 'attempt;
+            }
+            {
+                let mut update = tx.prepare("UPDATE sessions SET session_type = ?2 WHERE session_id = ?1 AND session_type IS NOT ?2")?;
+                for o in &outcomes {
+                    update.execute(rusqlite::params![o.session_id, o.session_type.as_str()])?;
+                    observe(ClassifyPhase::Updated);
+                }
+            }
+            tx.commit()?;
+        }
+        for (reason, count) in unavailable {
+            eprintln!(
+                "warning: provenance unavailable ({reason}): {count} session(s); existing labels retained, unclassified rows use first-turn fallback"
+            );
+        }
+        return Ok(outcomes);
     }
     Err(RecallError::TempFailure(
         "classification inputs kept changing or the database writer remained busy after 3 attempts; no classification changes applied; rerun `recall classify` with the same options".to_owned()
