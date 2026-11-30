@@ -1,11 +1,140 @@
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 use crate::db::{
     collect_strings, open_db, seed_chunk, seed_chunk_vector, seed_session, setup_test_db,
 };
+use crate::embedding::EMBEDDING_DIMS;
 use crate::index_observer::recording;
 use crate::test_support::vec_chunk_count;
+
+pub(crate) fn embed_pending(conn: &mut Connection, embedder: &dyn Embed) -> Result<EmbedResult> {
+    embed_pending_observed(
+        conn,
+        embedder,
+        None,
+        &EmbedOptions::default(),
+        &Observer::default(),
+    )
+}
+
+#[derive(Debug)]
+pub(crate) struct MockEmbedder {
+    call_count: AtomicUsize,
+    fail_after: Option<usize>,
+    fail_on_texts: Vec<String>,
+    captured_options: Mutex<Vec<EmbedOptions>>,
+    vectors_per_text: usize,
+}
+
+impl MockEmbedder {
+    pub(crate) fn new() -> Self {
+        Self {
+            call_count: AtomicUsize::new(0),
+            fail_after: None,
+            fail_on_texts: Vec::new(),
+            captured_options: Mutex::new(Vec::new()),
+            vectors_per_text: 1,
+        }
+    }
+
+    pub(crate) fn failing_after(n: usize) -> Self {
+        Self {
+            fail_after: Some(n),
+            ..Self::new()
+        }
+    }
+
+    pub(crate) fn failing_on_text(text: &str) -> Self {
+        Self::failing_on_texts(&[text])
+    }
+
+    pub(crate) fn failing_on_texts(texts: &[&str]) -> Self {
+        Self {
+            fail_on_texts: texts.iter().map(|text| (*text).to_owned()).collect(),
+            ..Self::new()
+        }
+    }
+
+    pub(crate) fn with_vectors_per_text(vectors_per_text: usize) -> Self {
+        Self {
+            vectors_per_text,
+            ..Self::new()
+        }
+    }
+
+    pub(crate) fn calls(&self) -> usize {
+        self.call_count.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn captured_batch_options(&self) -> Vec<EmbedOptions> {
+        self.captured_options.lock().unwrap().clone()
+    }
+
+    fn inference_error(message: String) -> EmbedError {
+        EmbedError::Inference {
+            message,
+            source: None,
+        }
+    }
+
+    pub(crate) fn deterministic_vector(text: &str) -> Vec<f32> {
+        let dims = EMBEDDING_DIMS;
+        let mut v = vec![0.0f32; dims];
+        for (i, b) in text.bytes().enumerate() {
+            v[i % dims] += b as f32;
+        }
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            for x in &mut v {
+                *x /= norm;
+            }
+        }
+        v
+    }
+}
+
+impl Embed for MockEmbedder {
+    fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
+        let count = self.call_count.fetch_add(1, Ordering::SeqCst);
+        if self.fail_after.is_some_and(|limit| count >= limit) {
+            return Err(Self::inference_error("mock failure".to_owned()));
+        }
+        Ok(Self::deterministic_vector(text))
+    }
+
+    fn embed_document(&self, text: &str) -> Result<ChunkedEmbedding, EmbedError> {
+        let count = self.call_count.fetch_add(1, Ordering::SeqCst);
+        if self.fail_after.is_some_and(|limit| count >= limit) {
+            return Err(Self::inference_error("mock failure".to_owned()));
+        }
+        ChunkedEmbedding::try_new(
+            (0..self.vectors_per_text)
+                .map(|sub_idx| match sub_idx {
+                    0 => Self::deterministic_vector(text),
+                    _ => Self::deterministic_vector(&format!("{text}#{sub_idx}")),
+                })
+                .collect(),
+        )
+    }
+
+    fn embed_documents_batch(
+        &self,
+        texts: &[&str],
+        options: &EmbedOptions,
+    ) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
+        self.captured_options.lock().unwrap().push(*options);
+        if let Some(poison) = self
+            .fail_on_texts
+            .iter()
+            .find(|poison| texts.contains(&poison.as_str()))
+        {
+            return Err(Self::inference_error(format!("poison text: {poison}")));
+        }
+        texts.iter().map(|t| self.embed_document(t)).collect()
+    }
+}
 
 fn seed_chunks(conn: &Connection, count: usize, content: impl Fn(i64) -> String) {
     seed_session(conn, "s1");

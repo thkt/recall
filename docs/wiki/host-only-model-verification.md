@@ -1,27 +1,33 @@
 ---
-globs: ["src/native/real_tests.rs", "tests/gemma_cli.rs"]
+globs: [".github/workflows/ci.yml", "src/native/public_tests.rs", "src/native/real_tests.rs", "src/model/tests.rs", "tests/gemma_cli.rs"]
 scenes: ["plan", "pr-create"]
 ---
 
-# CI とサンドボックスが届かない実モデル検証は Apple Silicon ホストで行う
+# 公開モデルの CI 検証と Apple Silicon ホストでの追加検証
 
-## 内容
+## CI で実モデルテストが走る条件
 
-GitHub の CI や調査用サンドボックスでは、実モデル・GPU・Metal を使う検証まで届かない。probe のタイムアウトや代替ビルドで済んだ結果を成功扱いせず、Apple Silicon のホストで手動検証して、その結果を PR に記載する。
+[CI の coverage ジョブ](../../.github/workflows/ci.yml)は通常のテストを先に実行する。
+`main` への push では毎回、公開 Gemma モデルと tokenizer の SHA-256 をマニフェストと照合して実モデルテストを実行する。
+`main` 宛ての PR では次のどちらかに該当するときに実行する。
 
-## 定型手順
+- モデル関連のソース、依存、テスト、取得スクリプト、CI 設定など、ワークフローの `MODEL_PATHS` に該当する変更がある。
+- それ以外の変更で、通常のテストだけでは変更行のカバレッジ判定（95% 以上）が通らない。
 
-1. CI が通った経路を確かめる。公開モデルの CI ジョブは、isolated model probe のタイムアウト（終了コード 75）を合格として扱う
-2. 実モデルが要る受け入れ条件は Issue の Manual verification に置き、test_command に含めない
-3. Apple Silicon ホストで ignored の実モデルテストや計測を実行し、結果と実行条件を PR に貼る
-4. サンドボックスでビルドが止まった場合や代替ビルドで済ませた場合は、製品の検証に数えず、ホストでの full check に引き継ぐと書く
+## CI ログの読み方
 
-## 参照コード
+1. `coverage` の実モデル推論と CLI の両ステップが実行されたかを確認する。両方がスキップされた場合、その実行で確認できたのは通常テストの範囲まで。
+2. [推論テスト](../../src/native/public_tests.rs)は公開モデルでクエリと文書の埋め込みを生成し、ベクトルの正規化やバッチ処理の結果を検査する。[読み込みテスト](../../src/model/tests.rs)はキャッシュからモデルを読み、768 次元の埋め込みと GPU の利用可否を確認する。
+3. [CLI テスト](../../tests/gemma_cli.rs)ではログの `download probe`、`index degraded`、`search degraded` を読む。モデル取得時の probe は成功（0）のほか、バックエンドを利用できない場合（70）と probe がタイムアウトした場合（75）も許容する。索引作成や検索が縮退すると、テストはその理由が出力に含まれることを確認する。
+4. 検索語と共通の単語がない会話を探すテストでは、索引作成が通常どおりなら目的の会話が先頭に来ることを確かめる。索引作成が縮退した場合は、検索結果が空なら合格する。
 
-- `tests/gemma_cli.rs` の `public_model_cli_contract`（`isolated model probe timed out` を `timeout` として受け入れる）
-- `src/native/real_tests.rs` の `real_model_bit_dump_for_build_parity`（ホストで実行する ignored テスト）
+## ホストで追加検証する場合
 
-## 根拠
+受け入れ条件と CI ログを照合する。たとえば GPU probe の成功が条件でログが `timeout` なら、Apple Silicon ホストで同じ操作を実行し、終了コードと縮退の有無を PR に記録する。
+ビルド間で埋め込みがビット単位で一致するかを調べるときは[比較用テスト](../../src/native/real_tests.rs)を使う。特定の実機での速度を評価するときは、モデル、ハードウェア、計測条件と結果を併記する。
+サンドボックスで製品ビルドが止まった場合は、代替ビルドで確認できた範囲と、ホストで追加確認する項目を分けて記録する。
+
+## 過去の検証例
 
 - #352 GitHub の仮想 GPU で子 probe が 30 秒でタイムアウトし、GPU probe の成功とは扱わなかった
 - #355 CI は許可された download-probe タイムアウトの経路を通っただけだった

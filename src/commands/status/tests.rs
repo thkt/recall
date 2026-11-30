@@ -1,5 +1,6 @@
 use crate::commands::open_or_create_db;
 use crate::commands::search::run_search_with;
+use crate::output::render_text_notes;
 use crate::test_support::{bare_empty_db, printed_envelope, search_command, seed_healthy_index};
 use crate::{db, embedder};
 
@@ -114,10 +115,7 @@ fn status_and_search_report_why_index_identity_prevents_model_loading() {
             let json = printed_envelope(&out);
             assert_eq!(json["degraded"], true);
             assert_eq!(json["notes"], serde_json::json!([note]));
-            assert_eq!(
-                crate::output::render_text_notes(&out),
-                format!("note: {note}\n")
-            );
+            assert_eq!(render_text_notes(&out), format!("note: {note}\n"));
         }
     }
 }

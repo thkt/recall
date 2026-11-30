@@ -391,43 +391,4 @@ pub(super) fn update_earliest(earliest: &mut Option<i64>, ts: i64) {
 }
 
 #[cfg(test)]
-pub(super) fn write_test_jsonl(lines: &[&str]) -> tempfile::NamedTempFile {
-    use std::io::Write;
-    let mut tmp = tempfile::NamedTempFile::new().unwrap();
-    for line in lines {
-        writeln!(tmp, "{}", line).unwrap();
-    }
-    tmp.flush().unwrap();
-    tmp
-}
-
-#[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-fn assert_classification_matches(path: &Path, source: Source, full: &ParseResult) {
-    let classification = parse_classification(File::open(path).unwrap(), path, source)
-        .unwrap()
-        .unwrap();
-    assert_eq!(classification.session_id, full.metadata.session_id);
-    assert_eq!(classification.origin, full.origin);
-    assert_eq!(classification.diagnostics, full.diagnostics);
-}
-
-#[cfg(test)]
-fn turns(parsed: &ParseResult) -> Vec<(Role, &str)> {
-    parsed
-        .messages
-        .iter()
-        .map(|m| (m.role, m.text.as_str()))
-        .collect()
-}
-
-#[cfg(test)]
-fn parse_checked_session(path: &Path, source: Source) -> ParseResult {
-    let parsed = parse_session_including_empty(path, source)
-        .unwrap()
-        .unwrap();
-    assert_classification_matches(path, source, &parsed);
-    parsed
-}

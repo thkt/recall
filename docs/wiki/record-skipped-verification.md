@@ -20,7 +20,7 @@ scenes: ["pr-create"]
 
 - `.github/workflows/ci.yml` の `coverage`（#389 がローカルで実行できなかった差分カバレッジを判定するジョブ）
 - `docs/wiki/performance-measurement.md` の `定型手順`（測っていない条件を本文に書く）
-- `docs/wiki/host-only-model-verification.md` の `定型手順`（実モデルの検証を代替ビルドの結果で済ませない）
+- [ホストで追加検証する場合](host-only-model-verification.md#ホストで追加検証する場合)（代替ビルドで確認できた範囲を記録する）
 
 ## 根拠
 

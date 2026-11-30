@@ -3,7 +3,7 @@ use std::fs;
 use serde_json::json;
 
 use super::*;
-use crate::parser::{parse_checked_session, turns, write_test_jsonl as write_jsonl};
+use crate::parser::tests::{parse_checked_session, turns, write_test_jsonl as write_jsonl};
 
 #[test]
 fn string_content_becomes_a_message() {

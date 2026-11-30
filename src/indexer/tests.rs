@@ -16,6 +16,25 @@ use crate::parser::LineDiagnostics;
 use crate::test_support::counts::scan_counts;
 use tempfile::TempDir;
 
+impl<'a> IndexOptions<'a> {
+    pub(crate) fn incremental(claude_dir: &'a Path, codex_dir: &'a Path) -> Self {
+        Self {
+            force: false,
+            claude_dir,
+            codex_dir,
+            codex_archived_dir: None,
+        }
+    }
+}
+
+pub(crate) fn index_from_dirs(
+    conn: &mut Connection,
+    opts: &IndexOptions,
+    embed_capable: bool,
+) -> Result<IndexStats> {
+    index_from_dirs_observed(conn, opts, embed_capable, &Observer::default())
+}
+
 #[test]
 fn reindexing_unchanged_logs_indexes_nothing_and_leaves_stored_rows_unchanged() {
     let (_dir, mut conn) = setup_test_db();

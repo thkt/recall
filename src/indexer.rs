@@ -101,18 +101,6 @@ pub(crate) struct IndexOptions<'a> {
     pub codex_archived_dir: Option<&'a Path>,
 }
 
-#[cfg(test)]
-impl<'a> IndexOptions<'a> {
-    pub(crate) fn incremental(claude_dir: &'a Path, codex_dir: &'a Path) -> Self {
-        Self {
-            force: false,
-            claude_dir,
-            codex_dir,
-            codex_archived_dir: None,
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     mtime: Option<SystemTime>,
@@ -412,15 +400,6 @@ fn index_all(
 
 pub(crate) const BULK_RUN_MIN_FILES: usize = 500;
 
-#[cfg(test)]
-pub(crate) fn index_from_dirs(
-    conn: &mut Connection,
-    opts: &IndexOptions,
-    embed_capable: bool,
-) -> Result<IndexStats> {
-    index_from_dirs_observed(conn, opts, embed_capable, &Observer::default())
-}
-
 pub(crate) fn index_from_dirs_observed(
     conn: &mut Connection,
     opts: &IndexOptions,
@@ -615,3 +594,5 @@ fn load_existing_sessions(conn: &Connection) -> Result<HashMap<String, SessionEn
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::index_from_dirs;
