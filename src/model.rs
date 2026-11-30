@@ -323,32 +323,17 @@ pub(crate) struct ModelHost<'a> {
     pub(crate) steps: &'a LoadSteps<'a>,
 }
 
-struct LoadPolicy {
-    artifact_check: ArtifactCheck,
-    allow_probe_skip: bool,
-}
-
-const SEARCH_LOAD: LoadPolicy = LoadPolicy {
-    artifact_check: ArtifactCheck::TrustRecord,
-    allow_probe_skip: true,
-};
-
-const PROBED_LOAD: LoadPolicy = LoadPolicy {
-    artifact_check: ArtifactCheck::HashAndRecord,
-    allow_probe_skip: false,
-};
-
 impl ModelHost<'_> {
     pub(crate) fn load_probing(&self) -> Result<Arc<dyn Embed>, DegradedReason> {
-        self.load(&PROBED_LOAD)
+        self.load(ArtifactCheck::HashAndRecord)
     }
 
     pub(crate) fn load_for_search(&self) -> Result<Arc<dyn Embed>, DegradedReason> {
-        self.load(&SEARCH_LOAD)
+        self.load(ArtifactCheck::TrustRecord)
     }
 
-    fn load(&self, policy: &LoadPolicy) -> Result<Arc<dyn Embed>, DegradedReason> {
-        let artifacts = (self.resolve_when_needed)(policy.artifact_check)?;
+    fn load(&self, check: ArtifactCheck) -> Result<Arc<dyn Embed>, DegradedReason> {
+        let artifacts = (self.resolve_when_needed)(check)?;
         let records = (self.probe_records)();
         let records = records.as_ref();
         let invalidate = |records: Option<&ProbeRecords>| {
@@ -360,7 +345,7 @@ impl ModelHost<'_> {
             }
         };
 
-        if policy.allow_probe_skip
+        if check == ArtifactCheck::TrustRecord
             && let Some(record) = records
             && let Some(marker) = record.try_skipping()
         {

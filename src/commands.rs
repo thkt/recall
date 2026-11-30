@@ -32,6 +32,11 @@ pub(crate) fn build_markdown(build: impl FnOnce(&mut String) -> fmt::Result) -> 
     buf
 }
 
+fn report_missing_index(path: &Path) {
+    cli_info(&format!("database not found at {}", path.display()));
+    cli_info("run `recall index` to create the index.");
+}
+
 fn create_db_file(path: &Path) -> io::Result<()> {
     create_dir_all(path.parent().unwrap_or(Path::new("")))?;
     let mut opts = OpenOptions::new();

@@ -9,7 +9,7 @@ use crate::embedding::Embed;
 use crate::error::RecallError;
 use crate::model::tests::{FakeHost, SharedCell};
 use crate::model::{ModelHost, cache, hash_file};
-use crate::test_support::{search_command, seed_healthy_index};
+use crate::test_support::{assert_healthy_chunk_result, search_command, seed_healthy_index};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -158,57 +158,50 @@ fn search_hashes_a_same_size_rewrite_with_its_mtime_restored_and_clears_the_reco
 }
 
 #[test]
-fn index_doctor_and_status_hash_every_time_and_status_writes_no_record() {
+fn command_loads_recheck_or_reuse_artifacts_and_probe() {
     let model = SyntheticModel::new();
     let db_path = model.dir.path().join("recall.db");
     seed_healthy_index(&open_or_create_db(&db_path).unwrap());
     let db = Some(db_path);
     let host = FakeHost::healthy();
-    let mut steps = Vec::new();
-    let mut observe =
-        |name: &'static str| steps.push((name, model.hashes.get(), model.record_count()));
+    let counts = || {
+        (
+            model.hashes.get(),
+            model.record_count(),
+            host.probes.get(),
+            host.loads.get(),
+        )
+    };
 
-    let status = model
-        .serve(&host, |h| run_status_in(false, &db, h))
-        .unwrap();
-    assert_eq!(status.data["model_ready"], true);
-    observe("status without a record");
-    let search = model
-        .serve(&host, |h| {
-            run_search_in(search_command("healthy chunk"), &db, h)
-        })
-        .unwrap();
-    assert!(!search.degraded);
-    observe("first search");
-    model
-        .serve(&host, |h| {
-            run_search_in(search_command("healthy chunk"), &db, h)
-        })
-        .unwrap();
-    observe("second search");
-    assert!(model.serve(&host, index_embedder).is_ok());
-    observe("index");
+    let status = || {
+        model
+            .serve(&host, |h| run_status_in(false, &db, h))
+            .unwrap()
+    };
+    assert_eq!(status().data["model_ready"], true);
+    assert_eq!(counts(), (1, 0, 0, 0), "status before verification");
+
+    for loads in 1..=2 {
+        let out = model
+            .serve(&host, |h| {
+                run_search_in(search_command("healthy chunk"), &db, h)
+            })
+            .unwrap();
+        assert_healthy_chunk_result(&out);
+        assert_eq!(counts(), (2, 1, 1, loads), "search {loads}");
+    }
+    model.serve(&host, index_embedder).unwrap();
+    assert_eq!(counts(), (3, 1, 2, 3), "index");
+
     let doctor = model
         .serve(&host, |h| run_doctor_in(false, false, &db, h, no_recover))
         .unwrap();
     assert_eq!(doctor.data["healthy"], true);
-    observe("doctor");
-    model
-        .serve(&host, |h| run_status_in(false, &db, h))
-        .unwrap();
-    observe("status with a record");
+    assert!(!doctor.degraded);
+    assert_eq!(counts(), (4, 1, 3, 4), "doctor");
 
-    assert_eq!(
-        steps,
-        [
-            ("status without a record", 1, 0),
-            ("first search", 2, 1),
-            ("second search", 2, 1),
-            ("index", 3, 1),
-            ("doctor", 4, 1),
-            ("status with a record", 5, 1),
-        ]
-    );
+    assert_eq!(status().data["model_ready"], true);
+    assert_eq!(counts(), (5, 1, 3, 4), "status after verification");
 }
 
 #[test]

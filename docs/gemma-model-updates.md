@@ -18,8 +18,8 @@ database path in use. Each database records that value in the `fingerprint` colu
 `--db-path` still override the path, but do not override identity checks.
 
 The legacy `~/.local/share/recall/recall.db` is left in place. Every command refuses an
-index whose schema predates v0.14.0, before the identity check
-([DR 0022](decisions/0022-refuse-indexes-built-before-v0140.md)). For an index recorded
+index whose schema predates v0.14.0 before checking its model identity. See the
+[index recovery instructions](../README.md#index). For an index recorded
 under another model identity, semantic reads fall back to FTS with a degraded note,
 status and doctor flag the mismatch, and writes refuse before any schema change,
 including when the index is empty. Existing session/message

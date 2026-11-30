@@ -141,13 +141,12 @@ where
     }
 
     let index = ReadIndex::open(&path)?;
-    if index.is_never_indexed()? {
-        return Ok(index.snapshot.finish(search_idle_output()));
-    }
     let conn = &index.conn;
-
-    let session_count: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
-    if session_count == 0 {
+    if index.is_never_indexed()?
+        || conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM sessions)", [], |row| {
+            row.get::<_, bool>(0)
+        })?
+    {
         return Ok(index.snapshot.finish(search_idle_output()));
     }
 

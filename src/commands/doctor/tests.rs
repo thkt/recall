@@ -3,14 +3,11 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::commands::search::run_search_in;
 use crate::embedder;
 use crate::embedding::{ChunkedEmbedding, Embed, EmbedError, EmbedOptions};
 use crate::model::tests::{CachedArtifacts, FakeHost, SharedCell};
 use crate::output::render_text_notes;
-use crate::test_support::{
-    bare_empty_db, command_index, printed_envelope, search_command, seed_healthy_index,
-};
+use crate::test_support::{bare_empty_db, command_index, printed_envelope, seed_healthy_index};
 
 use super::*;
 
@@ -389,30 +386,6 @@ fn doctor_checks_unusable_schemas_without_modifying_them() {
             assert!(fs::read(&path).unwrap() == original);
         }
     }
-}
-
-#[test]
-fn doctor_still_starts_the_probe_after_search_has_recorded_the_environment() {
-    let (db_dir, db_path) = command_index(seed_healthy_index);
-    let records_dir = db_dir.path().join("probe");
-    let host = FakeHost::healthy();
-    for _ in 0..2 {
-        let search = host
-            .serve(db_dir.path(), &records_dir, |host| {
-                run_search_in(
-                    search_command("healthy chunk"),
-                    &Some(db_path.clone()),
-                    host,
-                )
-            })
-            .unwrap();
-        assert!(!search.degraded);
-    }
-    assert_eq!(host.probes.get(), 1, "the second search skipped the probe");
-
-    let out = host.diagnose(&db_path, false, no_recover);
-    assert!(!out.degraded);
-    assert_eq!(host.probes.get(), 2, "doctor runs the probe every time");
 }
 
 fn stored_rows<T>(

@@ -316,11 +316,10 @@ fn report_indexed_sessions(stats: &indexer::IndexStats) {
             "Indexed {} sessions in {:.1}s",
             stats.indexed, stats.elapsed_secs
         )
-    } else if !stats.parse_diagnostics.is_empty() {
+    } else if stats.unresolved_files > 0 {
         format!(
             "{} sessions stored; {} file(s) with unresolved parsing diagnostics",
-            stats.total_sessions,
-            stats.parse_diagnostics.len()
+            stats.total_sessions, stats.unresolved_files
         )
     } else {
         format!("{} sessions up to date", stats.total_sessions)

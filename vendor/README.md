@@ -29,7 +29,6 @@ The build applies one upstream llama.cpp change on top of the pinned revision:
 
 The patch is taken whole from the upstream commit (`git format-patch -1 824eaecf48`).
 The pinned revision `1b70350` (2026-10-13) predates it.
-Decision record: [DR 0014](../docs/decisions/0014-apply-upstream-llama-cpp-fixes-as-build-time-patches-on-the-pinned-submodule.md).
 
 `build.rs` copies the llama.cpp directories it builds from (`ggml`, `src`, `common`,
 `include`, `vendor`, `cmake`, `tools`, `pocs`, the top-level `CMakeLists.txt`,

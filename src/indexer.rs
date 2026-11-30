@@ -47,7 +47,7 @@ struct SessionEntry {
 pub struct IndexStats {
     pub(crate) bulk_run: bool,
     pub indexed: usize,
-    pub parse_diagnostics: Vec<FileParseDiagnostics>,
+    pub unresolved_files: usize,
     pub total_sessions: usize,
     pub elapsed_secs: f64,
     pub skipped_roots: Vec<SkippedRoot>,
@@ -446,7 +446,7 @@ pub(crate) fn index_from_dirs_observed(
     let totals = index_all(&ctx, sources, observer)?;
     let skipped_roots =
         reconcile_unseen_sessions(&tx, &existing, &scan, &totals.preserved_sessions)?;
-    let parse_diagnostics = cleanup_parse_diagnostics(&tx, &scan)?;
+    let unresolved_files = cleanup_parse_diagnostics(&tx, &scan)?;
     tx.commit().context("Failed to commit transaction")?;
 
     observer.count("files_updated_committed", totals.indexed);
@@ -479,7 +479,7 @@ pub(crate) fn index_from_dirs_observed(
     Ok(IndexStats {
         bulk_run,
         indexed: totals.indexed,
-        parse_diagnostics,
+        unresolved_files,
         total_sessions,
         elapsed_secs: start.elapsed().as_secs_f64(),
         skipped_roots,

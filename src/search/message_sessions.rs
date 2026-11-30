@@ -82,8 +82,7 @@ pub(super) enum MessageSessions {
 }
 
 pub(super) struct RangeOwners {
-    starts: Vec<i128>,
-    owners: Vec<Option<usize>>,
+    segments: Vec<(i128, Option<usize>)>,
     session_ids: Vec<String>,
 }
 
@@ -99,38 +98,35 @@ impl RangeOwners {
             }
         }
         events.sort_unstable_by_key(|&(at, _, _)| at);
-        let mut starts = Vec::new();
-        let mut owners = Vec::new();
-        let mut open: BTreeSet<usize> = BTreeSet::new();
-        let mut events = events.into_iter().peekable();
-        while let Some((at, opens, i)) = events.next() {
-            if opens {
-                open.insert(i);
+        let mut segments = Vec::new();
+        let mut open = BTreeSet::new();
+        for boundary in events.chunk_by(|a, b| a.0 == b.0) {
+            for &(_, opens, i) in boundary {
+                if opens {
+                    open.insert(i);
+                } else {
+                    open.remove(&i);
+                }
+            }
+            let owner = if open.len() == 1 {
+                open.first().copied()
             } else {
-                open.remove(&i);
-            }
-            if events.peek().is_some_and(|&(next, _, _)| next == at) {
-                continue;
-            }
-            starts.push(at);
-            owners.push(match open.len() {
-                1 => open.first().copied(),
-                _ => None,
-            });
+                None
+            };
+            segments.push((boundary[0].0, owner));
         }
         Self {
-            starts,
-            owners,
+            segments,
             session_ids,
         }
     }
 
     fn sole_owner(&self, rowid: i64) -> Option<&str> {
         let segment = self
-            .starts
-            .partition_point(|&start| start <= i128::from(rowid))
+            .segments
+            .partition_point(|&(start, _)| start <= i128::from(rowid))
             .checked_sub(1)?;
-        let owner = self.owners[segment]?;
+        let owner = self.segments[segment].1?;
         Some(&self.session_ids[owner])
     }
 }

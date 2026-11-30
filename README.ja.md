@@ -135,6 +135,8 @@ embedding にはモデルが必要です。`recall model download`（約558MB＋
 
 v0.14.0 より前のスキーマの索引は、どのコマンドも拒否し、ファイルを変更しません。別の `--db-path` で `recall index` を実行して新しい索引を作るか、recall 0.16.1 の `recall classify` を古いファイルに一度実行して形を上げてください。この方法で形を上げられるのは、埋め込みを持たない索引だけです。
 
+対応する索引に float32 の埋め込みが残っている場合、`index`、`rebuild`、または `--dry-run` を付けずに実行した `classify` が int8 に変換します。読み取り専用のコマンドはどちらの形式も使えます。recall 0.17.2 以前に戻す予定があれば、変換前の索引のコピーを残してください。旧版で変換後の索引を開くと、検索は全文検索のみになり、埋め込みを保存できません。
+
 以前のリリースの索引を `index`・`rebuild`・`classify` が初めて開くと、会話ごとにメッセージの保存位置を記録します。以後の実行は、会話の古いメッセージを、全メッセージを読まずに削除します。この処理は1行の note を出し、保存済みのメッセージをすべて読み、どの会話にも属さないメッセージを削除します。そのメッセージは検索結果に出ていません。同じように、初回の実行はチャンクごとに埋め込みの保存位置も記録します。以後の実行は、チャンクの埋め込みを、全埋め込みを読まずに削除します。この処理は別の1行の note を出し、保存済みの埋め込みを1回すべて読みます。埋め込みの保存位置が連続していないチャンクは埋め込みを失い、次の `recall index` で埋め込み直します。`search`・`status`・`show` はこの処理なしで索引を読めます。
 
 モデルごとの索引パスと旧Ruriからの切替は[モデル](#モデル)を参照してください。
@@ -308,7 +310,7 @@ src/
 
 ## パフォーマンス
 
-Gemma製品版の時間・スループットはデータ量・機器・checksum確認・独立probeで変わります。`index`・`rebuild`・`doctor`・`model download` は毎回probeの子プロセスを実行します。`recall search` は、同じ環境（バイナリ・manifest・macOSのビルド番号・機種・`GGML_*` の環境変数）でprobe・モデルの読み込み・確認用の埋め込みが成功した後は、probeを省きます。probeを省いた読み込みの最中に異常終了・停止した環境では、以後のsearchで毎回probeを実行します。[DR 0013](docs/decisions/0013-skip-the-isolated-model-probe-on-search-in-a-verified-environment.md)を参照してください。固定BF16重みは557,950,176 bytesで、tokenizerは別です。計測条件は[indexの計測手順](docs/index-observability.md)を参照してください。
+Gemma製品版の時間・スループットはデータ量・機器・checksum確認・独立probeで変わります。`index`・`rebuild`・`doctor`・`model download` は毎回probeの子プロセスを実行します。`recall search` は、同じ環境（バイナリ・manifest・macOSのビルド番号・機種・`GGML_*` の環境変数）でprobe・モデルの読み込み・確認用の埋め込みが成功した後は、probeを省きます。probeを省いた読み込みの最中に異常終了・停止した環境では、以後のsearchで毎回probeを実行します。固定BF16重みは557,950,176 bytesで、tokenizerは別です。計測条件は[indexの計測手順](docs/index-observability.md)を参照してください。
 
 ## 制限事項
 

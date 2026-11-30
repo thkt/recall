@@ -406,11 +406,15 @@ impl FakeHost {
 
 impl FakeHost {
     fn search(&self, dir: &Path) -> Result<Arc<dyn Embed>, DegradedReason> {
-        self.serve(dir, &dir.join("probe"), |host| host.load(&SEARCH_LOAD))
+        self.serve(dir, &dir.join("probe"), |host| {
+            host.load(ArtifactCheck::TrustRecord)
+        })
     }
 
     fn probing(&self, dir: &Path) -> Result<Arc<dyn Embed>, DegradedReason> {
-        self.serve(dir, &dir.join("probe"), |host| host.load(&PROBED_LOAD))
+        self.serve(dir, &dir.join("probe"), |host| {
+            host.load(ArtifactCheck::HashAndRecord)
+        })
     }
 }
 

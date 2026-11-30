@@ -1,9 +1,5 @@
 # 開発手順
 
-設計の理由は[決定記録](../decisions/README.md)を参照してください。
-
-## 現行の手順
-
 - [リリース](release-procedure.md)
 - [FTS・vectorのフィルタ対称性](fts-vec-two-leg-symmetry.md)
 - [Gemmaの検証・モデル更新・切戻し](../gemma-model-updates.md)

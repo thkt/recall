@@ -7,7 +7,6 @@ use rusqlite::Connection;
 
 use crate::db::{collect_strings, open_db};
 use crate::envelope::render_json_success;
-use crate::model::tests::FakeHost;
 use crate::output::render_text_notes;
 use crate::test_support::{mock_loader, vec_chunk_count};
 use crate::{parser, search};
@@ -723,6 +722,10 @@ fn parse_loss_notes_come_after_the_embedding_root_and_preserved_notes_of_the_sam
     })
     .unwrap();
 
+    assert_eq!(
+        render_text_notes(&index_command_output(&failed)),
+        "note: 2 chunk(s) failed to embed (batch inference failed); rerun `recall index` to retry\n"
+    );
     let failed = printed_envelope(&failed);
     assert_eq!(failed["data"]["failed_count"], 2);
     let counts = &failed["data"]["observations"]["counts"];
@@ -743,6 +746,7 @@ fn parse_loss_notes_come_after_the_embedding_root_and_preserved_notes_of_the_sam
     })
     .unwrap();
 
+    assert!(render_text_notes(&index_command_output(&rebuilt)).is_empty());
     let rebuilt = printed_envelope(&rebuilt);
     assert_eq!(rebuilt["data"]["preserved_embedded"], 2);
     assert_eq!(
@@ -784,73 +788,4 @@ fn skipped_roots_alone_degrade_a_run_with_a_working_model() {
         serde_json::json!([{"source":"claude","reason":"missing_root","preserved_sessions":1}])
     );
     assert_eq!(index.hits("quokka"), 1);
-}
-
-#[test]
-fn index_still_starts_the_probe_in_an_environment_search_has_recorded() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let records_dir = dir.path().join("probe");
-    let host = FakeHost::healthy();
-    let first_search = host.serve(dir.path(), &records_dir, |model_host| {
-        model_host.load_for_search()
-    });
-    let second_search = host.serve(dir.path(), &records_dir, |model_host| {
-        model_host.load_for_search()
-    });
-    assert!(first_search.is_ok());
-    assert!(second_search.is_ok());
-    assert_eq!(host.probes.get(), 1, "the second search skipped the probe");
-
-    let loaded = host.serve(dir.path(), &records_dir, index_embedder);
-
-    assert!(loaded.is_ok());
-    assert_eq!(
-        host.probes.get(),
-        2,
-        "index and rebuild run the probe every time"
-    );
-}
-
-#[test]
-fn a_text_index_run_adds_only_the_embed_failure_note_to_the_lines_it_already_printed() {
-    let printed = IndexOutcome {
-        embed: EmbedPass::Deferred(Some("note: embedding model not installed".to_owned())),
-        skipped_roots: vec![indexer::SkippedRoot {
-            source: parser::Source::Codex,
-            preserved_sessions: 2,
-            reason: indexer::SkippedReason::IncompleteEnumeration,
-        }],
-        preserved_embedded: 1,
-        parse_diagnostics: vec![indexer::FileParseDiagnostics {
-            file_path: "/logs/s1.jsonl".into(),
-            source: parser::Source::Claude,
-            lines: parser::LineDiagnostics {
-                invalid_json_lines: 1,
-                invalid_utf8_lines: 0,
-                incomplete_tail_lines: 0,
-            },
-            read_error: false,
-        }],
-        ..IndexOutcome::default()
-    };
-    let failed = IndexOutcome {
-        embed: EmbedPass::Ran(embedder::EmbedResult {
-            embedded: 0,
-            failed_count: 2,
-        }),
-        ..IndexOutcome::default()
-    };
-
-    assert_eq!(
-        (
-            render_text_notes(&index_command_output(&printed)),
-            render_text_notes(&index_command_output(&failed))
-        ),
-        (
-            String::new(),
-            "note: 2 chunk(s) failed to embed (batch inference failed); rerun `recall index` to retry\n"
-                .to_owned()
-        ),
-        "index_and_report prints every other note itself; the embed failure reaches stderr only as a tracing line without the remedy"
-    );
 }

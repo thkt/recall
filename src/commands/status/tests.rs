@@ -38,28 +38,6 @@ fn status_counts_a_chunk_with_two_sub_embeddings_as_one_embedded_chunk() {
 }
 
 #[test]
-fn status_without_a_database_reports_zero_counts_and_does_not_create_it() {
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = db_dir.path().join("missing.db");
-
-    let out = run_status_with(false, &Some(db_path.clone()), || true).unwrap();
-
-    assert_eq!(out.markdown, "");
-    assert_eq!(
-        printed_envelope(&out),
-        serde_json::json!({
-            "data": { "embedded": 0, "model_ready": true, "qa_chunks": 0, "sessions": 0 },
-            "degraded": false,
-            "notes": [],
-        })
-    );
-    assert!(
-        !db_path.exists(),
-        "status must not create the database while reporting"
-    );
-}
-
-#[test]
 fn status_of_a_table_less_file_reports_zero_counts_and_a_missing_model_without_degrading() {
     let db_dir = tempfile::TempDir::new().unwrap();
     let db_path = bare_empty_db(db_dir.path());

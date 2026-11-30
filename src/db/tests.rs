@@ -119,13 +119,11 @@ fn schema_snapshot(conn: &Connection) -> (i64, Vec<String>) {
     )
 }
 
-fn embeddings(conn: &Connection) -> Vec<(i64, i64, i64, Vec<u8>)> {
-    conn.prepare("SELECT rowid, chunk_id, sub_idx, embedding FROM vec_chunks ORDER BY rowid")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect()
+fn embeddings(conn: &Connection) -> Vec<String> {
+    collect_strings(
+        conn,
+        "SELECT json_array(rowid, chunk_id, sub_idx, hex(embedding)) FROM vec_chunks ORDER BY rowid",
+    )
 }
 
 const SESSIONS_V0_14: &str = "session_id TEXT PRIMARY KEY, source TEXT, file_path TEXT, \
@@ -486,6 +484,13 @@ fn upgrading_an_index_without_vector_ranges_stores_each_range_and_returns_gapped
         ),
         ["[1,1]", "[2,1]", "[4,3]", "[6,99]", "[7,4]", "[8,99]"]
     );
+    assert_eq!(
+        collect_strings(
+            &conn,
+            "SELECT CAST(sub_idx AS TEXT) FROM vec_chunks ORDER BY rowid"
+        ),
+        ["0", "1", "0", "0", "0", "1"]
+    );
     assert_eq!(pending_count(&conn).unwrap(), 1);
     let (schema, ranges, vectors) = (
         schema_snapshot(&conn),
@@ -653,8 +658,10 @@ fn a_new_index_stores_embeddings_as_768_int8_components() {
     assert_eq!(vector_storage(&conn).unwrap(), VectorStorage::Int8);
 }
 
-fn index_with_float32_vectors(path: &Path) {
-    let conn = open_db(path).unwrap();
+#[test]
+fn migrating_float32_embeddings_preserves_ids_ranges_and_bytes_on_reopen() {
+    let tmp = NamedTempFile::new().unwrap();
+    let conn = open_db(tmp.path()).unwrap();
     seed_session(&conn, "s1");
     for (id, content) in [(1, "two vectors"), (2, "one vector"), (3, "no sub index")] {
         seed_chunk(&conn, id, content);
@@ -684,21 +691,16 @@ fn index_with_float32_vectors(path: &Path) {
     )
     .unwrap();
     assert_eq!(vector_storage(&conn).unwrap(), VectorStorage::Float32);
-}
+    drop(conn);
 
-const VECTOR_IDENTITIES: &str =
-    "SELECT json_array(rowid, chunk_id, sub_idx) FROM vec_chunks ORDER BY rowid";
-
-#[test]
-fn opening_an_index_with_float32_embeddings_for_writing_stores_each_one_as_int8_in_place() {
-    let tmp = NamedTempFile::new().unwrap();
-    index_with_float32_vectors(tmp.path());
-
-    let conn = open_db(tmp.path()).unwrap();
+    let mut conn = open_db(tmp.path()).unwrap();
 
     assert_eq!(vector_storage(&conn).unwrap(), VectorStorage::Int8);
     assert_eq!(
-        collect_strings(&conn, VECTOR_IDENTITIES),
+        collect_strings(
+            &conn,
+            "SELECT json_array(rowid, chunk_id, sub_idx) FROM vec_chunks ORDER BY rowid"
+        ),
         ["[5,1,0]", "[6,1,1]", "[9,2,0]", "[12,3,null]"]
     );
     assert_eq!(leading_levels(&conn, 5, 4), [30, -60, 113, -113]);
@@ -709,52 +711,19 @@ fn opening_an_index_with_float32_embeddings_for_writing_stores_each_one_as_int8_
         collect_strings(&conn, VECTOR_RANGES),
         ["[1,5,6]", "[2,9,9]", "[3,12,12]"]
     );
-}
 
-#[test]
-fn reopening_a_migrated_index_for_writing_runs_no_ddl_and_keeps_every_embedding_byte() {
-    let tmp = NamedTempFile::new().unwrap();
-    index_with_float32_vectors(tmp.path());
-    let migrated = open_db(tmp.path()).unwrap();
-    let (schema, vectors) = (
-        schema_snapshot(&migrated),
-        embeddings_with_null_sub_idx(&migrated),
-    );
-    drop(migrated);
-
-    let reopened = open_db(tmp.path()).unwrap();
-
-    assert_eq!(
-        (
-            schema_snapshot(&reopened),
-            embeddings_with_null_sub_idx(&reopened)
-        ),
-        (schema, vectors)
-    );
-}
-
-fn embeddings_with_null_sub_idx(conn: &Connection) -> Vec<(i64, i64, Option<i64>, Vec<u8>)> {
-    conn.prepare("SELECT rowid, chunk_id, sub_idx, embedding FROM vec_chunks ORDER BY rowid")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect()
-}
-
-#[test]
-fn the_recorded_rowid_range_of_a_chunk_deletes_its_migrated_embeddings() {
-    let tmp = NamedTempFile::new().unwrap();
-    index_with_float32_vectors(tmp.path());
-    let mut conn = open_db(tmp.path()).unwrap();
-    assert_eq!(collect_strings(&conn, VECTOR_IDENTITIES).len(), 4);
-
+    let snapshot = |conn: &Connection| (schema_snapshot(conn), embeddings(conn));
+    let migrated = snapshot(&conn);
     let tx = conn.transaction().unwrap();
     ChunkRemoval::Session("s1").execute(&tx).unwrap();
+    assert!(embeddings(&tx).is_empty());
+    tx.rollback().unwrap();
+    drop(conn);
+    let mut reopened = open_db(tmp.path()).unwrap();
+    assert_eq!(snapshot(&reopened), migrated);
+    let tx = reopened.transaction().unwrap();
+    ChunkRemoval::Session("s1").execute(&tx).unwrap();
     tx.commit().unwrap();
-
-    assert_eq!(
-        collect_strings(&conn, VECTOR_IDENTITIES),
-        Vec::<String>::new()
-    );
+    drop(reopened);
+    assert!(embeddings(&open_db(tmp.path()).unwrap()).is_empty());
 }

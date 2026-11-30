@@ -19,10 +19,15 @@ fn both_log_formats_reconcile_size_changes_and_keep_incomplete_writes() {
         let t1 = t0 + Duration::from_secs(10);
         let appended = format!("{question}{answer}");
         let original = &["original question"][..];
+        // The next run may start before the previous one has built its chunks.
+        rewrite_with_mtime(&log.file, question, t0);
+        assert_eq!(index_from_dirs(&mut conn, &opts, true).unwrap().indexed, 1);
+        let conversation = &["original question", "appended answer"][..];
         for (body, mtime, updated, expected) in [
+            (appended.as_str(), t1, 1, conversation),
             (question, t0, 1, original),
             ("{", t0, 0, original),
-            (&appended, t0, 1, &["original question", "appended answer"]),
+            (&appended, t0, 1, conversation),
             (question, t0 + submillisecond, 1, original),
             (metadata, t0 + submillisecond, 1, &[]),
             (question, t1, 1, original),
@@ -39,6 +44,19 @@ fn both_log_formats_reconcile_size_changes_and_keep_incomplete_writes() {
                 collect_strings(&conn, "SELECT text FROM messages ORDER BY rowid"),
                 expected
             );
+            if body == appended {
+                assert_eq!(query_i64(&conn, "SELECT count(*) FROM sessions"), 1);
+                for term in expected {
+                    let hits: i64 = conn
+                        .query_row(
+                            "SELECT count(*) FROM messages WHERE messages MATCH ?",
+                            [term],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(hits, 1, "{source}: {term}");
+                }
+            }
             if body == question || body.is_empty() {
                 let counts = counts_of_an_index_and_chunk_pass(&mut conn, &opts, true);
                 assert_eq!(counts["files_updated"], 0);
