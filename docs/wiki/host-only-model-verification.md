@@ -9,9 +9,10 @@ scenes: ["plan", "pr-create"]
 
 [CI の coverage ジョブ](../../.github/workflows/ci.yml)は通常のテストを先に実行する。
 `main` への push では毎回、公開 Gemma モデルと tokenizer の SHA-256 をマニフェストと照合して実モデルテストを実行する。
-`main` 宛ての PR では次のどちらかに該当するときに実行する。
+`main` 宛ての PR では次のいずれかに該当するときに実行する。
 
 - モデル関連のソース、依存、テスト、取得スクリプト、CI 設定など、ワークフローの `MODEL_PATHS` に該当する変更がある。
+- `tests/gemma_cli.rs` に変更がある。ただし、公開モデルテストの関数名だけが変わり、`--ignored public_model_cli_contract --list` で改名後の対象をすべて確認できた場合は、通常テストのカバレッジで判定する。
 - それ以外の変更で、通常のテストだけでは変更行のカバレッジ判定（95% 以上）が通らない。
 
 ## CI ログの読み方
