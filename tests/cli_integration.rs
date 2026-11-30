@@ -426,7 +426,7 @@ fn check_snapshot_outputs(
     #[cfg(unix)]
     {
         leave_uncheckpointed_wal(dir.path());
-        let _read_only = ReadOnlyUntilDropped::new(dir.path());
+        let _read_only = make_read_only(dir.path());
         if root_skip::skip_if_root(dir.path()) {
             return;
         }
@@ -957,7 +957,7 @@ fn read_commands_work_in_readonly_directory() {
     let db = dir.path().join("recall.db");
     let _ = fs::remove_file(db.with_file_name("recall.db-wal"));
     let _ = fs::remove_file(db.with_file_name("recall.db-shm"));
-    let read_only = ReadOnlyUntilDropped::new(dir.path());
+    let read_only = make_read_only(dir.path());
     if root_skip::skip_if_root(dir.path()) {
         return;
     }
@@ -992,7 +992,7 @@ fn status_reads_an_index_given_by_a_relative_path_from_a_read_only_working_direc
     let db = dir.path().join("recall.db");
     let _ = fs::remove_file(db.with_file_name("recall.db-wal"));
     let _ = fs::remove_file(db.with_file_name("recall.db-shm"));
-    let _read_only = ReadOnlyUntilDropped::new(dir.path());
+    let _read_only = make_read_only(dir.path());
     if root_skip::skip_if_root(dir.path()) {
         return;
     }
@@ -1019,7 +1019,7 @@ fn status_of_an_unreadable_database_in_a_read_only_directory_names_the_path_it_w
     let db = dir_whose_uri_escapes_a_space_and_a_hash.join("recall.db");
     fs::write(&db, b"").unwrap();
     fs::set_permissions(&db, fs::Permissions::from_mode(0o000)).unwrap();
-    let _read_only = ReadOnlyUntilDropped::new(&dir_whose_uri_escapes_a_space_and_a_hash);
+    let _read_only = make_read_only(&dir_whose_uri_escapes_a_space_and_a_hash);
     if root_skip::skip_if_root(&dir_whose_uri_escapes_a_space_and_a_hash) {
         return;
     }
@@ -1047,23 +1047,14 @@ fn leave_uncheckpointed_wal(dir: &Path) {
 }
 
 #[cfg(unix)]
-struct ReadOnlyUntilDropped<'a>(&'a Path);
+fn make_read_only(dir: &Path) -> impl Drop {
+    use std::mem::DropGuard;
+    use std::os::unix::fs::PermissionsExt;
 
-#[cfg(unix)]
-impl<'a> ReadOnlyUntilDropped<'a> {
-    fn new(dir: &'a Path) -> Self {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
-        Self(dir)
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ReadOnlyUntilDropped<'_> {
-    fn drop(&mut self) {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o755));
-    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+    DropGuard::new(dir, |dir| {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+    })
 }
 
 #[cfg(unix)]
@@ -1071,7 +1062,7 @@ impl Drop for ReadOnlyUntilDropped<'_> {
 fn show_of_a_session_missing_from_a_stale_snapshot_reports_the_write_ahead_log() {
     let dir = TempDir::new().unwrap();
     seed_stale_wal(dir.path());
-    let _read_only = ReadOnlyUntilDropped::new(dir.path());
+    let _read_only = make_read_only(dir.path());
     if root_skip::skip_if_root(dir.path()) {
         return;
     }
@@ -1185,7 +1176,7 @@ fn show_from_a_writable_directory_adds_no_stale_snapshot_note() {
 fn classify_dry_run_refuses_a_stale_snapshot() {
     let dir = TempDir::new().unwrap();
     seed_stale_wal(dir.path());
-    let _read_only = ReadOnlyUntilDropped::new(dir.path());
+    let _read_only = make_read_only(dir.path());
     if root_skip::skip_if_root(dir.path()) {
         return;
     }
@@ -1211,8 +1202,8 @@ fn search_of_a_stale_snapshot_that_shows_no_sessions_keeps_the_note() {
         .unwrap();
     leave_uncheckpointed_wal(no_sessions.path());
     leave_uncheckpointed_wal(no_schema.path());
-    let _no_sessions_read_only = ReadOnlyUntilDropped::new(no_sessions.path());
-    let _no_schema_read_only = ReadOnlyUntilDropped::new(no_schema.path());
+    let _no_sessions_read_only = make_read_only(no_sessions.path());
+    let _no_schema_read_only = make_read_only(no_schema.path());
     if root_skip::skip_if_root(no_sessions.path()) {
         return;
     }
@@ -1254,7 +1245,7 @@ fn search_and_status_of_a_stale_snapshot_with_an_older_schema_add_the_note_to_th
         )
         .unwrap();
     leave_uncheckpointed_wal(dir.path());
-    let _read_only = ReadOnlyUntilDropped::new(dir.path());
+    let _read_only = make_read_only(dir.path());
     if root_skip::skip_if_root(dir.path()) {
         return;
     }
@@ -1291,7 +1282,7 @@ fn status_of_a_stale_snapshot_built_for_another_model_lists_the_snapshot_note_be
         )
         .unwrap();
     leave_uncheckpointed_wal(dir.path());
-    let _read_only = ReadOnlyUntilDropped::new(dir.path());
+    let _read_only = make_read_only(dir.path());
     if root_skip::skip_if_root(dir.path()) {
         return;
     }
