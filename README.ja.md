@@ -168,10 +168,10 @@ RECALL_MODEL_DIR=/absolute/previous/model \
 `index`、`rebuild`、`doctor`、`status` は毎回計算し、計算が一致しなければ記録を消します。
 そのため、モデルのファイルと記録の両方に書ける者が両方を差し替えた場合と、これらの属性を変えずに内容だけが壊れた場合は、
 次にこれらのコマンドが計算するまで `recall search` は見つけません。取得・更新は明示操作で、searchやindexから
-自動downloadはしません。既定の保存先はsaeと共通の `~/.cache/embedding-models/<artifact-sha256>/` です。
+自動downloadはしません。既定の保存先は `~/.cache/embedding-models/<artifact-sha256>/` です。
 基点は `HF_HOME`、絶対パスの `XDG_CACHE_HOME`、`~/.cache` の順に選びます。
-共通キーはモデルとtokenizerのSHA-256をこの順に改行で区切り、末尾にも改行を付けた文字列のSHA-256です。
-旧 `recall/models/`・`sae/models/` 配下のファイルはchecksum確認後に自動で再利用します。
+モデルとtokenizerのSHA-256をこの順に1行ずつ並べ、末尾にも改行を付けます。この文字列のSHA-256が保存先のキーです。
+各基点の `embedding-models/` や旧 `recall/models/` に同じファイルがあれば、チェックサムを確認して再利用します。
 同じファイルシステムではハードリンクで容量を増やさず共有し、ハードリンクを作れない場合は検証付きコピーを使います。
 旧ファイルは旧版用に残し、同時取得はファイルロックで直列化します。
 `RECALL_MODEL_DIR` で `model.gguf` と `tokenizer.json` のあるディレクトリを明示すると、そちらを優先し、旧キャッシュの自動取込みは行いません。

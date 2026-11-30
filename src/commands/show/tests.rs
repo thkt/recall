@@ -26,7 +26,6 @@ fn an_unknown_stored_source_is_shown_as_claude() {
     assert_eq!(out.data["messages"], serde_json::json!([]));
 }
 
-// Expected output for a session inserted by db::seed_session.
 fn assert_window(
     out: &CommandOutput,
     session: &str,

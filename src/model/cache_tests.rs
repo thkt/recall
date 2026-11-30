@@ -22,12 +22,7 @@ fn spec() -> ModelSpec {
 fn child(root: &Path, mode: &str) -> Command {
     let mut command = Command::new(env::current_exe().unwrap());
     command.args(["--exact", "model::cache::tests::cache_child", "--nocapture"]);
-    for key in [
-        "HF_HOME",
-        "XDG_CACHE_HOME",
-        "SAE_MODEL_DIR",
-        "RECALL_MODEL_DIR",
-    ] {
+    for key in ["HF_HOME", "XDG_CACHE_HOME", "RECALL_MODEL_DIR"] {
         command.env_remove(key);
     }
     command
@@ -52,60 +47,46 @@ fn cache_child() {
     };
     let home = PathBuf::from(env::var_os("__MODEL_CACHE_TEST_ROOT").unwrap());
     let spec = spec();
-    let shared = cache_dir("recall", &spec);
+    let cache = cache_dir(&spec);
     match mode.as_str() {
         "paths" => {
             let expected = PathBuf::from(env::var_os("__MODEL_CACHE_TEST_BASE").unwrap());
-            assert_eq!(shared.parent().unwrap(), expected.join("embedding-models"));
-            assert_eq!(shared, cache_dir("sae", &spec));
-            assert_eq!(shared.file_name().unwrap().len(), 64);
+            assert_eq!(cache.parent().unwrap(), expected.join("embedding-models"));
+            assert_eq!(cache.file_name().unwrap().len(), 64);
         }
         "override" => {
-            assert_eq!(shared, home.join("explicit-recall"));
-            assert_eq!(cache_dir("sae", &spec), home.join("explicit-sae"));
-            assert!(
-                cached_artifacts("recall", &spec, &shared)
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(
-                cached_artifacts("sae", &spec, &cache_dir("sae", &spec))
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(!shared.exists());
+            assert_eq!(cache, home.join("explicit-recall"));
+            assert!(cached_artifacts(&spec, &cache).unwrap().is_none());
+            assert!(!cache.exists());
         }
         "reuse" => {
-            for app in ["recall", "sae"] {
-                assert_eq!(cache_dir(app, &spec), shared);
-                assert_eq!(
-                    cached_artifacts(app, &spec, &shared).unwrap(),
-                    Some(shared.clone())
-                );
-                download_artifacts(app, &spec, &shared)
-                    .expect("download reuses verified files without a live server");
-            }
-            let source = home.join(".cache/sae/models/old-sae");
+            assert_eq!(
+                cached_artifacts(&spec, &cache).unwrap(),
+                Some(cache.clone())
+            );
+            download_artifacts(&spec, &cache)
+                .expect("download reuses verified files without a live server");
+            let source = home.join(".cache/recall/models/valid");
             assert_eq!(
                 fs::read(source.join("model.gguf")).unwrap(),
                 b"shared weights"
             );
             #[cfg(unix)]
             for name in ["model.gguf", "tokenizer.json"] {
-                same_file(&source.join(name), &shared.join(name));
+                same_file(&source.join(name), &cache.join(name));
             }
-            fs::rename(shared.join("model.gguf"), shared.join("saved-model")).unwrap();
-            fs::write(shared.join("model.gguf"), b"corrupt").unwrap();
+            fs::rename(cache.join("model.gguf"), cache.join("saved-model")).unwrap();
+            fs::write(cache.join("model.gguf"), b"corrupt").unwrap();
             assert!(
-                cached_artifacts("recall", &spec, &shared)
+                cached_artifacts(&spec, &cache)
                     .unwrap_err()
                     .to_string()
                     .contains("checksum"),
                 "a read detects a corrupt cached artifact"
             );
-            download_artifacts("recall", &spec, &shared).unwrap();
+            download_artifacts(&spec, &cache).unwrap();
             assert_eq!(
-                fs::read(shared.join("model.gguf")).unwrap(),
+                fs::read(cache.join("model.gguf")).unwrap(),
                 b"shared weights",
                 "a download repairs the corrupt artifact from the legacy bytes"
             );
@@ -117,31 +98,10 @@ fn cache_child() {
                 tokenizer_url: format!("{address}/tokenizer"),
                 ..spec
             };
-            let app = env::var("__MODEL_CACHE_TEST_APP").unwrap();
-            download_artifacts(&app, &spec, &cache_dir(&app, &spec)).unwrap();
-        }
-        "public-reuse" => {
-            let spec = ModelSpec::default();
-            let root = cache_dir("recall", &spec);
-            let legacy = home.join(".cache/sae/models/existing-model");
-            assert!(
-                !root.exists(),
-                "the public-model fixture must start without a shared cache"
-            );
-            for app in ["recall", "sae"] {
-                assert_eq!(cache_dir(app, &spec), root);
-                assert_eq!(
-                    cached_artifacts(app, &spec, &cache_dir(app, &spec)).unwrap(),
-                    Some(root.clone())
-                );
-            }
-            #[cfg(unix)]
-            for (name, _, _) in artifacts(&spec) {
-                same_file(&legacy.join(name), &root.join(name));
-            }
+            download_artifacts(&spec, &cache).unwrap();
         }
         "exit-with-lock" => {
-            let _lock = lock_cache(&shared).unwrap();
+            let _lock = lock_cache(&cache).unwrap();
             process::exit(0);
         }
         _ => panic!("unknown cache test mode"),
@@ -149,10 +109,10 @@ fn cache_child() {
 }
 
 #[test]
-fn shared_cache_ignores_app_encoder_identity_but_separates_different_artifacts() {
+fn cache_key_ignores_encoder_identity_but_separates_different_artifacts() {
     let original = spec();
     let mut other = original.clone();
-    other.implementation = "other-app".into();
+    other.implementation = "other-implementation".into();
     other.query_prefix.push_str("different prefix");
     other.backend_revision = "0".repeat(40);
     other.model_url.push_str("?mirror");
@@ -166,7 +126,7 @@ fn shared_cache_ignores_app_encoder_identity_but_separates_different_artifacts()
 }
 
 #[test]
-fn shared_cache_respects_hf_xdg_home_and_explicit_overrides() {
+fn cache_respects_hf_xdg_home_and_explicit_overrides() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     for (hf, xdg, expected) in [
@@ -194,13 +154,12 @@ fn shared_cache_respects_hf_xdg_home_and_explicit_overrides() {
                 .success()
         );
     }
-    let legacy = root.join(".cache/sae/models/old-sae");
+    let legacy = root.join(".cache/recall/models/valid");
     fs::create_dir_all(&legacy).unwrap();
     fs::write(legacy.join("model.gguf"), b"shared weights").unwrap();
     fs::write(legacy.join("tokenizer.json"), b"shared tokenizer").unwrap();
     assert!(
         child(root, "override")
-            .env("SAE_MODEL_DIR", root.join("explicit-sae"))
             .env("RECALL_MODEL_DIR", root.join("explicit-recall"))
             .env("HF_HOME", root.join("hf"))
             .status()
@@ -210,11 +169,11 @@ fn shared_cache_respects_hf_xdg_home_and_explicit_overrides() {
 }
 
 #[test]
-fn existing_peer_cache_is_verified_and_reused_offline_without_copying() {
+fn legacy_recall_cache_is_verified_and_reused_offline_without_copying() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let valid = root.join(".cache/sae/models/old-sae");
-    let corrupt = root.join(".cache/recall/models/old-recall");
+    let valid = root.join(".cache/recall/models/valid");
+    let corrupt = root.join(".cache/recall/models/corrupt");
     fs::create_dir_all(&valid).unwrap();
     fs::create_dir_all(&corrupt).unwrap();
     fs::write(valid.join("model.gguf"), b"shared weights").unwrap();
@@ -240,7 +199,7 @@ fn independently_cached_artifacts_can_be_combined_and_invalid_legacy_is_skipped(
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("shared");
     let weights = dir.path().join("old-recall");
-    let tokenizer = dir.path().join("old-sae");
+    let tokenizer = dir.path().join("previous-tokenizer");
     let corrupt = dir.path().join("invalid");
     for path in [&root, &weights, &tokenizer, &corrupt] {
         fs::create_dir_all(path).unwrap();
@@ -262,7 +221,7 @@ fn independently_cached_artifacts_can_be_combined_and_invalid_legacy_is_skipped(
 }
 
 #[test]
-fn concurrent_sae_and_recall_download_each_artifact_only_once() {
+fn concurrent_downloads_fetch_each_artifact_only_once() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -309,11 +268,10 @@ fn concurrent_sae_and_recall_download_each_artifact_only_once() {
         }
     });
     let mut children = Vec::new();
-    for app in ["sae", "recall"] {
+    for _ in 0..2 {
         children.push(
             child(dir.path(), "download")
                 .env("__MODEL_CACHE_TEST_SERVER", &address)
-                .env("__MODEL_CACHE_TEST_APP", app)
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),
@@ -351,34 +309,6 @@ fn cache_lock_survives_process_exit_without_stale_locking() {
     assert!(
         second.try_lock().is_err(),
         "all writers must lock the same persistent file"
-    );
-}
-
-#[test]
-#[ignore = "requires explicitly staged public model artifacts"]
-fn public_existing_model_is_reused_without_network_or_inference() {
-    let source = [
-        "SAE_MODEL_DIR",
-        "RECALL_MODEL_DIR",
-        "RECALL_GEMMA_TEST_ARTIFACT_DIR",
-    ]
-    .into_iter()
-    .find_map(env::var_os)
-    .map(PathBuf::from)
-    .expect("stage pinned artifacts in SAE_MODEL_DIR or RECALL_MODEL_DIR");
-    let home = tempfile::tempdir().unwrap();
-    let legacy = home.path().join(".cache/sae/models/existing-model");
-    fs::create_dir_all(&legacy).unwrap();
-    for (name, _, _) in artifacts(&ModelSpec::default()) {
-        if fs::hard_link(source.join(name), legacy.join(name)).is_err() {
-            fs::copy(source.join(name), legacy.join(name)).unwrap();
-        }
-    }
-    assert!(
-        child(home.path(), "public-reuse")
-            .status()
-            .unwrap()
-            .success()
     );
 }
 

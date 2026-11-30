@@ -210,7 +210,6 @@ pub(super) fn reconcile_chunks(
     known_unembedded: bool,
 ) -> Result<ReuseStats> {
     let start = Instant::now();
-    // pop() takes an embedded duplicate first, then the lowest id in the same group.
     let mut stored = HashMap::<String, Vec<(i64, bool)>>::new();
     {
         let mut stmt = tx.prepare_cached(

@@ -1,4 +1,3 @@
-// why-not: do not change this cache protocol in recall alone; sae shares it and must stay identical
 use super::{ModelSpec, digest_hex, hash_file, install_artifact};
 use anyhow::{Result, ensure};
 use reqwest::blocking::Client;
@@ -10,10 +9,6 @@ use std::{
     process,
     time::Duration,
 };
-
-fn override_dir(app: &str) -> Option<PathBuf> {
-    env::var_os(format!("{}_MODEL_DIR", app.to_ascii_uppercase())).map(PathBuf::from)
-}
 
 fn home_cache() -> PathBuf {
     env::var_os("HOME")
@@ -43,22 +38,21 @@ pub(super) fn artifact_identity(spec: &ModelSpec) -> String {
     )))
 }
 
-pub(super) fn cache_dir(app: &str, spec: &ModelSpec) -> PathBuf {
-    override_dir(app).unwrap_or_else(|| {
-        cache_bases()[0]
-            .join("embedding-models")
-            .join(artifact_identity(spec))
-    })
+pub(super) fn cache_dir(spec: &ModelSpec) -> PathBuf {
+    env::var_os("RECALL_MODEL_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            cache_bases()[0]
+                .join("embedding-models")
+                .join(artifact_identity(spec))
+        })
 }
 
 fn legacy_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     for base in cache_bases() {
-        if let Ok(entries) = fs::read_dir(base.join("embedding-models")) {
-            dirs.extend(entries.flatten().map(|entry| entry.path()));
-        }
-        for app in ["sae", "recall"] {
-            if let Ok(entries) = fs::read_dir(base.join(app).join("models")) {
+        for path in [base.join("embedding-models"), base.join("recall/models")] {
+            if let Ok(entries) = fs::read_dir(path) {
                 dirs.extend(entries.flatten().map(|entry| entry.path()));
             }
         }
@@ -135,7 +129,6 @@ fn reuse_artifact(root: &Path, name: &str, expected: &str, legacy: &[PathBuf]) -
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 return Err(error.into());
             }
-            // why-not: no error on a failed hard link; a cache on another filesystem cannot link, so copy
             Err(_) => install_artifact(root, name, expected, &mut fs::File::open(source)?)?,
         }
         return Ok(true);
@@ -143,12 +136,8 @@ fn reuse_artifact(root: &Path, name: &str, expected: &str, legacy: &[PathBuf]) -
     Ok(false)
 }
 
-pub(super) fn cached_artifacts(
-    app: &str,
-    spec: &ModelSpec,
-    root: &Path,
-) -> Result<Option<PathBuf>> {
-    if override_dir(app).is_some()
+pub(super) fn cached_artifacts(spec: &ModelSpec, root: &Path) -> Result<Option<PathBuf>> {
+    if env::var_os("RECALL_MODEL_DIR").is_some()
         || artifacts(spec)
             .iter()
             .all(|(name, _, _)| root.join(name).is_file())
@@ -167,8 +156,8 @@ pub(super) fn cached_artifacts(
     validate_at(root, spec)
 }
 
-pub(super) fn download_artifacts(app: &str, spec: &ModelSpec, root: &Path) -> Result<()> {
-    let legacy = if override_dir(app).is_some() {
+pub(super) fn download_artifacts(spec: &ModelSpec, root: &Path) -> Result<()> {
+    let legacy = if env::var_os("RECALL_MODEL_DIR").is_some() {
         Vec::new()
     } else {
         legacy_dirs()

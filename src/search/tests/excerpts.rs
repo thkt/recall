@@ -1,6 +1,5 @@
 use super::*;
 
-// A stored range can identify a chunk for inspection. A legacy text match can only supply its body.
 #[test]
 fn excerpt_follows_chunk_ownership_and_falls_back_on_ambiguity() {
     let (_dir, conn) = setup_test_db();

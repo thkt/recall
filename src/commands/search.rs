@@ -180,7 +180,6 @@ where
             || load.as_ref()?.as_deref().ok(),
             before_keyword_search,
         );
-        // Join even when parsing, file listing, or the keyword search finished early.
         let loaded = &*load;
         let note = identity
             .and_then(Result::err)

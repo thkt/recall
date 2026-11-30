@@ -109,7 +109,6 @@ impl ScanCoverage {
         roots: HashMap<Source, RootScan>,
     ) -> Self {
         let seen: HashSet<_> = inputs.iter().map(|(path, _)| path.clone()).collect();
-        // A shadowed compressed copy still protects its stored rows from cleanup.
         inputs.retain(|(path, _)| {
             !is_compressed_log(path) || !seen.contains(&path.with_extension(""))
         });
@@ -231,7 +230,6 @@ fn collect_jsonl_files(
         );
         return false;
     }
-    // Appending to a log does not update its parent directory’s mtime.
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) => {

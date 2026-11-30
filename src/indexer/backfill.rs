@@ -41,7 +41,6 @@ pub(super) fn backfill_rowid_ranges(conn: &mut Connection) -> Result<usize> {
              WHERE c.src_rowid_lo IS NULL";
         let mut stmt = conn.prepare(null_row_sessions_sql)?;
         let rows = stmt.query_map([], |row| {
-            // Preserve the read error for an invalid stored timestamp before updating ranges.
             row.get::<_, Option<i64>>(1)?;
             row.get(0)
         })?;

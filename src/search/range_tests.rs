@@ -276,9 +276,9 @@ fn search_uses_the_sole_range_owner_or_the_id_stored_on_the_message() {
     let stray = add_message(&conn, "writer", "zebra crossing");
     set_range(&conn, "holder", Some(first), Some(stray));
     for (lo, hi, use_ranges, expected_id) in [
-        (Some(1), Some(0), true, "holder"), // only the holder covers this row
-        (Some(stray), Some(stray), true, "writer"), // overlapping ranges
-        (Some(stray), None, false, "writer"), // incomplete stored range
+        (Some(1), Some(0), true, "holder"),
+        (Some(stray), Some(stray), true, "writer"),
+        (Some(stray), None, false, "writer"),
     ] {
         set_range(&conn, "writer", lo, hi);
         assert_eq!(

@@ -182,12 +182,12 @@ record. A search therefore misses two cases until one of those commands hashes
 again. In one, someone who can write both the model files and the record replaces
 both. In the other, the content is corrupted without changing those attributes. Downloads and
 updates are explicit; search and index never download a model automatically.
-The default cache is `~/.cache/embedding-models/<artifact-sha256>/`, shared with sae.
+The default cache is `~/.cache/embedding-models/<artifact-sha256>/`.
 `HF_HOME` takes precedence over absolute `XDG_CACHE_HOME` as the cache base. The key
 is SHA-256 of the model checksum, a newline, the tokenizer checksum, and a final
-newline; app-specific index identities do not affect it. Both CLIs automatically
-reuse checksum-verified files from their old `recall/models/` and `sae/models/`
-caches. Reuse creates hard links without duplicating bytes on the same filesystem;
+newline. Recall reuses checksum-verified files from other `embedding-models/`
+entries and older `recall/models/` entries under these cache bases.
+Reuse creates hard links without duplicating bytes on the same filesystem;
 a verified copy is used if hard links are unavailable. Old files stay available for
 older binaries. Concurrent installs share a process-safe lock.
 `RECALL_MODEL_DIR` still selects an explicit directory containing `model.gguf` and

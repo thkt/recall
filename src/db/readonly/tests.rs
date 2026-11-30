@@ -50,7 +50,6 @@ fn an_unwritable_directory_requires_copying_the_wal_with_the_database() {
     let dir = tempfile::TempDir::new().unwrap();
     let db = dir.path().join("recall.db");
     fs::write(wal_path(&db), b"uncommitted").unwrap();
-    // 0575 has a group write bit, but the owner cannot create a file.
     for mode in [0o555, 0o575] {
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
         if root_skip::skip_if_root(dir.path()) {

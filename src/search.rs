@@ -243,7 +243,6 @@ fn find_keyword_sessions(
             "matches whose session id is not UTF-8 text skipped"
         );
     }
-    // why-not: a warn line per skipped session would repeat on every search, since every match is read.
     if missing_row + unknown_source + unreadable_metadata > 0 {
         let first_error = first_metadata_error
             .map(|e| e.to_string())

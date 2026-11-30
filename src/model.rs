@@ -163,7 +163,7 @@ pub fn cache_dir() -> PathBuf {
          the probe from the test binary; pass the command a FakeHost or a readiness \
          closure, or stage a model with RECALL_MODEL_DIR"
     );
-    cache::cache_dir("recall", selected())
+    cache::cache_dir(selected())
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DegradedReason {
@@ -375,7 +375,6 @@ impl ModelHost<'_> {
             .load_if_available(&artifacts.root, probe)
             .inspect_err(|_| invalidate(writable_record))?;
         if let Some(record) = writable_record {
-            // The isolated probe passed. This check decides whether a future search may skip the probe.
             match timed("self-check embedding", || self_check(model.as_ref())) {
                 Ok(()) => record.record_success(),
                 Err(error) => {
@@ -401,7 +400,7 @@ fn resolve_on_host(check: ArtifactCheck) -> Result<ResolvedArtifacts, DegradedRe
         host_state_dir("verified-artifacts").as_deref(),
         || {
             timed("artifact sha256", || {
-                cache::cached_artifacts("recall", selected(), &root)
+                cache::cached_artifacts(selected(), &root)
             })
         },
     )
@@ -466,7 +465,7 @@ fn install_artifact(root: &Path, name: &str, expected: &str, reader: &mut impl R
 }
 pub fn download_and_verify_model() -> Result<(), ModelDownloadError> {
     let root = cache_dir();
-    cache::download_artifacts("recall", selected(), &root)
+    cache::download_artifacts(selected(), &root)
         .map_err(|e| ModelDownloadError::DownloadFailed(e.to_string()))?;
     match probe(&root) {
         Ok(true) => Ok(()),

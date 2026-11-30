@@ -19,7 +19,6 @@ fn both_log_formats_reconcile_size_changes_and_keep_incomplete_writes() {
         let t1 = t0 + Duration::from_secs(10);
         let appended = format!("{question}{answer}");
         let original = &["original question"][..];
-        // The next run may start before the previous one has built its chunks.
         rewrite_with_mtime(&log.file, question, t0);
         assert_eq!(index_from_dirs(&mut conn, &opts, true).unwrap().indexed, 1);
         let conversation = &["original question", "appended answer"][..];

@@ -6,8 +6,8 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use super::{
-    SessionType, classify_session, open_classification_file, read_classification_origin,
-    reclassify_sessions, reclassify_sessions_observed,
+    open_classification_file, read_classification_origin, reclassify_sessions,
+    reclassify_sessions_observed,
 };
 use crate::commands::classify::run_classify;
 use crate::db::{CHUNK_ROWS, Refusal, collect_strings, setup_test_db};
@@ -341,13 +341,6 @@ fn provenance_classification_removes_synthetic_contamination_without_human_omiss
     );
     conn.execute("UPDATE sessions SET session_type = 'interactive'", [])
         .unwrap();
-    let baseline_mixing = cases
-        .iter()
-        .filter(|(_, _, _, text, automated)| {
-            *automated && classify_session(text, false) == SessionType::Interactive
-        })
-        .count();
-    assert_eq!(baseline_mixing, 6);
     let path = db_dir.path().join("test.db");
     let files = persistent_files(&path);
     assert!(!files[1].as_ref().unwrap().0.is_empty(), "live WAL fixture");

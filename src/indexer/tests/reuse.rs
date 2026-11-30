@@ -54,8 +54,6 @@ enum ExpectedChunks<'a> {
     RechunkAll,
 }
 
-// The initial fixture has three chunks. Each surviving chunk in these cases has
-// exactly one vector. Compare its id, generation and bytes before doing inference.
 fn assert_chunk_update(
     conn: &mut Connection,
     opts: &IndexOptions,
