@@ -3,6 +3,11 @@
 
 All inputs are explicit; the work directory must be new. No installed recall,
 default data directory, real session roots, or production index is used.
+The prefix change exercises index isolation and rollback. Before adopting new
+weights, separately compare nDCG@10 and useful-session and useful-excerpt
+Success@5 on the same queries and on new independent intents. Use paired
+intervals and the two-point tolerance, including identifier, filter and
+long-text cases.
 """
 import argparse
 import hashlib

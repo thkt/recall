@@ -165,6 +165,14 @@ recall model download                       # download and verify the pinned art
 recall model manifest > gemma-manifest.json   # archive with the matching model and index
 ```
 
+Before updating the model, keep the binary, model, tokenizer and matching index with the manifest. To search with the previous model, use the saved copies.
+
+```sh
+RECALL_MODEL_DIR=/absolute/previous/model \
+  /absolute/previous/recall --model-manifest /absolute/previous/gemma-manifest.json \
+  --db-path /absolute/previous/index.db search 'query'
+```
+
 The model and tokenizer are verified by SHA-256 before loading. When both files
 pass, `search`, `index`, `rebuild` and `doctor` record their dev, inode, size, mtime
 and ctime under `<cache base>/recall/verified-artifacts/`. Only `recall search` reads
@@ -198,9 +206,6 @@ for rollback. Remove any old `RECALL_DB` override or choose a new `--db-path`, t
 run `recall model download` and `recall index` to build the Gemma index from your
 session logs. Old vectors are not converted, and this version refuses to open
 the Ruri index.
-
-See [model validation, updates and rollback](scripts/README.md#independent-model-update-and-rollback) for
-`--model-manifest` / `RECALL_MODEL_MANIFEST` and independent test indexes.
 
 ### Show
 
@@ -331,7 +336,7 @@ Single binary. SQLite, llama.cpp, and sqlite-vec are statically linked.
 
 ## Performance
 
-Gemma product latency and indexing throughput depend on corpus, hardware, checksum verification and the isolated probe. `index`, `rebuild`, `doctor` and `model download` run the probe child every time. `recall search` skips it once the probe, model load and a self-check embedding have succeeded in the same environment (binary, manifest, macOS build, hardware model and `GGML_*` variables). A crash or hang during a skipped load makes that environment probe on every later search. The pinned BF16 model is 557,950,176 bytes, plus its tokenizer. See the [index measurement procedure](scripts/README.md#synthetic-measurements) for timing conditions.
+Gemma product latency and indexing throughput depend on corpus, hardware, checksum verification and the isolated probe. `index`, `rebuild`, `doctor` and `model download` run the probe child every time. `recall search` skips it once the probe, model load and a self-check embedding have succeeded in the same environment (binary, manifest, macOS build, hardware model and `GGML_*` variables). A crash or hang during a skipped load makes that environment probe on every later search. The pinned BF16 model is 557,950,176 bytes, plus its tokenizer.
 
 ## Limitations
 
@@ -369,8 +374,7 @@ git submodule update --init --recursive
 cargo build --release --locked
 ```
 
-The [vendored backend notes](vendor/README.md) describe the pinned bindings and
-llama.cpp pairing. No separate Metal library or embedding service is installed.
+See the [backend update instructions](vendor/README.md) when updating the bindings or backported patches. No separate Metal library or embedding service is installed.
 
 Run once after cloning to enable commit checks:
 
@@ -388,9 +392,8 @@ cargo clippy --locked --all-targets --all-features -- -D warnings  # lint (match
 cargo fmt -- --check                                      # format check
 ```
 
-Public-model inference and CLI tests are opt-in locally and run in CI's coverage
-job. See [verification and measurement scripts](scripts/README.md) for their
-artifact setup, independent-index validation and synthetic benchmarks.
+Public-model inference and CLI tests are opt-in locally and run under the conditions in the
+[CI coverage job](.github/workflows/ci.yml), which also stages the artifacts.
 
 ### Release
 

@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Host-only synthetic index measurements; never reads private session roots.
 
-Usage: python3 scripts/measure-index.py /path/to/recall /path/to/new-results-dir
-See scripts/README.md for measurement conditions.
+Use the same model and encoder settings for both builds.
 """
 import argparse
 from contextlib import closing

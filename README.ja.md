@@ -154,6 +154,14 @@ recall model download                       # 固定artifactを取得・検証
 recall model manifest > gemma-manifest.json   # 対応するモデル・索引と一緒に保管
 ```
 
+モデルを更新する前に、manifest と一緒にバイナリ、モデル、tokenizer、対応する索引を保存してください。以前のモデルで検索するには、保存した組み合わせを指定します。
+
+```sh
+RECALL_MODEL_DIR=/absolute/previous/model \
+  /absolute/previous/recall --model-manifest /absolute/previous/gemma-manifest.json \
+  --db-path /absolute/previous/index.db search 'query'
+```
+
 重みとtokenizerはロード前にSHA-256を検証します。2つのファイルが検証に通ると、`search`、`index`、`rebuild`、`doctor` は
 それぞれのdev、inode、サイズ、mtime、ctimeを `<キャッシュの基点>/recall/verified-artifacts/` に記録します。
 この記録を読むのは `recall search` だけで、これらの属性が変わらない間はSHA-256の計算を省きます。
@@ -177,9 +185,6 @@ recall model manifest > gemma-manifest.json   # 対応するモデル・索引�
 旧Ruriから切り替える場合は、旧バイナリと `~/.local/share/recall/recall.db` を切戻し用に保持します。
 旧 `RECALL_DB` 指定を解除するか新しい `--db-path` を選び、`recall model download` と
 `recall index` でセッションログからGemma用の索引を構築してください。旧vectorは変換しません。この版はRuriの索引を開きません。
-
-`--model-manifest` / `RECALL_MODEL_MANIFEST` による更新・切戻しと独立した検証用索引については、
-[モデルの検証・更新手順](scripts/README.md#independent-model-update-and-rollback)を参照してください。
 
 ### セッション表示
 
@@ -310,7 +315,7 @@ src/
 
 ## パフォーマンス
 
-Gemma製品版の時間・スループットはデータ量・機器・checksum確認・独立probeで変わります。`index`・`rebuild`・`doctor`・`model download` は毎回probeの子プロセスを実行します。`recall search` は、同じ環境（バイナリ・manifest・macOSのビルド番号・機種・`GGML_*` の環境変数）でprobe・モデルの読み込み・確認用の埋め込みが成功した後は、probeを省きます。probeを省いた読み込みの最中に異常終了・停止した環境では、以後のsearchで毎回probeを実行します。固定BF16重みは557,950,176 bytesで、tokenizerは別です。計測条件は[indexの計測手順](scripts/README.md#synthetic-measurements)を参照してください。
+Gemma製品版の時間・スループットはデータ量・機器・checksum確認・独立probeで変わります。`index`・`rebuild`・`doctor`・`model download` は毎回probeの子プロセスを実行します。`recall search` は、同じ環境（バイナリ・manifest・macOSのビルド番号・機種・`GGML_*` の環境変数）でprobe・モデルの読み込み・確認用の埋め込みが成功した後は、probeを省きます。probeを省いた読み込みの最中に異常終了・停止した環境では、以後のsearchで毎回probeを実行します。固定BF16重みは557,950,176 bytesで、tokenizerは別です。
 
 ## 制限事項
 
@@ -347,9 +352,9 @@ cargo nextest run --profile ci --locked
 cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
 
-`cargo-nextest` は別途インストールしてください。モデルの推論・CLIテストはローカルではopt-inで、
-CIのcoverageジョブでも実行します。[検証・計測スクリプト](scripts/README.md)にartifactの準備と用途、
-[vendorの説明](vendor/README.md)に固定backendの組み合わせをまとめています。別のMetalライブラリや常駐サービスは不要です。
+`cargo-nextest` は別途インストールしてください。実モデルを使う推論・CLIテストはローカルで必要なときに実行します。
+CIでの実行条件とモデルの準備手順は[CIのcoverageジョブ](.github/workflows/ci.yml)にあります。
+バックエンドを更新するときは[vendorの更新手順](vendor/README.md)を参照してください。別のMetalライブラリや常駐サービスは不要です。
 
 ### リリース
 
