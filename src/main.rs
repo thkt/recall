@@ -128,45 +128,27 @@ enum ModelCommand {
     Manifest,
 }
 
-const KNOWN_SUBCOMMANDS: &[&str] = &[
-    "index", "rebuild", "model", "search", "show", "status", "classify", "doctor", "help",
-];
-const GLOBAL_FLAGS: &[&str] = &["--verbose", "-v", "--json"];
-
-fn try_expand_shorthand(args: &[OsString]) -> Option<Vec<OsString>> {
-    let mut i = 1;
-    while i < args.len() {
-        let s = args[i].to_str()?;
-        if matches!(s, "--db-path" | "--model-manifest") {
-            i += 2;
-            continue;
+fn expand_shorthand(args: &mut Vec<OsString>) {
+    let mut tokens = args.iter().enumerate().skip(1);
+    while let Some((position, token)) = tokens.next() {
+        match token.to_str() {
+            Some("--db-path" | "--model-manifest") => {
+                tokens.next();
+            }
+            Some("--verbose" | "-v" | "--json") => {}
+            Some(s) if s.starts_with("--db-path=") || s.starts_with("--model-manifest=") => {}
+            Some(s) if !s.starts_with('-') && s != "help" && !Command::has_subcommand(s) => {
+                args.insert(position, "search".into());
+                return;
+            }
+            _ => return,
         }
-        if s.starts_with("--db-path=")
-            || s.starts_with("--model-manifest=")
-            || GLOBAL_FLAGS.contains(&s)
-        {
-            i += 1;
-            continue;
-        }
-        if s == "--help" || s == "-h" || KNOWN_SUBCOMMANDS.contains(&s) {
-            return None;
-        }
-        if s.starts_with('-') {
-            return None;
-        }
-        let mut result = args.to_vec();
-        result.insert(i, "search".into());
-        return Some(result);
     }
-    None
 }
 
-fn parse_cli(args: Vec<OsString>) -> Result<Cli, ExitCode> {
-    let parsed = match try_expand_shorthand(&args) {
-        Some(expanded) => Cli::try_parse_from(expanded),
-        None => Cli::try_parse_from(args),
-    };
-    parsed.map_err(|e| handle_parse_error(&e))
+fn parse_cli(mut args: Vec<OsString>) -> Result<Cli, ExitCode> {
+    expand_shorthand(&mut args);
+    Cli::try_parse_from(args).map_err(|e| handle_parse_error(&e))
 }
 
 fn handle_parse_error(err: &clap::Error) -> ExitCode {
