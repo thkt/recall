@@ -1,27 +1,10 @@
 use std::collections::{BTreeSet, HashMap};
-use std::str;
 
 use anyhow::Result;
+use rusqlite::Connection;
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OptionalExtension};
 
 use crate::db::table_def;
-
-enum StoredSessionId {
-    Readable(Option<String>),
-    NotText,
-}
-
-fn stored_session_id(value: ValueRef<'_>) -> StoredSessionId {
-    match value {
-        ValueRef::Null => StoredSessionId::Readable(None),
-        ValueRef::Text(bytes) => match str::from_utf8(bytes) {
-            Ok(id) => StoredSessionId::Readable(Some(id.to_owned())),
-            Err(_) => StoredSessionId::NotText,
-        },
-        ValueRef::Integer(_) | ValueRef::Real(_) | ValueRef::Blob(_) => StoredSessionId::NotText,
-    }
-}
 
 pub(super) struct TextHit {
     pub(super) rank: f64,
@@ -138,27 +121,19 @@ impl MessageSessions {
         }
         let mut stmt =
             conn.prepare("SELECT session_id, message_rowid_lo, message_rowid_hi FROM sessions")?;
-        let complete: Option<Vec<(String, i64, i64)>> = stmt
-            .query_map([], |row| {
-                let StoredSessionId::Readable(Some(session_id)) =
-                    stored_session_id(row.get_ref(0)?)
-                else {
-                    return Ok(None);
-                };
-                let rowid = |i| match row.get_ref(i) {
-                    Ok(ValueRef::Integer(n)) => Ok(Some(n)),
-                    Ok(_) => Ok(None),
-                    Err(e) => Err(e),
-                };
-                Ok(rowid(1)?
-                    .zip(rowid(2)?)
-                    .map(|(lo, hi)| (session_id, lo, hi)))
-            })?
-            .collect::<rusqlite::Result<Option<_>>>()?;
-        Ok(match complete {
-            Some(ranges) => Self::RowidRanges(RangeOwners::from_ranges(ranges)),
-            None => Self::StoredPerRow,
-        })
+        let mut rows = stmt.query([])?;
+        let mut ranges = Vec::new();
+        while let Some(row) = rows.next()? {
+            let (Ok(id), Ok(lo), Ok(hi)) = (
+                row.get_ref(0)?.as_str(),
+                row.get_ref(1)?.as_i64(),
+                row.get_ref(2)?.as_i64(),
+            ) else {
+                return Ok(Self::StoredPerRow);
+            };
+            ranges.push((id.to_owned(), lo, hi));
+        }
+        Ok(Self::RowidRanges(RangeOwners::from_ranges(ranges)))
     }
 
     pub(super) fn matches(&self, conn: &Connection, query: &str) -> TextHits {
@@ -194,23 +169,24 @@ impl MessageSessions {
             let result = (|| -> rusqlite::Result<()> {
                 let rowid = row.get(0)?;
                 let rank = row.get(1)?;
-                let stored = match &mut lookup {
-                    Some((owners, lookup)) => {
-                        if let Some(owner) = owners.sole_owner(rowid) {
-                            hits.record(owner, rowid, rank);
-                            return Ok(());
-                        }
-                        lookup
-                            .query_row([rowid], |r| Ok(stored_session_id(r.get_ref(0)?)))
-                            .optional()?
-                            .unwrap_or(StoredSessionId::Readable(None))
+                let mut fallback_rows;
+                let stored = if let Some((owners, lookup)) = &mut lookup {
+                    if let Some(owner) = owners.sole_owner(rowid) {
+                        hits.record(owner, rowid, rank);
+                        return Ok(());
                     }
-                    None => stored_session_id(row.get_ref(2)?),
+                    fallback_rows = lookup.query([rowid])?;
+                    match fallback_rows.next()? {
+                        Some(row) => row.get_ref(0)?,
+                        None => ValueRef::Null,
+                    }
+                } else {
+                    row.get_ref(2)?
                 };
-                match stored {
-                    StoredSessionId::Readable(Some(id)) => hits.record(&id, rowid, rank),
-                    StoredSessionId::Readable(None) => hits.has_null_id = true,
-                    StoredSessionId::NotText => hits.not_text_ids += 1,
+                match stored.as_str_or_null() {
+                    Ok(Some(id)) => hits.record(id, rowid, rank),
+                    Ok(None) => hits.has_null_id = true,
+                    Err(_) => hits.not_text_ids += 1,
                 }
                 Ok(())
             })();
