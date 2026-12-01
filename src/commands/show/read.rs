@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
-use std::{fmt::Write, ops::RangeInclusive};
+use std::{collections::VecDeque, fmt::Write, ops::RangeInclusive};
 use tracing::warn;
 
 const MAX_WINDOW: i64 = 50;
@@ -130,20 +130,32 @@ pub(super) fn load(
     let rowid = stmt.column_index("rowid")?;
     let role = stmt.column_index("role")?;
     let text = stmt.column_index("text")?;
-    let rows = stmt.query_map([&session.session_id], |row| {
+    let decoded = stmt.query_map([&session.session_id], |row| {
         Ok((row.get(rowid)?, row.get(role)?, row.get(text)?))
     })?;
-    let mut rows: Vec<(i64, String, String)> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-
-    if let Some(w) = &window {
-        let first = rows.partition_point(|(id, ..)| id < w.bounds.start());
-        let end = rows.partition_point(|(id, ..)| id <= w.bounds.end());
-        if first < end {
-            rows.truncate(end.saturating_add(w.radius));
-            rows.drain(..first.saturating_sub(w.radius));
-        } else {
-            rows.clear();
+    let mut rows = Vec::new();
+    let mut preceding = VecDeque::new();
+    let mut remaining = 0;
+    for row in decoded {
+        let row: (i64, String, String) = row?;
+        if let Some(w) = &window {
+            if row.0 < *w.bounds.start() {
+                preceding.push_back(row);
+                if preceding.len() > w.radius {
+                    preceding.pop_front();
+                }
+                continue;
+            }
+            if w.bounds.contains(&row.0) {
+                rows.extend(preceding.drain(..));
+                remaining = w.radius;
+            } else if remaining == 0 {
+                continue;
+            } else {
+                remaining -= 1;
+            }
         }
+        rows.push(row);
     }
     Ok((session, Content::Messages { window, rows }))
 }

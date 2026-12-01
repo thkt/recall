@@ -133,6 +133,7 @@ fn index_with_control_characters() -> (tempfile::TempDir, PathBuf) {
 #[test]
 fn full_window_and_legacy_outputs_keep_their_fields_and_strip_controls() {
     let (_dir, path) = index_with_control_characters();
+    let conn = open_or_create_db(&path).unwrap();
     let path = Some(path);
     let header = "# fix-login\n- session_id: abc-123\n- date: 2024-03-01\n- project: /work/app\n- source: claude\n";
     let hint = "This chunk predates message-range tracking; run `recall show abc-123` for the full conversation.";
@@ -180,21 +181,9 @@ fn full_window_and_legacy_outputs_keep_their_fields_and_strip_controls() {
             );
         }
     }
-}
-
-#[test]
-fn a_partial_saved_range_uses_the_legacy_body_and_the_radius_is_bounded() {
-    let (_dir, path) = index_with_control_characters();
-    let conn = open_or_create_db(&path).unwrap();
     for (requested, expected) in [(-1, 0), (51, 50)] {
-        let (_, content) = read::load(&conn, "abc", Some(1), requested).unwrap();
-        let Content::Messages {
-            window: Some(w), ..
-        } = content
-        else {
-            panic!("expected a message window")
-        };
-        assert_eq!(w.radius, expected);
+        let out = run_show("abc", false, Some(1), requested, &path).unwrap();
+        assert_eq!(out.data["window"], expected);
     }
     for (lo, hi) in [(Some(1), None), (None, Some(2))] {
         conn.execute(
@@ -258,9 +247,14 @@ fn unreadable_saved_messages_keep_the_full_and_windowed_column_diagnostics() {
     db::seed_session(&conn, "s1");
     conn.execute_batch("INSERT INTO messages (rowid, session_id, role, text) VALUES (1, 's1', 'user', 'q'), (2, 's1', 'assistant', 'outside');
         INSERT INTO qa_chunks (id, session_id, content, src_rowid_lo, src_rowid_hi) VALUES (1, 's1', 'q', 1, 1);").unwrap();
-    for (column, position) in [("role", 0), ("text", 1)] {
+    for (bad_row, column, position) in [(2, "role", 0), (2, "text", 1), (0, "text", 1)] {
+        conn.execute(
+            "UPDATE messages SET rowid=?1 WHERE text='outside'",
+            [bad_row],
+        )
+        .unwrap();
         conn.execute_batch(&format!(
-            "UPDATE messages SET {column} = NULL WHERE rowid=2"
+            "UPDATE messages SET {column} = NULL WHERE rowid={bad_row}"
         ))
         .unwrap();
         for (chunk, index) in [(None, position), (Some(1), position + 1)] {
@@ -272,7 +266,9 @@ fn unreadable_saved_messages_keep_the_full_and_windowed_column_diagnostics() {
                 format!("Invalid column type Null at index: {index}, name: {column}")
             );
         }
-        conn.execute_batch(&format!("UPDATE messages SET {column} = 'value'"))
-            .unwrap();
+        conn.execute_batch(&format!(
+            "UPDATE messages SET {column} = 'outside' WHERE rowid={bad_row}"
+        ))
+        .unwrap();
     }
 }

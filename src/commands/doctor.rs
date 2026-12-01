@@ -1,5 +1,5 @@
 use std::fmt::Display;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::Result;
 use rusqlite::Connection;
@@ -35,10 +35,9 @@ fn db_check<T, E: Display>(
     problem: impl FnOnce(T) -> Option<String>,
 ) -> CheckStatus {
     match result {
-        Ok(value) => match problem(value) {
-            Some(detail) => CheckStatus::Fail(detail, remedy),
-            None => CheckStatus::Pass,
-        },
+        Ok(value) => problem(value).map_or(CheckStatus::Pass, |detail| {
+            CheckStatus::Fail(detail, remedy)
+        }),
         Err(e) => CheckStatus::Fail(could_not_run(e), CORRUPT_DB_REMEDY),
     }
 }
@@ -78,19 +77,6 @@ fn open_failure_checks(e: impl Display) -> Vec<DoctorCheck> {
         "integrity",
         CheckStatus::Fail(format!("cannot open database: {e}"), CORRUPT_DB_REMEDY),
     )]
-}
-
-fn empty_index_check(path: &Path) -> DoctorCheck {
-    (
-        "index",
-        CheckStatus::Fail(
-            format!(
-                "no index: database has never been indexed; recall cannot confirm this file ({}) was created by recall — verify the path if this is unexpected",
-                path.display()
-            ),
-            "run `recall index`",
-        ),
-    )
 }
 
 fn check_model(host: &model::ModelHost<'_>) -> CheckStatus {
@@ -171,7 +157,16 @@ pub(crate) fn run_doctor_in(
                     let (detail, remedy) = reason.guidance();
                     vec![("schema", CheckStatus::Fail(detail.to_owned(), remedy))]
                 }
-                Ok(db::SchemaState::Empty) => vec![empty_index_check(&path)],
+                Ok(db::SchemaState::Empty) => vec![(
+                    "index",
+                    CheckStatus::Fail(
+                        format!(
+                            "no index: database has never been indexed; recall cannot confirm this file ({}) was created by recall — verify the path if this is unexpected",
+                            path.display()
+                        ),
+                        "run `recall index`",
+                    ),
+                )],
                 Err(e) => open_failure_checks(e),
             };
             let identity = match identity {

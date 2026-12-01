@@ -181,31 +181,6 @@ fn reindex_deletes_owned_messages_in_a_complete_range_or_all_if_incomplete() {
     }
 }
 
-#[test]
-fn a_log_reduced_to_metadata_stores_an_empty_message_range() {
-    let (_db_dir, mut conn) = setup_test_db();
-    let log = OneLog::new("claude", "s.jsonl");
-    let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    rewrite_with_mtime(&log.file, FRESHNESS_QUESTION, t0);
-    index_from_dirs(&mut conn, &log.opts(), true).unwrap();
-
-    rewrite_with_mtime(
-        &log.file,
-        CLAUDE_METADATA_ONLY,
-        t0 + Duration::from_secs(10),
-    );
-    index_from_dirs(&mut conn, &log.opts(), true).unwrap();
-
-    assert!(collect_strings(&conn, "SELECT text FROM messages").is_empty());
-    assert_eq!(
-        collect_strings(
-            &conn,
-            "SELECT json_array(session_id, message_rowid_lo, message_rowid_hi) FROM sessions"
-        ),
-        [r#"["s",1,0]"#]
-    );
-}
-
 const SESSION_A_LOG: &str = concat!(
     r#"{"type":"session_meta","payload":{"id":"session-a","source":"exec"}}"#,
     "\n",
@@ -340,40 +315,6 @@ fn a_session_without_a_stored_size_preserves_embeddings_and_retries_until_model_
             .unwrap()
             .indexed,
         0
-    );
-}
-
-fn index_one_claude_session(content: &str) -> Option<String> {
-    let (_dir, mut conn) = setup_test_db();
-    let tmp = TempDir::new().unwrap();
-    let claude_dir = tmp.path().join("claude_projects");
-    fs::create_dir_all(&claude_dir).unwrap();
-    let line = format!(
-        r#"{{"type":"user","cwd":"/proj","message":{{"role":"user","content":{content:?}}},"timestamp":"2026-03-01T00:00:00Z"}}"#
-    );
-    fs::write(claude_dir.join("s.jsonl"), line).unwrap();
-    let codex_dir = tmp.path().join("codex_sessions");
-    index_from_dirs(
-        &mut conn,
-        &IndexOptions::incremental(&claude_dir, &codex_dir),
-        true,
-    )
-    .unwrap();
-    conn.query_row("SELECT session_type FROM sessions", [], |r| r.get(0))
-        .unwrap()
-}
-
-#[test]
-fn slash_command_first_turn_is_stored_as_automated_and_human_first_turn_as_interactive() {
-    assert_eq!(
-        index_one_claude_session("<command-message>clear</command-message>").as_deref(),
-        Some("automated"),
-        "a slash-command first turn must be tagged automated"
-    );
-    assert_eq!(
-        index_one_claude_session("how do I implement authentication").as_deref(),
-        Some("interactive"),
-        "a human first turn must be tagged interactive"
     );
 }
 

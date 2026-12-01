@@ -229,7 +229,7 @@ fn upsert_session(
     let mut msg_stmt = ctx
         .tx
         .prepare_cached("INSERT INTO messages (session_id, role, text) VALUES (?1, ?2, ?3)")?;
-    let mut messages = Vec::new();
+    let mut messages = Vec::with_capacity(if reuse { parsed.messages.len() } else { 0 });
     let mut rowids: Option<(i64, i64)> = None;
     for msg in parsed.messages {
         msg_stmt.execute(rusqlite::params![

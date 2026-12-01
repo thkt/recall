@@ -86,27 +86,27 @@ fn plain_terms(query: &str) -> Result<Vec<Piece<'_>>, SanitizeError> {
     if query.trim().is_empty() {
         return Err(SanitizeError::EmptyInput);
     }
-    let mut groups: Vec<Vec<Piece<'_>>> = Vec::new();
-    for (attached, piece) in scan_pieces(query, |_| false) {
-        match groups.last_mut() {
-            Some(group) if attached => group.push(piece),
-            _ => groups.push(vec![piece]),
-        }
-    }
+    let mut scanned = scan_pieces(query, |_| false).peekable();
+    let mut group = Vec::new();
+    let mut terms = Vec::new();
     let mut near_depth: usize = 0;
-    groups.retain_mut(|group| {
-        let near = match group.first() {
-            Some(Piece::Word(word)) => word.get(..5).is_some_and(|prefix| {
-                prefix.eq_ignore_ascii_case("NEAR(") || prefix.eq_ignore_ascii_case("NEAR/")
-            }),
-            _ => false,
-        };
+    let mut after_operand = false;
+    let mut pending_operator = None;
+    while let Some((_, first)) = scanned.next() {
+        group.clear();
+        group.push(first);
+        while let Some((_, next)) = scanned.next_if(|(attached, _)| *attached) {
+            group.push(next);
+        }
+        let near = matches!(first, Piece::Word(word) if word.get(..5).is_some_and(|prefix| {
+            prefix.eq_ignore_ascii_case("NEAR(") || prefix.eq_ignore_ascii_case("NEAR/")
+        }));
         if near {
-            near_depth += count_in_words(group, '(');
+            near_depth += count_in_words(&group, '(');
         }
         if near || near_depth > 0 {
-            near_depth = near_depth.saturating_sub(count_in_words(group, ')'));
-            return false;
+            near_depth = near_depth.saturating_sub(count_in_words(&group, ')'));
+            continue;
         }
         if let [Piece::Word(word)] = group.as_slice() {
             let text = word
@@ -126,18 +126,15 @@ fn plain_terms(query: &str) -> Result<Vec<Piece<'_>>, SanitizeError> {
             }
         }
         group.retain(|piece| !matches!(piece, Piece::Word("")));
-        !group.is_empty()
-    });
-
-    let operator = |group: &[Piece<'_>]| matches!(group, [Piece::Word(w)] if is_fts5_operator(w));
-    let mut terms = Vec::new();
-    for (i, group) in groups.iter().enumerate() {
-        if !operator(group)
-            || (i > 0
-                && !operator(&groups[i - 1])
-                && groups.get(i + 1).is_some_and(|right| !operator(right)))
+        if let [Piece::Word(op)] = group.as_slice()
+            && is_fts5_operator(op)
         {
-            terms.extend_from_slice(group);
+            pending_operator = after_operand.then_some(Piece::Word(op));
+            after_operand = false;
+        } else if !group.is_empty() {
+            terms.extend(pending_operator.take());
+            terms.extend_from_slice(&group);
+            after_operand = true;
         }
     }
     if terms.is_empty() {

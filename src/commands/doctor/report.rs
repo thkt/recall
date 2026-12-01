@@ -19,31 +19,14 @@ pub(super) fn render_doctor_report(
     orphan_repair: Option<&Result<usize>>,
     recovery: Option<&Result<(), RecallError>>,
 ) -> CommandOutput {
-    let mut notes = Vec::new();
+    let mut notes: Vec<_> = checks
+        .iter()
+        .filter_map(|(name, status)| match status {
+            CheckStatus::Fail(_, remedy) => Some(Note::shown(format!("{name}: {remedy}"))),
+            _ => None,
+        })
+        .collect();
     let mut checks_json = Vec::with_capacity(checks.len());
-    let check_lines = build_markdown(|buf| {
-        for (name, status) in checks {
-            let (detail, remedy) = match status {
-                CheckStatus::Pass => (None, None),
-                CheckStatus::Info(detail) => (Some(detail), None),
-                CheckStatus::Fail(detail, remedy) => (Some(detail), Some(remedy)),
-            };
-            let ok = remedy.is_none();
-            write!(buf, "  {name} [{}]", if ok { "ok" } else { "FAIL" })?;
-            if let Some(detail) = detail {
-                write!(buf, " {detail}")?;
-            }
-            if let Some(remedy) = remedy {
-                write!(buf, " -> {remedy}")?;
-                notes.push(Note::shown(format!("{name}: {remedy}")));
-            }
-            writeln!(buf)?;
-            checks_json.push(serde_json::json!({
-                "name": name, "ok": ok, "detail": detail, "remedy": remedy,
-            }));
-        }
-        Ok(())
-    });
     // Check health is reported separately from any later repair errors.
     let healthy = notes.is_empty();
     let markdown = build_markdown(|buf| {
@@ -70,7 +53,25 @@ pub(super) fn render_doctor_report(
             }
             None => {}
         }
-        buf.push_str(&check_lines);
+        for (name, status) in checks {
+            let (detail, remedy) = match status {
+                CheckStatus::Pass => (None, None),
+                CheckStatus::Info(detail) => (Some(detail), None),
+                CheckStatus::Fail(detail, remedy) => (Some(detail), Some(remedy)),
+            };
+            let ok = remedy.is_none();
+            write!(buf, "  {name} [{}]", if ok { "ok" } else { "FAIL" })?;
+            if let Some(detail) = detail {
+                write!(buf, " {detail}")?;
+            }
+            if let Some(remedy) = remedy {
+                write!(buf, " -> {remedy}")?;
+            }
+            writeln!(buf)?;
+            checks_json.push(serde_json::json!({
+                "name": name, "ok": ok, "detail": detail, "remedy": remedy,
+            }));
+        }
         if verbose {
             writeln!(buf, "DB: {}", path.display())?;
         }

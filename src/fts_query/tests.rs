@@ -24,10 +24,10 @@ fn script_boundaries_resume_after_quotes_and_reset_at_other_characters() {
 fn setup_fts_db() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
-        "CREATE VIRTUAL TABLE messages USING fts5(content);
-             INSERT INTO messages(content) VALUES ('authentication login session');
-             INSERT INTO messages(content) VALUES ('authorization permission role');
-             INSERT INTO messages(content) VALUES ('audit logging trace');
+        "CREATE VIRTUAL TABLE messages USING fts5(session_id UNINDEXED, content);
+             INSERT INTO messages VALUES ('login', 'authentication login session');
+             INSERT INTO messages VALUES ('authz', 'authorization permission role');
+             INSERT INTO messages VALUES ('audit', 'audit logging trace');
              CREATE VIRTUAL TABLE messages_vocab USING fts5vocab(messages, row);",
     )
     .unwrap();
@@ -38,7 +38,7 @@ fn index_with_messages(texts: &[&str]) -> (tempfile::TempDir, Connection) {
     let (dir, conn) = setup_test_db();
     for text in texts {
         conn.execute(
-            "INSERT INTO messages (session_id, role, text) VALUES ('s', 'user', ?1)",
+            "INSERT INTO messages (session_id, role, text) VALUES (?1, 'user', ?1)",
             [text],
         )
         .unwrap();
@@ -103,23 +103,6 @@ fn the_vocabulary_lookup_hands_both_bounds_of_its_range_to_the_vocabulary_table(
 }
 
 #[test]
-fn the_match_string_of_an_expanded_short_word_finds_only_the_message_holding_both_words() {
-    let conn = setup_fts_db();
-    let query = prepare_match_query(&conn, "au login").unwrap().unwrap();
-    let count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM messages WHERE messages MATCH ?1",
-            [&query],
-            |row| row.get(0),
-        )
-        .unwrap_or_else(|e| panic!("MATCH rejected {query:?}: {e}"));
-    assert_eq!(
-        count, 1,
-        "expected exactly 'authentication login session' to match, query: {query:?}"
-    );
-}
-
-#[test]
 fn plain_query_normalization_produces_the_expression_sent_to_sqlite() {
     let conn = setup_fts_db();
     for (query, expected) in [
@@ -134,6 +117,14 @@ fn plain_query_normalization_produces_the_expression_sent_to_sqlite() {
         ("^+hello", r#""hello""#),
         ("rate-limit std::io", r#""rate-limit" AND "std::io""#),
         ("unbalanced\"", r#""unbalanced""#),
+        ("alpha AND ^", r#""alpha""#),
+        ("alpha AND NEAR(hidden)", r#""alpha""#),
+        ("alpha OR NOT beta", r#""alpha" AND "beta""#),
+        (
+            "alpha AND NEAR(hidden) ^ beta",
+            r#""alpha" AND "AND" AND "beta""#,
+        ),
+        (r#"alpha AND """#, r#""alpha" AND "AND""#),
         ("foo AND bar", r#""foo" AND "AND" AND "bar""#),
         ("foo OR bar", r#""foo" AND "bar""#),
         ("foo or bar", r#""foo" AND "bar""#),
@@ -183,10 +174,15 @@ fn prepare_match_query_surfaces_vocab_errors() {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute("CREATE TABLE messages_vocab(term TEXT)", [])
         .unwrap();
-    assert!(matches!(
-        prepare_match_query(&conn, "au"),
-        Err(SanitizeError::VocabLookupFailed(_))
-    ));
+    for term in ["au", "alpha", r#""xy""#] {
+        assert!(
+            matches!(
+                prepare_match_query(&conn, term),
+                Err(SanitizeError::VocabLookupFailed(_))
+            ),
+            "{term}"
+        );
+    }
 }
 
 #[test]
@@ -206,6 +202,11 @@ fn short_terms_count_toward_the_budget_but_only_trigrams_join_the_match_in_query
         )
     );
     assert_eq!(prepare_match_query(&conn, "xy").unwrap(), None);
+    let query = prepare_match_query(&conn, "au login").unwrap().unwrap();
+    assert_eq!(
+        matched_session_ids(&conn, &query),
+        BTreeSet::from(["login".to_owned()])
+    );
 }
 
 #[test]
@@ -256,20 +257,14 @@ fn matched_session_ids(conn: &Connection, fts_query: &str) -> BTreeSet<String> {
 
 #[test]
 fn the_factored_match_string_finds_the_same_sessions_as_the_product_of_its_clauses() {
-    let (_dir, conn) = setup_test_db();
-    for (session_id, text) in [
-        ("both-a", "Rust 設定を テストした"),
-        ("both-b", "Rust 設定の テスターを呼んだ"),
-        ("no-test", "Rust 設定を変えた"),
-        ("no-rust", "設定の テストをした"),
-        ("other", "Python 設定を テストした"),
-    ] {
-        conn.execute(
-            "INSERT INTO messages (session_id, role, text) VALUES (?1, 'user', ?2)",
-            [session_id, text],
-        )
-        .unwrap();
-    }
+    let both = ["Rust 設定を テストした", "Rust 設定の テスターを呼んだ"];
+    let (_dir, conn) = index_with_messages(&[
+        both[0],
+        both[1],
+        "Rust 設定を変えた",
+        "設定を テストをした",
+        "Python 設定を テストした",
+    ]);
     let factored = prepare_match_query(&conn, "Rust 設定 テス")
         .unwrap()
         .unwrap();
@@ -279,10 +274,7 @@ fn the_factored_match_string_finds_the_same_sessions_as_the_product_of_its_claus
     let from_factored = matched_session_ids(&conn, &factored);
 
     assert_eq!(from_factored, from_product);
-    assert_eq!(
-        from_factored.into_iter().collect::<Vec<_>>(),
-        ["both-a", "both-b"]
-    );
+    assert_eq!(from_factored, BTreeSet::from(both.map(str::to_owned)));
 }
 
 #[test]
