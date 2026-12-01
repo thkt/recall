@@ -9,35 +9,6 @@ pub(crate) struct QAChunk {
 
 const MAX_CHUNK_BYTES: usize = 16_000;
 
-fn split_text(text: &str, max_body_bytes: usize, prefix: &str) -> Vec<String> {
-    if text.len() <= max_body_bytes {
-        return vec![format!("{prefix}{text}")];
-    }
-    let mut chunks = Vec::new();
-    let mut remaining = text;
-    while !remaining.is_empty() {
-        let split_at = find_split_boundary(remaining, max_body_bytes);
-        chunks.push(format!("{prefix}{}", &remaining[..split_at]));
-        remaining = &remaining[split_at..];
-        remaining = remaining.trim_start_matches('\n');
-    }
-    chunks
-}
-
-fn build_content(question: &str, answer: &str) -> Vec<String> {
-    if answer.is_empty() {
-        return split_text(question, MAX_CHUNK_BYTES, "");
-    }
-    let header = format!("{question}\n");
-    let available = MAX_CHUNK_BYTES.saturating_sub(header.len());
-    if answer.len() <= available || available >= 4 {
-        return split_text(answer, available, &header);
-    }
-    let mut chunks = split_text(question, MAX_CHUNK_BYTES, "");
-    chunks.extend(split_text(answer, MAX_CHUNK_BYTES, ""));
-    chunks
-}
-
 fn find_split_boundary(text: &str, max_bytes: usize) -> usize {
     if text.len() <= max_bytes {
         return text.len();
@@ -65,14 +36,27 @@ pub(crate) fn chunk_messages(messages: &[(i64, Message)]) -> Vec<QAChunk> {
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join("\n");
-        let hi = turn[turn.len() - 1].0;
-        for content in build_content(&question.text, &answer) {
-            chunks.push(QAChunk {
-                content,
-                src_rowid_lo: *lo,
-                src_rowid_hi: hi,
-            });
+        let mut append = |mut text: &str, prefix: &str| {
+            let limit = MAX_CHUNK_BYTES - prefix.len();
+            while !text.is_empty() {
+                let (part, rest) = text.split_at(find_split_boundary(text, limit));
+                chunks.push(QAChunk {
+                    content: format!("{prefix}{part}"),
+                    src_rowid_lo: *lo,
+                    src_rowid_hi: turn[turn.len() - 1].0,
+                });
+                text = rest.trim_start_matches('\n');
+            }
+        };
+        if !answer.is_empty() {
+            let available = MAX_CHUNK_BYTES.saturating_sub(question.text.len() + 1);
+            if answer.len() <= available || available >= 4 {
+                append(&answer, &format!("{}\n", question.text));
+                continue;
+            }
         }
+        append(&question.text, "");
+        append(&answer, "");
     }
     chunks
 }

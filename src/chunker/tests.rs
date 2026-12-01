@@ -1,17 +1,15 @@
 use super::*;
 
-fn user(text: &str) -> Message {
-    Message {
-        role: Role::User,
-        text: text.to_owned(),
-    }
-}
+use Role::{Assistant, User};
 
-fn assistant(text: &str) -> Message {
-    Message {
-        role: Role::Assistant,
-        text: text.to_owned(),
-    }
+fn row(id: i64, role: Role, text: &str) -> (i64, Message) {
+    (
+        id,
+        Message {
+            role,
+            text: text.to_owned(),
+        },
+    )
 }
 
 fn chunk(content: &str, lo: i64, hi: i64) -> QAChunk {
@@ -26,17 +24,17 @@ fn chunk(content: &str, lo: i64, hi: i64) -> QAChunk {
 fn each_nonempty_question_owns_the_following_answers_including_their_empty_rows() {
     assert!(chunk_messages(&[]).is_empty());
     let messages = [
-        (1, assistant("orphan")),
-        (3, user("first")),
-        (5, assistant("")),
-        (7, assistant("a")),
-        (11, assistant("b")),
-        (13, assistant("")),
-        (15, user("")),
-        (17, assistant("ignored")),
-        (19, user("alone")),
-        (23, user("last")),
-        (29, assistant("")),
+        row(1, Assistant, "orphan"),
+        row(3, User, "first"),
+        row(5, Assistant, ""),
+        row(7, Assistant, "a"),
+        row(11, Assistant, "b"),
+        row(13, Assistant, ""),
+        row(15, User, ""),
+        row(17, Assistant, "ignored"),
+        row(19, User, "alone"),
+        row(23, User, "last"),
+        row(29, Assistant, ""),
     ];
     assert_eq!(
         chunk_messages(&messages),
@@ -51,7 +49,7 @@ fn each_nonempty_question_owns_the_following_answers_including_their_empty_rows(
 #[test]
 fn an_oversized_answer_splits_at_line_breaks_and_each_part_repeats_the_question() {
     let answer = "line\n".repeat(5000);
-    let messages = [(10, user("質問")), (11, assistant(&answer))];
+    let messages = [row(10, User, "質問"), row(11, Assistant, &answer)];
 
     assert_eq!(
         chunk_messages(&messages),
@@ -66,9 +64,9 @@ fn an_oversized_answer_splits_at_line_breaks_and_each_part_repeats_the_question(
 fn an_oversized_merged_answer_splits_at_the_paragraph_break_between_answers() {
     let half = "line\n".repeat(2000);
     let messages = [
-        (1, user("質問")),
-        (2, assistant(&half)),
-        (3, assistant(&half)),
+        row(1, User, "質問"),
+        row(2, Assistant, &half),
+        row(3, Assistant, &half),
     ];
 
     assert_eq!(
@@ -81,17 +79,17 @@ fn an_oversized_merged_answer_splits_at_the_paragraph_break_between_answers() {
 }
 
 #[test]
-fn a_split_keeps_every_character_with_and_without_the_question_prefix() {
+fn paragraph_splits_keep_utf8_text_with_and_without_a_question_prefix() {
     let first = "界".repeat(4000);
     let second = "末".repeat(2000);
     let text = format!("{first}\n\n{second}");
 
     assert_eq!(
-        chunk_messages(&[(1, user(&text))]),
+        chunk_messages(&[row(1, User, &text)]),
         [chunk(&format!("{first}\n\n"), 1, 1), chunk(&second, 1, 1)]
     );
     assert_eq!(
-        chunk_messages(&[(1, user("質問")), (2, assistant(&text))]),
+        chunk_messages(&[row(1, User, "質問"), row(2, Assistant, &text)]),
         [
             chunk(&format!("質問\n{first}\n\n"), 1, 2),
             chunk(&format!("質問\n{second}"), 1, 2),
@@ -100,32 +98,28 @@ fn a_split_keeps_every_character_with_and_without_the_question_prefix() {
 }
 
 #[test]
-fn a_question_too_long_to_repeat_is_chunked_apart_from_its_answer() {
-    let question = "a".repeat(15_998);
-    let messages = [(1, user(&question)), (2, assistant("こんにちは世界"))];
-
-    assert_eq!(
-        chunk_messages(&messages),
-        [chunk(&question, 1, 2), chunk("こんにちは世界", 1, 2)]
-    );
-}
-
-#[test]
-fn a_question_that_leaves_room_for_one_character_repeats_before_each_character() {
-    let question = "a".repeat(15_995);
-    let messages = [(1, user(&question)), (2, assistant("日本語のテキスト"))];
-
-    assert_eq!(
-        chunk_messages(&messages),
-        [
-            chunk(&format!("{question}\n日"), 1, 2),
-            chunk(&format!("{question}\n本"), 1, 2),
-            chunk(&format!("{question}\n語"), 1, 2),
-            chunk(&format!("{question}\nの"), 1, 2),
-            chunk(&format!("{question}\nテ"), 1, 2),
-            chunk(&format!("{question}\nキ"), 1, 2),
-            chunk(&format!("{question}\nス"), 1, 2),
-            chunk(&format!("{question}\nト"), 1, 2),
-        ]
-    );
+fn the_question_is_repeated_if_the_answer_fits_or_any_utf8_character_can_fit() {
+    for (question_bytes, answer, expected_parts) in [
+        (15_998, "こんにちは世界", None),
+        (15_998, "x", Some(vec!["x"])),
+        (
+            15_995,
+            "日本語のテキスト",
+            Some(vec!["日", "本", "語", "の", "テ", "キ", "ス", "ト"]),
+        ),
+        (15_995, "🦀🦀", Some(vec!["🦀", "🦀"])),
+    ] {
+        let question = "a".repeat(question_bytes);
+        let expected = match expected_parts {
+            Some(parts) => parts
+                .into_iter()
+                .map(|s| chunk(&format!("{question}\n{s}"), 1, 2))
+                .collect(),
+            None => vec![chunk(&question, 1, 2), chunk(answer, 1, 2)],
+        };
+        assert_eq!(
+            chunk_messages(&[row(1, User, &question), row(2, Assistant, answer)]),
+            expected
+        );
+    }
 }
