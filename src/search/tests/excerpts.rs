@@ -1,104 +1,75 @@
 use super::*;
 
 #[test]
-fn excerpt_follows_chunk_ownership_and_falls_back_on_ambiguity() {
+fn excerpt_prefers_a_unique_range_then_a_unique_legacy_match_then_a_snippet() {
     let (_dir, conn) = setup_test_db();
     let message = "authentication middleware configuration";
-    let body = "authentication middleware configuration — full answer";
-    for sid in [
-        "no-chunk",
-        "legacy",
-        "legacy-overlap",
-        "ranged",
-        "range-overlap",
+    let legacy = "authentication middleware configuration — legacy answer";
+    let snippet = "**authentication** **middlew**...";
+    let mut expected = Vec::new();
+    for (sid, ranges, legacy_matches, excerpt) in [
+        ("empty", 0, 0, snippet),
+        ("legacy", 0, 1, legacy),
+        ("legacy-overlap", 0, 2, snippet),
+        ("range-overlap", 2, 0, snippet),
+        ("range-overlap-legacy", 2, 1, legacy),
+        ("ranged", 1, 1, "ranged answer"),
+        ("unreadable-range", 1, 1, legacy),
     ] {
         insert_session(&conn, sid, "claude", "/proj", NOW_MS);
         let row = insert_message(&conn, sid, "user", message);
-        match sid {
-            "legacy" => {
-                insert_chunk(&conn, 1, sid, body);
-                insert_chunk(&conn, 2, sid, "unrelated chunk");
-            }
-            "legacy-overlap" => {
-                insert_chunk(&conn, 3, sid, body);
-                insert_chunk(&conn, 4, sid, body);
-            }
-            "ranged" => insert_chunk_over(&conn, 5, sid, body, row, row),
-            "range-overlap" => {
-                insert_chunk_over(&conn, 6, sid, body, row, row);
-                insert_chunk_over(&conn, 7, sid, body, row, row);
-            }
-            _ => {}
+        let id = 10 * row;
+        for i in 0..ranges {
+            insert_chunk_over(&conn, id + i, sid, "ranged answer", row, row);
         }
+        for i in 0..legacy_matches {
+            insert_chunk(&conn, id + ranges + i, sid, legacy);
+        }
+        if legacy_matches > 0 {
+            insert_chunk(&conn, id + ranges + legacy_matches, sid, "unrelated chunk");
+        }
+        if sid == "unreadable-range" {
+            conn.execute("UPDATE qa_chunks SET content = X'FF' WHERE id = ?", [id])
+                .unwrap();
+        }
+        expected.push((sid, excerpt, (sid == "ranged").then_some(id)));
     }
     let results = search(&conn, "authentication middleware", &at_now()).unwrap();
-    let snippet = "**authentication** **middlew**...";
-    assert_eq!(
-        found_by_session(&results),
-        [
-            ("legacy", body, None),
-            ("legacy-overlap", snippet, None),
-            ("no-chunk", snippet, None),
-            ("range-overlap", snippet, None),
-            ("ranged", body, Some(5)),
-        ]
-    );
+    assert_eq!(found_by_session(&results), expected);
 }
 
 #[test]
-fn the_excerpt_is_the_chunk_of_the_best_matching_message() {
+fn each_session_uses_its_best_matching_message_breaking_ties_by_earliest_row() {
     let (_dir, conn) = setup_test_db();
-    insert_user_session(
-        &conn,
-        "s1",
-        1709251200000,
-        "authentication alpha padded with many extra filler words here to lower its relevance",
-    );
-    insert_message(&conn, "s1", "user", "authentication beta");
-    insert_chunk(
-        &conn,
-        1,
-        "s1",
-        "authentication alpha padded with many extra filler words here to lower its relevance — ALPHA_CHUNK_BODY",
-    );
-    insert_chunk(&conn, 2, "s1", "authentication beta — BETA_CHUNK_BODY");
-
-    let results = search(&conn, "authentication", &SearchOptions::default()).unwrap();
-
-    assert_eq!(
-        found(&results),
-        [("s1", "authentication beta — BETA_CHUNK_BODY", None)]
-    );
-}
-
-#[test]
-fn the_excerpt_of_two_messages_that_match_equally_is_the_chunk_of_the_earlier_one() {
-    let (_dir, conn) = setup_test_db();
-    insert_session(&conn, "s1", "claude", "/proj", NOW_MS);
-    let first = insert_message(&conn, "s1", "user", "authentication alpha");
-    let second = insert_message(&conn, "s1", "user", "authentication gamma");
-    insert_chunk_over(
-        &conn,
-        1,
-        "s1",
-        "authentication alpha — ALPHA_CHUNK_BODY",
-        first,
-        first,
-    );
-    insert_chunk_over(
-        &conn,
-        2,
-        "s1",
-        "authentication gamma — GAMMA_CHUNK_BODY",
-        second,
-        second,
-    );
-
+    let sessions = ["ranged-a", "ranged-b", "legacy"];
+    for (offset, sid) in (0..).zip(sessions) {
+        insert_session(&conn, sid, "claude", "/proj", NOW_MS - offset * MS_PER_DAY);
+    }
+    let mut id = 0;
+    for text in [
+        "authentication padded with extra filler words to lower rank",
+        "authentication alpha",
+        "authentication gamma",
+    ] {
+        for sid in sessions {
+            id += 1;
+            let row = insert_message(&conn, sid, "user", text);
+            let body = format!("{text} — {sid}");
+            if sid == "legacy" {
+                insert_chunk(&conn, id, sid, &body);
+            } else {
+                insert_chunk_over(&conn, id, sid, &body, row, row);
+            }
+        }
+    }
     let results = search(&conn, "authentication", &at_now()).unwrap();
-
     assert_eq!(
         found(&results),
-        [("s1", "authentication alpha — ALPHA_CHUNK_BODY", Some(1))]
+        [
+            ("ranged-a", "authentication alpha — ranged-a", Some(4)),
+            ("ranged-b", "authentication alpha — ranged-b", Some(5)),
+            ("legacy", "authentication alpha — legacy", None),
+        ]
     );
 }
 
@@ -181,69 +152,6 @@ fn chunks_built_by_the_indexer_show_the_question_and_reply() {
             "define perihelion precisely\nthe closest orbital point — APSIS_REPLY_BODY",
             Some(1)
         )]
-    );
-}
-
-#[test]
-fn each_session_gets_its_own_best_chunk_when_several_sessions_match() {
-    let (_dir, conn) = setup_test_db();
-    insert_session(&conn, "s1", "claude", "/proj", NOW_MS);
-    insert_session(&conn, "s2", "claude", "/proj", NOW_MS - 365 * MS_PER_DAY);
-    let s1_low = insert_message(
-        &conn,
-        "s1",
-        "user",
-        "authentication one padded with filler words to lower rank",
-    );
-    let s2_low = insert_message(
-        &conn,
-        "s2",
-        "user",
-        "authentication two padded with filler words to lower rank",
-    );
-    let s1_best = insert_message(&conn, "s1", "user", "authentication s1 best");
-    let s2_best = insert_message(&conn, "s2", "user", "authentication s2 best");
-    insert_chunk_over(
-        &conn,
-        1,
-        "s1",
-        "authentication one padded with filler words to lower rank — S1_LOW",
-        s1_low,
-        s1_low,
-    );
-    insert_chunk_over(
-        &conn,
-        2,
-        "s2",
-        "authentication two padded with filler words to lower rank — S2_LOW",
-        s2_low,
-        s2_low,
-    );
-    insert_chunk_over(
-        &conn,
-        3,
-        "s1",
-        "authentication s1 best — S1_BEST",
-        s1_best,
-        s1_best,
-    );
-    insert_chunk_over(
-        &conn,
-        4,
-        "s2",
-        "authentication s2 best — S2_BEST",
-        s2_best,
-        s2_best,
-    );
-
-    let results = search(&conn, "authentication", &at_now()).unwrap();
-
-    assert_eq!(
-        found(&results),
-        [
-            ("s1", "authentication s1 best — S1_BEST", Some(3)),
-            ("s2", "authentication s2 best — S2_BEST", Some(4)),
-        ]
     );
 }
 
