@@ -702,13 +702,15 @@ fn failed_database_save_is_counted_without_claiming_a_commit() {
     assert_eq!(pending_count(&conn).unwrap(), 0);
 }
 
+const EIGHT_MIB: usize = 8 * 1024 * 1024;
+
 #[test]
 fn byte_bounded_pages_preserve_unicode_nuls_and_an_oversized_chunk() {
     let (_dir, mut conn) = setup_test_db();
     seed_session(&conn, "s1");
-    seed_chunk(&conn, 1, &"c".repeat(PENDING_PAGE_BYTES + 1));
-    seed_chunk(&conn, 2, &"b".repeat(PENDING_PAGE_BYTES / 2));
-    seed_chunk(&conn, 3, &"a".repeat(PENDING_PAGE_BYTES / 2 - 3));
+    seed_chunk(&conn, 1, &"c".repeat(EIGHT_MIB + 1));
+    seed_chunk(&conn, 2, &"b".repeat(EIGHT_MIB / 2));
+    seed_chunk(&conn, 3, &"a".repeat(EIGHT_MIB / 2 - 3));
     seed_chunk(&conn, 4, "é\0x");
     let observer = Observer::default();
     let pages = Mutex::new(Vec::new());
@@ -757,7 +759,7 @@ fn later_pages_reject_replaced_and_deleted_generations_without_loading_new_bodie
             writer
                 .execute("DELETE FROM qa_chunks WHERE id IN (1025, 1026, 1027)", [])
                 .unwrap();
-            seed_chunk(&writer, 1026, &"x".repeat(PENDING_PAGE_BYTES + 1));
+            seed_chunk(&writer, 1026, &"x".repeat(EIGHT_MIB + 1));
             seed_chunk(&writer, 1027, "input 1027");
             seed_chunk(&writer, 1028, "new input");
             seed_chunk_vector(

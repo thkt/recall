@@ -8,7 +8,7 @@ use backfill::{backfill_rowid_ranges, backfill_session_files};
 #[cfg(test)]
 pub(crate) use chunks::index_chunks;
 #[cfg(test)]
-use chunks::{CREATE_CHUNK_MESSAGE_ROWS, READ_CHUNK_BATCH, STAGE_CHUNK_MESSAGES, chunk_batch_len};
+use chunks::{CREATE_CHUNK_MESSAGE_ROWS, READ_CHUNK_BATCH, STAGE_CHUNK_MESSAGES};
 use chunks::{index_chunks_observed, reconcile_chunks};
 pub use diagnostics::FileParseDiagnostics;
 use diagnostics::{

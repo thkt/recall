@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::result::Result as StdResult;
 
+use crate::batch::split_batch;
 use crate::db::{delete_chunk_vectors, is_contiguous_range};
 use crate::embedding::{ChunkedEmbedding, Embed, EmbedError};
 use anyhow::{Result, ensure};
@@ -18,12 +19,11 @@ pub(crate) struct EmbedResult {
 
 const EMBED_BATCH_SIZE: usize = 128;
 const PENDING_PAGE_CHUNKS: usize = 1024;
-const PENDING_PAGE_BYTES: usize = 8 * 1024 * 1024;
 
 struct PendingIdentity {
     id: i64,
     generation: i64,
-    bytes: usize,
+    bytes: i64,
 }
 
 struct PendingChunk {
@@ -195,7 +195,7 @@ fn pending_snapshot(conn: &Connection) -> Result<Vec<PendingIdentity>> {
         pending.push(PendingIdentity {
             id: row.get(0)?,
             generation: row.get(1)?,
-            bytes: row.get::<_, u32>(2)? as usize,
+            bytes: i64::from(row.get::<_, u32>(2)?),
         });
         Ok(())
     })?;
@@ -254,24 +254,16 @@ pub(crate) fn embed_pending_observed(
         first_save_error: None,
     };
     let mut unattempted = pending.len();
-    let mut offset = 0;
+    let mut remaining = pending.as_slice();
     let mut pages = 0;
     let mut peak_bytes = 0;
     let mut peak_chunks = 0;
-    while offset < pending.len() {
+    while !remaining.is_empty() {
         let extraction = observer.stage("pending_extraction");
-        let mut end = offset;
-        let mut bytes = 0;
-        while end < pending.len() && end - offset < PENDING_PAGE_CHUNKS {
-            let next = pending[end].bytes;
-            if end > offset && next > PENDING_PAGE_BYTES.saturating_sub(bytes) {
-                break;
-            }
-            bytes += next;
-            end += 1;
-        }
-        let chunks = load_page(run.conn, &pending[offset..end])?;
-        let disappeared = end - offset - chunks.len();
+        let (page, rest) = split_batch(remaining, PENDING_PAGE_CHUNKS, |chunk| chunk.bytes);
+        remaining = rest;
+        let chunks = load_page(run.conn, page)?;
+        let disappeared = page.len() - chunks.len();
         observer.increment("chunks_stale", disappeared);
         unattempted -= disappeared;
         observer.count("chunks_unattempted", unattempted);
@@ -292,7 +284,6 @@ pub(crate) fn embed_pending_observed(
             }
             observer.embedding_progress();
         }
-        offset = end;
         if chunks.is_empty() {
             observer.embedding_progress();
         }

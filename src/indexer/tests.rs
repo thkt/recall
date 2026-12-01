@@ -1625,40 +1625,6 @@ fn chunk_pass_with_pending_sessions_reports_its_stage_lines_and_counts_and_store
     );
 }
 
-#[test]
-fn chunk_batches_limit_session_count_and_source_bytes() {
-    let one_byte = ("s".to_owned(), None, 1);
-    let four_mib = ("s".to_owned(), None, 4_194_304);
-    let over_eight_mib = ("s".to_owned(), None, 8_388_609);
-    let no_bytes = ("s".to_owned(), None, 0);
-
-    assert_eq!(
-        chunk_batch_len(&vec![one_byte.clone(); 65]),
-        64,
-        "a body batch holds at most 64 sessions"
-    );
-    assert_eq!(
-        chunk_batch_len(&[four_mib.clone(), four_mib, one_byte.clone()]),
-        2,
-        "exactly 8 MiB fits in one batch"
-    );
-    assert_eq!(
-        chunk_batch_len(&[one_byte, over_eight_mib.clone()]),
-        1,
-        "an oversized session is not added to a batch"
-    );
-    assert_eq!(
-        chunk_batch_len(&[over_eight_mib, no_bytes.clone()]),
-        1,
-        "an oversized session is read alone"
-    );
-    assert_eq!(
-        chunk_batch_len(&[no_bytes]),
-        1,
-        "a session without text still forms a batch"
-    );
-}
-
 fn query_i64(conn: &Connection, sql: &str) -> i64 {
     conn.query_row(sql, [], |r| r.get(0)).unwrap()
 }
@@ -1670,6 +1636,21 @@ fn query_plan(conn: &Connection, sql: &str, params: &[&str]) -> Vec<String> {
         .unwrap()
         .map(Result::unwrap)
         .collect()
+}
+
+#[test]
+fn chunk_batches_count_utf8_source_bytes() {
+    let (_dir, mut conn) = setup_test_db();
+    let body = "é".repeat(2_097_152);
+    for (id, text) in [("a", body.as_str()), ("b", &body), ("c", "x")] {
+        seed_session(&conn, id);
+        conn.execute(
+            "INSERT INTO messages (session_id, role, text) VALUES (?1, 'system', ?2)",
+            [id, text],
+        )
+        .unwrap();
+    }
+    assert_eq!(index_chunks(&mut conn).unwrap().message_batches, 2);
 }
 
 #[test]

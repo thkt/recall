@@ -7,6 +7,7 @@ use tracing::{debug, info};
 
 use super::ReuseStats;
 use super::chunk_state::{self, chunks_pending};
+use crate::batch::split_batch;
 use crate::chunker;
 use crate::db::ChunkRemoval;
 use crate::index_observer::Observer;
@@ -23,7 +24,6 @@ pub(crate) struct ChunkStats {
 }
 
 const CHUNK_BATCH_SESSIONS: usize = 64;
-const CHUNK_BATCH_BYTES: i64 = 8 * 1024 * 1024;
 
 pub(super) const CREATE_CHUNK_MESSAGE_ROWS: &str = "CREATE TEMP TABLE chunk_message_rows (
          session_id TEXT NOT NULL,
@@ -44,19 +44,6 @@ pub(super) const READ_CHUNK_BATCH: &str = "SELECT r.session_id, m.rowid, m.role,
      ORDER BY r.session_id, r.message_rowid";
 
 type PendingChunkSession = (String, Option<i64>, i64);
-
-pub(super) fn chunk_batch_len(sessions: &[PendingChunkSession]) -> usize {
-    let mut bytes = 0_i64;
-    let mut count = 0;
-    for (_, _, size) in sessions.iter().take(CHUNK_BATCH_SESSIONS) {
-        if count > 0 && size.saturating_add(bytes) > CHUNK_BATCH_BYTES {
-            break;
-        }
-        bytes = bytes.saturating_add(*size);
-        count += 1;
-    }
-    count
-}
 
 #[cfg(test)]
 pub(crate) fn index_chunks(conn: &mut Connection) -> Result<ChunkStats> {
@@ -101,7 +88,7 @@ pub(super) fn index_chunks_observed(
     };
     let mut remaining = sessions.as_slice();
     while !remaining.is_empty() {
-        let (batch, rest) = remaining.split_at(chunk_batch_len(remaining));
+        let (batch, rest) = split_batch(remaining, CHUNK_BATCH_SESSIONS, |session| session.2);
         let mut messages = read_chunk_batch(&tx, batch, &mut stats)?;
         stats.message_batches += 1;
         for (session_id, timestamp, _) in batch {
