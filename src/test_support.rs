@@ -2,7 +2,6 @@
 pub(crate) mod counts;
 
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
 use std::sync::Arc;
 
 use rusqlite::Connection;
@@ -11,7 +10,6 @@ use crate::commands::open_or_create_db;
 use crate::commands::search::SearchArgs;
 use crate::embedding::Embed;
 use crate::envelope::{CommandOutput, render_json_success};
-use crate::error::error_envelope;
 use crate::model::DegradedReason;
 use crate::{db, embedder};
 
@@ -65,11 +63,6 @@ pub(crate) fn search_command(query: &str) -> SearchArgs {
 
 pub(crate) fn printed_envelope(out: &CommandOutput) -> serde_json::Value {
     serde_json::from_str(&render_json_success(out)).unwrap()
-}
-
-pub(crate) fn reported(err: &anyhow::Error) -> (ExitCode, String) {
-    let report = error_envelope(err);
-    (report.exit_code(), report.json())
 }
 
 pub(crate) fn assert_healthy_chunk_result(out: &CommandOutput) {

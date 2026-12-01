@@ -147,7 +147,7 @@ fn preview_refuses_missing_or_unsupported_schema_without_changing_db_or_wal() {
                 assert_eq!(err.to_string(), Refusal::Unsupported.error().to_string());
             } else {
                 assert!(
-                    matches!(err.downcast_ref(), Some(RecallError::DatabaseRead(message))
+                    matches!(err.downcast_ref(), Some(RecallError::DataError(message))
                     if ["classify --dry-run","recall rebuild","no such"].iter().all(|s| message.contains(s)))
                 );
             }

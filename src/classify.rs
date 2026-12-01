@@ -135,7 +135,7 @@ fn read_classify_rows(conn: &Connection, all: bool, dry_run: bool) -> Result<Vec
          WHERE ?1 OR s.session_type IS NULL ORDER BY s.session_id",
     ).map_err(|error| {
         if dry_run {
-            anyhow::Error::from(RecallError::DatabaseRead(format!(
+            anyhow::Error::from(RecallError::DataError(format!(
                 "cannot read database structure for classify --dry-run: {error}; \
                  run `recall rebuild` to restore the required schema, then retry"
             )))
