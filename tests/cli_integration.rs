@@ -284,16 +284,18 @@ fn seed_indexed_session(dir: &Path) {
     );
 }
 
-const S1_MATCH: &str = concat!(
-    "Found 1 sessions:\n",
-    "\n",
-    "[1] 2026-03-01 | s1 | proj [claude]\n",
-    "    /proj\n",
-    "    ID: s1\n",
-    "    > hello world recall\n",
-    "    inspect: recall show s1 --chunk 1 --window 3\n",
-    "\n",
-);
+fn hello_matches(sessions: &[u8]) -> String {
+    use std::fmt::Write;
+
+    let mut text = format!("Found {} sessions:\n\n", sessions.len());
+    for (position, id) in sessions.iter().enumerate() {
+        write!(text,
+            "[{}] 2026-03-01 | s{id} | proj [claude]\n    /proj\n    ID: s{id}\n    > hello world recall\n    inspect: recall show s{id} --chunk {id} --window 3\n\n",
+            position + 1
+        ).unwrap();
+    }
+    text
+}
 
 fn s1_match() -> serde_json::Value {
     serde_json::json!({
@@ -409,7 +411,7 @@ fn read_commands_keep_their_data_and_report_only_stale_snapshots() {
             (
                 &["search", "hello"],
                 serde_json::json!({"results": [s1_match()]}),
-                S1_MATCH,
+                &hello_matches(&[1]),
                 Some(MODEL_NOT_INSTALLED_NOTE),
                 MODEL_NOT_INSTALLED_STDERR,
             ),
@@ -678,34 +680,6 @@ fn doctor_without_an_index_says_to_run_recall_index() {
     assert_eq!(listing(dir.path()), Vec::<String>::new());
 }
 
-const S2_MATCH: &str = concat!(
-    "Found 1 sessions:\n",
-    "\n",
-    "[1] 2026-03-01 | s2 | proj [claude]\n",
-    "    /proj\n",
-    "    ID: s2\n",
-    "    > hello world recall\n",
-    "    inspect: recall show s2 --chunk 2 --window 3\n",
-    "\n",
-);
-
-const BOTH_SEEDED_SESSIONS: &str = concat!(
-    "Found 2 sessions:\n",
-    "\n",
-    "[1] 2026-03-01 | s1 | proj [claude]\n",
-    "    /proj\n",
-    "    ID: s1\n",
-    "    > hello world recall\n",
-    "    inspect: recall show s1 --chunk 1 --window 3\n",
-    "\n",
-    "[2] 2026-03-01 | s2 | proj [claude]\n",
-    "    /proj\n",
-    "    ID: s2\n",
-    "    > hello world recall\n",
-    "    inspect: recall show s2 --chunk 2 --window 3\n",
-    "\n",
-);
-
 const EXCLUDE_CURRENT_HAS_NO_EFFECT_STDERR: &str = concat!(
     "warning: --exclude-current has no effect: CLAUDE_CODE_SESSION_ID is not set\n",
     model_not_installed!(),
@@ -717,36 +691,36 @@ fn current_session_flags_choose_the_results_and_diagnostics() {
     let dir = TempDir::new().unwrap();
     let msg = r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"hello world recall"},"timestamp":"2026-03-01T00:00:00Z"}"#;
     index_claude_sessions(dir.path(), &[("s1", &[msg]), ("s2", &[msg])]);
-    for (flag, current, stdout, stderr) in [
-        (None, Some("s1"), S2_MATCH, MODEL_NOT_INSTALLED_STDERR),
+    for (flag, current, sessions, stderr) in [
+        (None, Some("s1"), &[2][..], MODEL_NOT_INSTALLED_STDERR),
         (
             Some("--exclude-current"),
             Some("s1"),
-            S2_MATCH,
+            &[2][..],
             MODEL_NOT_INSTALLED_STDERR,
         ),
         (
             Some("--include-current"),
             Some("s1"),
-            BOTH_SEEDED_SESSIONS,
+            &[1, 2],
             MODEL_NOT_INSTALLED_STDERR,
         ),
         (
             Some("--only-current"),
             Some("s1"),
-            S1_MATCH,
+            &[1],
             MODEL_NOT_INSTALLED_STDERR,
         ),
         (
             Some("--exclude-current"),
             None,
-            BOTH_SEEDED_SESSIONS,
+            &[1, 2],
             EXCLUDE_CURRENT_HAS_NO_EFFECT_STDERR,
         ),
         (
             Some("--exclude-current"),
             Some("  "),
-            BOTH_SEEDED_SESSIONS,
+            &[1, 2],
             EXCLUDE_CURRENT_HAS_NO_EFFECT_STDERR,
         ),
     ] {
@@ -755,7 +729,7 @@ fn current_session_flags_choose_the_results_and_diagnostics() {
         if let Some(id) = current {
             cmd.env("CLAUDE_CODE_SESSION_ID", id);
         }
-        assert_text(&mut cmd, 0, stdout, stderr);
+        assert_text(&mut cmd, 0, &hello_matches(sessions), stderr);
     }
 }
 
@@ -921,6 +895,15 @@ fn search_reports_automated_matches_in_the_cli_envelope() {
             MODEL_NOT_INSTALLED_STDERR,
         );
     }
+    assert_text(
+        recall(dir.path()).args(["search", "authentication", "--limit", "1"]),
+        0,
+        concat!(
+            "Found 1 sessions:\n\n[1] 2026-03-01 | human | proj [claude]\n    /proj\n    ID: human\n",
+            "    > authentication notes\n    inspect: recall show human --chunk 3 --window 3\n\n"
+        ),
+        &format!("{MODEL_NOT_INSTALLED_STDERR}note: {AUTOMATED_EXCLUDED_NOTE}\n"),
+    );
 }
 
 #[cfg(unix)]
@@ -936,7 +919,7 @@ fn read_only_index_allows_previews_until_its_wal_contains_data() {
         assert_text(
             recall(path).args(["search", "hello"]),
             0,
-            S1_MATCH,
+            &hello_matches(&[1]),
             MODEL_NOT_INSTALLED_STDERR,
         );
         assert_text(recall(path).arg("status"), 0, STATUS_OF_ONE_SESSION, "");
@@ -1210,15 +1193,7 @@ fn status_of_a_stale_snapshot_built_for_another_model_lists_the_snapshot_note_be
 }
 
 #[test]
-fn text_search_and_status_print_the_notes_they_add_on_stderr() {
-    let automated = TempDir::new().unwrap();
-    index_claude_sessions(
-        automated.path(),
-        &[
-            ("auto", &[AUTOMATED_OPENER, AUTOMATED_AUTH_TURN]),
-            ("human", &[HUMAN_AUTH]),
-        ],
-    );
+fn text_search_and_status_report_an_index_built_for_another_model() {
     let other_model = TempDir::new().unwrap();
     seed_indexed_session(other_model.path());
     rusqlite::Connection::open(other_model.path().join("recall.db"))
@@ -1228,43 +1203,12 @@ fn text_search_and_status_print_the_notes_they_add_on_stderr() {
             [],
         )
         .unwrap();
-    let unknown_source = TempDir::new().unwrap();
-    index_claude_sessions(
-        unknown_source.path(),
-        &[
-            (
-                "valid",
-                &[&user_line("authentication notes", "2026-03-01T00:00:00Z")],
-            ),
-            (
-                "weird",
-                &[&user_line("authentication notes", "2026-03-01T00:00:00Z")],
-            ),
-        ],
-    );
-    mark_source_unknown(unknown_source.path(), "weird");
-
     let identity_note = "note: semantic search unavailable: index embedding identity mismatch; use a separate --db-path for this model or select the matching --model-manifest; results are text-only\n";
 
     assert_text(
-        recall(automated.path()).args(["search", "authentication"]),
-        0,
-        concat!(
-            "Found 1 sessions:\n",
-            "\n",
-            "[1] 2026-03-01 | human | proj [claude]\n",
-            "    /proj\n",
-            "    ID: human\n",
-            "    > authentication notes\n",
-            "    inspect: recall show human --chunk 3 --window 3\n",
-            "\n",
-        ),
-        &format!("{MODEL_NOT_INSTALLED_STDERR}note: {AUTOMATED_EXCLUDED_NOTE}\n"),
-    );
-    assert_text(
         recall(other_model.path()).args(["search", "hello"]),
         0,
-        S1_MATCH,
+        &hello_matches(&[1]),
         identity_note,
     );
     assert_text(
@@ -1272,12 +1216,6 @@ fn text_search_and_status_print_the_notes_they_add_on_stderr() {
         0,
         STATUS_OF_ONE_SESSION,
         identity_note,
-    );
-    let (_, _, stderr) =
-        outcome(recall(unknown_source.path()).args(["search", "authentication", "--limit", "1"]));
-    assert!(
-        stderr.ends_with(&format!("\nnote: {INCOMPLETE_RESULTS_NOTE}\n")),
-        "{stderr}"
     );
 }
 
@@ -1677,7 +1615,7 @@ fn empty_claude_config_dir_keeps_indexed_sessions_when_cwd_has_a_projects_dir() 
     };
     let found_the_session = (
         Some(0),
-        S1_MATCH.to_owned(),
+        hello_matches(&[1]),
         MODEL_NOT_INSTALLED_STDERR.to_owned(),
     );
 
@@ -1760,96 +1698,51 @@ fn recall_search_with_a_not_query_returns_only_the_sessions_without_the_excluded
 
 const INCOMPLETE_RESULTS_NOTE: &str = "results may be incomplete: some matched sessions that could have ranked in these results were excluded because their index rows were unreadable or carry an unrecognized source; for unreadable rows, run `recall index` to rebuild";
 
-fn result_ids(envelope: &serde_json::Value) -> Vec<&str> {
-    envelope["data"]["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|result| result["session_id"].as_str().unwrap())
-        .collect()
-}
-
 fn user_line(text: &str, timestamp: &str) -> String {
     format!(
         r#"{{"type":"user","cwd":"/proj","message":{{"role":"user","content":"{text}"}},"timestamp":"{timestamp}"}}"#
     )
 }
 
-fn mark_source_unknown(dir: &Path, session_id: &str) {
-    let changed = rusqlite::Connection::open(dir.join("recall.db"))
-        .unwrap()
-        .execute(
-            "UPDATE sessions SET source = 'gemini' WHERE session_id = ?1",
-            [session_id],
-        )
-        .unwrap();
-    assert_eq!(changed, 1, "session {session_id} should exist in the index");
-}
-
 #[test]
 fn search_with_limit_one_prints_the_first_result_of_the_default_limit() {
     let dir = TempDir::new().unwrap();
-    let text_with_equal_raw_ranks = "authentication notes";
-    let a1 = user_line(text_with_equal_raw_ranks, "2026-01-01T00:00:00Z");
-    let a2 = user_line(text_with_equal_raw_ranks, "2026-01-02T00:00:00Z");
-    let a3 = user_line(text_with_equal_raw_ranks, "2026-01-03T00:00:00Z");
-    let a4 = user_line(text_with_equal_raw_ranks, "2026-01-04T00:00:00Z");
-    let a5 = user_line(text_with_equal_raw_ranks, "2026-01-05T00:00:00Z");
-    let future_date_with_the_largest_recency_boost = "2999-01-01T00:00:00Z";
-    let newest = user_line(
-        text_with_equal_raw_ranks,
-        future_date_with_the_largest_recency_boost,
-    );
+    let older = user_line("authentication notes", "1970-01-01T00:00:00Z");
+    let newest = user_line("authentication notes", "2999-01-01T00:00:00Z");
     index_claude_sessions(
         dir.path(),
         &[
-            ("a1", &[&a1]),
-            ("a2", &[&a2]),
-            ("a3", &[&a3]),
-            ("a4", &[&a4]),
-            ("a5", &[&a5]),
+            ("a1", &[&older]),
+            ("a2", &[&older]),
+            ("a3", &[&older]),
+            ("a4", &[&older]),
+            ("a5", &[&older]),
             ("z-newest", &[&newest]),
         ],
     );
 
-    let (code, default_limit, stderr) =
-        json_outcome(recall(dir.path()).args(["search", "authentication", "--json"]));
-
-    assert_eq!(
-        (
-            code,
-            result_ids(&default_limit)[0],
-            result_ids(&default_limit).len(),
-            &default_limit["notes"],
-            stderr
-        ),
-        (
-            Some(0),
-            "z-newest",
-            6,
-            &serde_json::json!([MODEL_NOT_INSTALLED_NOTE]),
-            MODEL_NOT_INSTALLED_STDERR.to_owned()
-        ),
-        "only the recency blend ranks z-newest first; it sorts last by id, so a cut before the blend drops it"
-    );
-    assert_json(
-        recall(dir.path()).args(["search", "authentication", "--limit", "1", "--json"]),
-        &serde_json::json!({
-            "data": {"results": [{
-                "chunk": 6,
-                "excerpt": "authentication notes",
-                "inspect": "recall show z-newest --chunk 6 --window 3",
-                "project": "/proj",
-                "session_id": "z-newest",
-                "slug": "z-newest",
-                "source": "claude",
-                "timestamp": 32_472_144_000_000_i64,
-            }]},
-            "degraded": true,
-            "notes": [MODEL_NOT_INSTALLED_NOTE],
-        }),
-        MODEL_NOT_INSTALLED_STDERR,
-    );
+    let ranked = [
+        ("z-newest", 6, 32_472_144_000_000_i64),
+        ("a1", 1, 0),
+        ("a2", 2, 0),
+        ("a3", 3, 0),
+        ("a4", 4, 0),
+        ("a5", 5, 0),
+    ]
+    .map(|(id, chunk, timestamp)| {
+        let mut result = authentication_match(id, chunk, "authentication notes");
+        result["timestamp"] = timestamp.into();
+        result
+    });
+    for (limit, results) in [(&[][..], &ranked[..]), (&["--limit", "1"], &ranked[..1])] {
+        assert_json(
+            recall(dir.path())
+                .args(["search", "authentication", "--json"])
+                .args(limit),
+            &serde_json::json!({"data": {"results": results}, "degraded": true, "notes": [MODEL_NOT_INSTALLED_NOTE]}),
+            MODEL_NOT_INSTALLED_STDERR,
+        );
+    }
 }
 
 #[test]
@@ -1868,25 +1761,49 @@ fn search_reports_incomplete_results_only_when_the_unknown_source_can_rank() {
             dir.path(),
             &[("valid", &[&line(valid)]), ("weird", &[&line(weird)])],
         );
-        mark_source_unknown(dir.path(), "weird");
-        let (code, envelope, _) = json_outcome(recall(dir.path()).args([
-            "search",
-            "authentication",
-            "--limit",
-            "1",
-            "--json",
-        ]));
+        assert_eq!(
+            rusqlite::Connection::open(dir.path().join("recall.db"))
+                .unwrap()
+                .execute(
+                    "UPDATE sessions SET source = 'gemini' WHERE session_id = 'weird'",
+                    []
+                )
+                .unwrap(),
+            1
+        );
+        let mut command = recall(dir.path());
+        command.args(["search", "authentication", "--limit", "1"]);
         let mut notes = vec![MODEL_NOT_INSTALLED_NOTE];
+        let mut warnings = MODEL_NOT_INSTALLED_STDERR.to_owned();
         if incomplete {
             notes.push(INCOMPLETE_RESULTS_NOTE);
+            warnings.push_str(&format!("note: {INCOMPLETE_RESULTS_NOTE}\n"));
         }
+        let text = format!(
+            "Found 1 sessions:\n\n[1] 2026-03-01 | valid | proj [claude]\n    /proj\n    ID: valid\n    > {valid}\n    inspect: recall show valid --chunk 1 --window 3\n\n"
+        );
+        // The unknown-source trace can race the loader's missing-model message.
+        let without_trace = |stderr: &str| {
+            let trace = stderr
+                .split_inclusive('\n')
+                .find(|line| line.contains("matching sessions skipped"))
+                .unwrap();
+            stderr.replacen(trace, "", 1)
+        };
+        let (code, stdout, stderr) = outcome(&mut command);
+        assert_eq!(
+            (code, stdout, without_trace(&stderr)),
+            (Some(0), text, warnings)
+        );
+        if incomplete {
+            assert!(stderr.ends_with(&format!("note: {INCOMPLETE_RESULTS_NOTE}\n")));
+        }
+        let (code, envelope, stderr) = json_outcome(command.arg("--json"));
         assert_eq!(code, Some(0));
         assert_eq!(
             envelope,
-            serde_json::json!({
-                "data": {"results": [authentication_match("valid", 1, valid)]},
-                "degraded": true, "notes": notes
-            })
+            serde_json::json!({"data": {"results": [authentication_match("valid", 1, valid)]}, "degraded": true, "notes": notes})
         );
+        assert_eq!(without_trace(&stderr), MODEL_NOT_INSTALLED_STDERR);
     }
 }

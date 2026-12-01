@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -39,41 +39,15 @@ fn search_authentication_in(
     sql: &str,
     load: impl FnOnce() -> EmbedderLoad + Send,
 ) -> CommandOutput {
-    let dir = tempfile::TempDir::new().unwrap();
-    let path = dir.path().join("recall.db");
-    open_or_create_db(&path)
-        .unwrap()
-        .execute_batch(sql)
-        .unwrap();
+    let (_dir, path) = command_index(|conn| conn.execute_batch(sql).unwrap());
     run_search_with(search_command("authentication"), &Some(path), load).unwrap()
 }
 
-fn index_with_one_message(dir: &Path, text: &str) -> PathBuf {
-    let db_path = dir.join("recall.db");
-    let conn = open_or_create_db(&db_path).unwrap();
-    db::seed_session(&conn, "s1");
-    conn.execute(
-        "INSERT INTO messages (session_id, role, text) VALUES ('s1', 'user', ?1)",
-        [text],
-    )
-    .unwrap();
-    db_path
-}
-
-fn assert_text_fallback(reason: DegradedReason, note: &str) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = index_with_one_message(dir.path(), "authentication flow");
-    let out = run_search_with(search_command("authentication"), &Some(path), || {
-        Err(reason)
+fn authentication_index() -> (tempfile::TempDir, PathBuf) {
+    command_index(|conn| {
+        db::seed_session(conn, "s1");
+        conn.execute_batch("INSERT INTO messages (session_id, role, text) VALUES ('s1', 'user', 'authentication flow')").unwrap();
     })
-    .unwrap();
-    assert_eq!(out.markdown, AUTHENTICATION_FLOW_MATCH_MARKDOWN);
-    assert_envelope(
-        &out,
-        &expected_s1("**authentication** flow", None, "recall show s1"),
-        true,
-        &[note],
-    );
 }
 
 #[test]
@@ -95,19 +69,44 @@ fn excluding_an_automated_match_adds_a_note_and_keeps_search_healthy() {
 }
 
 #[test]
-fn search_without_the_model_installed_returns_text_matches_and_says_how_to_download_it() {
-    assert_text_fallback(
-        DegradedReason::NotInstalled,
-        "semantic search unavailable: embedding model not installed; run `recall model download` to enable semantic search",
+fn an_index_without_vectors_reports_text_matches_and_the_model_load_reason() {
+    let (_dir, path) = authentication_index();
+    let missing = "semantic search unavailable: embedding model not installed; run `recall model download` to enable semantic search";
+    let unavailable =
+        "semantic search unavailable: embedding model unavailable; results from text search only";
+    let path = Some(path);
+    let hit = (
+        expected_s1("**authentication** flow", None, "recall show s1"),
+        AUTHENTICATION_FLOW_MATCH_MARKDOWN,
     );
-}
-
-#[test]
-fn search_whose_model_fails_to_load_returns_text_matches_with_an_unavailable_note() {
-    assert_text_fallback(
-        DegradedReason::ProbeFailed,
-        "semantic search unavailable: embedding model unavailable; results from text search only",
-    );
+    let empty = (serde_json::json!([]), "No matching sessions found.");
+    for (query, loaded, (results, text), notes) in [
+        (
+            "authentication",
+            Err(DegradedReason::NotInstalled),
+            &hit,
+            &[missing][..],
+        ),
+        (
+            "authentication",
+            Err(DegradedReason::ProbeFailed),
+            &hit,
+            &[unavailable],
+        ),
+        ("authentication", runtime_failing_loader(), &hit, &[]),
+        ("kubernetes", mock_loader(), &empty, &[]),
+        (
+            "   ",
+            Err(DegradedReason::ProbeFailed),
+            &empty,
+            &[unavailable],
+        ),
+    ] {
+        let out = run_search_with(search_command(query), &path, || loaded).unwrap();
+        assert_eq!(out.markdown, *text);
+        assert_envelope(&out, results, !notes.is_empty(), notes);
+        assert_eq!(render_text_notes(&out), "");
+    }
 }
 
 #[test]
@@ -173,17 +172,6 @@ fn search_lists_tied_matches_in_session_id_order_with_date_slug_project_id_excer
         false,
         &[],
     );
-}
-
-#[test]
-fn search_that_matches_no_session_prints_no_matching_sessions_found() {
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = index_with_one_message(db_dir.path(), "authentication flow");
-
-    let out = run_search_with(search_command("kubernetes"), &Some(db_path), mock_loader).unwrap();
-
-    assert_eq!(out.markdown, "No matching sessions found.");
-    assert_envelope(&out, &serde_json::json!([]), false, &[]);
 }
 
 #[test]
@@ -493,55 +481,11 @@ fn search_starts_the_text_search_before_the_model_finishes_loading_and_returns_h
 }
 
 #[test]
-fn search_whose_model_fails_to_load_and_whose_query_has_no_searchable_term_returns_no_results_with_an_unavailable_note()
- {
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = index_with_one_message(db_dir.path(), "authentication flow");
-
-    let out = run_search_with(search_command("   "), &Some(db_path), || {
-        Err(DegradedReason::ProbeFailed)
-    })
-    .unwrap();
-
-    assert_eq!(out.markdown, "No matching sessions found.");
-    assert_envelope(
-        &out,
-        &serde_json::json!([]),
-        true,
-        &[
-            "semantic search unavailable: embedding model unavailable; results from text search only",
-        ],
-    );
-}
-
-#[test]
 #[should_panic(expected = "model load panicked while the text search ran")]
 fn search_whose_model_load_panics_passes_the_original_panic_message_to_the_caller() {
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = index_with_one_message(db_dir.path(), "authentication flow");
+    let (_dir, db_path) = authentication_index();
 
     let _ = run_search_with(search_command("authentication"), &Some(db_path), || {
         panic!("model load panicked while the text search ran")
     });
-}
-
-#[test]
-fn search_on_an_index_without_chunk_embeddings_returns_text_matches_without_embedding_the_query() {
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = index_with_one_message(db_dir.path(), "authentication flow");
-
-    let out = run_search_with(
-        search_command("authentication"),
-        &Some(db_path),
-        runtime_failing_loader,
-    )
-    .unwrap();
-
-    assert_eq!(out.markdown, AUTHENTICATION_FLOW_MATCH_MARKDOWN);
-    assert_envelope(
-        &out,
-        &expected_s1("**authentication** flow", None, "recall show s1"),
-        false,
-        &[],
-    );
 }

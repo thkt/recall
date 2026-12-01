@@ -129,17 +129,18 @@ fn hybrid_search(conn: &Connection, query: &str) -> SearchOutcome {
     search_with_embedder(conn, query, &at_now(), Some(&MockEmbedder::new())).unwrap()
 }
 
-fn hybrid_search_ids(
+fn authentication_at_limit(
     conn: &Connection,
-    embedder: &MockEmbedder,
-    opts: &SearchOptions,
-) -> Vec<String> {
-    search_with_embedder(conn, "authentication", opts, Some(embedder))
-        .unwrap()
-        .results
-        .into_iter()
-        .map(|r| r.session.session_id)
-        .collect()
+    model: Option<&dyn Embed>,
+    limit: usize,
+) -> SearchOutcome {
+    search_with_embedder(
+        conn,
+        "authentication",
+        &SearchOptions { limit, ..at_now() },
+        model,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -271,7 +272,7 @@ fn sessions_found_equally_by_the_vector_search_are_listed_in_session_id_order() 
     }
 
     assert_eq!(
-        hybrid_search_ids(&conn, &MockEmbedder::new(), &at_now()),
+        ids(&hybrid_search(&conn, "authentication").results),
         ["a", "m", "q", "z"]
     );
 }
@@ -302,7 +303,7 @@ fn a_text_match_and_a_vector_match_that_fuse_equally_are_listed_in_session_id_or
     }
 
     assert_eq!(
-        hybrid_search_ids(&conn, &MockEmbedder::new(), &at_now()),
+        ids(&hybrid_search(&conn, "authentication").results),
         ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]
     );
 }
@@ -318,7 +319,7 @@ fn sessions_that_match_the_text_equally_are_ordered_by_the_vector_search() {
     insert_chunk(&conn, 2, "b", "authentication");
 
     assert_eq!(
-        hybrid_search_ids(&conn, &MockEmbedder::new(), &at_now()),
+        ids(&hybrid_search(&conn, "authentication").results),
         ["b", "a"]
     );
 }
@@ -337,7 +338,7 @@ fn sessions_found_equally_by_the_vector_search_are_ordered_by_the_text_search() 
     insert_chunk(&conn, 2, "b", "authentication");
 
     assert_eq!(
-        hybrid_search_ids(&conn, &MockEmbedder::new(), &at_now()),
+        ids(&hybrid_search(&conn, "authentication").results),
         ["b", "a"]
     );
 }
@@ -353,96 +354,63 @@ fn three_equal_text_matches_share_the_middle_rank_and_follow_the_first_vector_ma
     insert_chunk(&conn, 1, "z", "authentication");
 
     assert_eq!(
-        hybrid_search_ids(&conn, &MockEmbedder::new(), &at_now()),
+        ids(&hybrid_search(&conn, "authentication").results),
         ["z", "a", "b", "c"]
     );
 }
 
-#[test]
-fn a_limit_of_one_returns_the_newest_of_sessions_whose_text_matches_equally() {
-    let (_dir, conn) = setup_test_db();
-    for (days_ago, sid) in [(4, "a"), (3, "b"), (2, "c"), (1, "d"), (0, "e")] {
-        insert_session(
-            &conn,
-            sid,
-            "claude",
-            "/proj",
-            NOW_MS - days_ago * MS_PER_DAY,
+fn assert_ranked_prefixes(conn: &Connection, model: Option<&dyn Embed>, first: &str, count: usize) {
+    let all = authentication_at_limit(conn, model, 10);
+    let expected = ids(&all.results);
+    assert_eq!(
+        (expected.first().copied(), expected.len()),
+        (Some(first), count)
+    );
+    for limit in 0..=count + 1 {
+        let limited = authentication_at_limit(conn, model, limit);
+        assert_eq!(
+            ids(&limited.results),
+            expected[..limit.min(count)],
+            "limit {limit}"
         );
-        insert_message(&conn, sid, "user", "authentication flow");
     }
-
-    let results = search(
-        &conn,
-        "authentication",
-        &SearchOptions {
-            limit: 1,
-            ..at_now()
-        },
-    )
-    .unwrap();
-
-    assert_eq!(ids(&results), ["e"]);
 }
 
 #[test]
-fn results_for_a_smaller_limit_are_the_first_results_of_a_larger_limit() {
+fn equal_text_hits_are_limited_after_recency_orders_them() {
+    let (_dir, conn) = setup_test_db();
+    for (days_ago, sid) in [(4, "a"), (3, "b"), (2, "c"), (1, "d"), (0, "e")] {
+        insert_user_session(
+            &conn,
+            sid,
+            NOW_MS - days_ago * MS_PER_DAY,
+            "authentication flow",
+        );
+    }
+    assert_ranked_prefixes(&conn, None, "e", 5);
+}
+
+#[test]
+fn keyword_and_fused_rankings_return_their_full_order_at_every_limit() {
     let (_dir, conn) = setup_test_db();
     let year_ago = NOW_MS - 365 * MS_PER_DAY;
-    for sid in ["old-a", "old-b", "old-c", "old-d"] {
+    for sid in ["old-a", "old-b", "old-c"] {
         insert_user_session(&conn, sid, year_ago, "authentication notes");
     }
     insert_user_session(&conn, "new", NOW_MS, "authentication notes kept");
-    let at_limit = |limit| {
-        let results = search(
-            &conn,
-            "authentication",
-            &SearchOptions { limit, ..at_now() },
-        )
-        .unwrap();
-        ids(&results)
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
+    insert_user_session(&conn, "vec-old", year_ago, "unrelated weather topic");
+    insert_chunk(&conn, 1, "vec-old", "authentication");
+    assert_ranked_prefixes(&conn, Some(&MockEmbedder::new()), "new", 5);
 
-    assert_eq!(at_limit(1), ["new"]);
+    insert_user_session(&conn, "old-d", year_ago, "authentication notes");
+    assert_ranked_prefixes(&conn, None, "new", 5);
     insert_user_session(
         &conn,
         "mid",
         NOW_MS - 60 * MS_PER_DAY,
         "authentication notes kept here",
     );
-    let full = at_limit(10);
-
-    assert_eq!(full.len(), 6);
-    for limit in 1..full.len() {
-        assert_eq!(at_limit(limit), full[..limit], "limit {limit}");
-    }
-}
-
-#[test]
-fn an_unknown_source_session_ranked_first_does_not_leave_a_limit_of_one_empty() {
-    let (_dir, conn) = setup_test_db();
-    for sid in ["u1", "u2", "u3"] {
-        insert_session(&conn, sid, "mystery_source_v99", "/proj", NOW_MS);
-        insert_message(&conn, sid, "user", "authentication");
-    }
-    insert_user_session(&conn, "valid", NOW_MS, "authentication flow discussion");
-
-    let outcome = search_with_embedder(
-        &conn,
-        "authentication",
-        &SearchOptions {
-            limit: 1,
-            ..at_now()
-        },
-        None,
-    )
-    .unwrap();
-
-    assert_eq!(ids(&outcome.results), ["valid"]);
-    assert!(outcome.results_incomplete);
+    assert_ranked_prefixes(&conn, None, "new", 6);
 }
 
 #[test]
@@ -486,16 +454,6 @@ fn recency_lifts_a_new_session_over_a_somewhat_better_older_match_in_hybrid_sear
     );
 }
 
-fn hybrid_search_at_limit(conn: &Connection, limit: usize) -> SearchOutcome {
-    search_with_embedder(
-        conn,
-        "authentication",
-        &SearchOptions { limit, ..at_now() },
-        Some(&MockEmbedder::new()),
-    )
-    .unwrap()
-}
-
 #[test]
 fn hybrid_search_with_a_limit_of_one_returns_a_new_session_ranked_fourth_by_vector() {
     let (_dir, conn) = setup_test_db();
@@ -508,35 +466,7 @@ fn hybrid_search_with_a_limit_of_one_returns_a_new_session_ranked_fourth_by_vect
     insert_user_session(&conn, "new", NOW_MS, "unrelated weather topic");
     insert_chunk(&conn, 4, "new", "authentication flow discussion");
 
-    let outcome = hybrid_search_at_limit(&conn, 1);
-
-    assert_eq!(ids(&outcome.results), ["new"]);
-}
-
-#[test]
-fn hybrid_search_with_a_limit_of_one_returns_the_first_result_of_a_limit_of_ten() {
-    let (_dir, conn) = setup_test_db();
-    let year_ago = NOW_MS - 365 * MS_PER_DAY;
-    for sid in ["old-a", "old-b", "old-c"] {
-        insert_user_session(&conn, sid, year_ago, "authentication notes");
-    }
-    insert_user_session(&conn, "new", NOW_MS, "authentication notes kept");
-    insert_user_session(&conn, "vec-old", year_ago, "unrelated weather topic");
-    insert_chunk(&conn, 1, "vec-old", "authentication");
-    let at_limit = |limit| {
-        ids(&hybrid_search_at_limit(&conn, limit).results)
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
-
-    let full = at_limit(10);
-
-    assert_eq!(full[0], "new");
-    assert_eq!(full.len(), 5);
-    for limit in 1..full.len() {
-        assert_eq!(at_limit(limit), full[..limit], "limit {limit}");
-    }
+    assert_ranked_prefixes(&conn, Some(&MockEmbedder::new()), "new", 4);
 }
 
 fn write_two_claude_logs(claude_dir: &Path) {
@@ -761,74 +691,68 @@ fn unreadable_sources_leave_text_and_hybrid_results_incomplete() {
     }
 }
 
-#[test]
-fn a_skipped_session_tied_at_the_cut_marks_both_rankings_incomplete() {
-    let (_dir, conn) = setup_test_db();
-    for (chunk, id, source) in [(1, "known", "claude"), (2, "unknown", "other")] {
-        insert_session(&conn, id, source, "/proj", NOW_MS);
-        insert_message(&conn, id, "user", "authentication");
-        insert_chunk(&conn, chunk, id, "authentication");
-    }
-    let model = MockEmbedder::new();
-    let opts = SearchOptions {
-        limit: 1,
-        ..at_now()
-    };
-    for embedder in [None, Some(&model as &dyn Embed)] {
-        let out = search_with_embedder(&conn, "authentication", &opts, embedder).unwrap();
-        assert_eq!(ids(&out.results), ["known"]);
-        assert!(out.results_incomplete);
-        assert!(!out.vec_degraded);
-    }
+fn assert_skipped_at_cutoff(conn: &Connection, model: Option<&dyn Embed>, incomplete: bool) {
+    let out = authentication_at_limit(conn, model, 1);
+    assert_eq!(ids(&out.results), ["valid"]);
+    assert_eq!(out.results_incomplete, incomplete);
+    assert!(!out.vec_degraded);
 }
 
 #[test]
-fn an_unknown_source_session_too_old_to_reach_the_results_leaves_them_complete() {
-    let (_dir, conn) = setup_test_db();
+fn skipped_text_hits_fill_no_slots_and_warn_only_if_they_could_reach_the_cutoff() {
     let year_ago = NOW_MS - 365 * MS_PER_DAY;
-    insert_user_session(&conn, "valid", year_ago, "authentication notes");
-    insert_session(&conn, "weird", "gemini", "/proj", year_ago);
-    insert_message(&conn, "weird", "user", "authentication notes kept");
-
-    let outcome = search_with_embedder(
-        &conn,
-        "authentication",
-        &SearchOptions {
-            limit: 1,
-            ..at_now()
-        },
-        None,
-    )
-    .unwrap();
-
-    assert_eq!(ids(&outcome.results), ["valid"]);
-    assert!(!outcome.results_incomplete);
+    for (known, skipped, timestamp, copies, incomplete) in [
+        (
+            "authentication flow discussion",
+            "authentication",
+            NOW_MS,
+            3,
+            true,
+        ),
+        (
+            "authentication notes",
+            "authentication notes kept",
+            year_ago,
+            1,
+            false,
+        ),
+    ] {
+        let (_dir, conn) = setup_test_db();
+        insert_user_session(&conn, "valid", timestamp, known);
+        for i in 0..copies {
+            let sid = format!("unknown-{i}");
+            insert_session(&conn, &sid, "unknown", "/proj", timestamp);
+            insert_message(&conn, &sid, "user", skipped);
+        }
+        if copies > 1 {
+            insert_session(&conn, "weak", "unknown", "/proj", timestamp);
+            insert_message(
+                &conn,
+                "weak",
+                "user",
+                "authentication notes kept for a much later project",
+            );
+        }
+        assert_skipped_at_cutoff(&conn, None, incomplete);
+    }
 }
 
 #[test]
-fn a_skipped_weak_text_match_leaves_both_rankings_complete() {
-    let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "valid", NOW_MS, "authentication");
-    insert_session(&conn, "weird", "gemini", "/proj", NOW_MS);
-    insert_message(
-        &conn,
-        "weird",
-        "user",
-        "authentication retry logic for the session refresh path in the gateway service",
-    );
-    let model = MockEmbedder::new();
-    let opts = SearchOptions {
-        limit: 1,
-        ..at_now()
-    };
-    for embedder in [None, Some(&model as &dyn Embed)] {
-        if embedder.is_some() {
-            insert_chunk(&conn, 1, "valid", "authentication");
+fn a_tied_skipped_hit_warns_but_a_weaker_hit_leaves_keyword_and_fused_results_complete() {
+    let query = "authentication";
+    let weak = "authentication retry logic for the session refresh path in the gateway service";
+    for (skipped, tied) in [(query, true), (weak, false)] {
+        let (_dir, conn) = setup_test_db();
+        insert_user_session(&conn, "valid", NOW_MS, query);
+        insert_session(&conn, "unknown", "unknown", "/proj", NOW_MS);
+        insert_message(&conn, "unknown", "user", skipped);
+        assert_skipped_at_cutoff(&conn, None, tied);
+
+        insert_chunk(&conn, 1, "valid", query);
+        if tied {
+            insert_chunk(&conn, 2, "unknown", query);
         }
-        let out = search_with_embedder(&conn, "authentication", &opts, embedder).unwrap();
-        assert_eq!(ids(&out.results), ["valid"]);
-        assert!(!out.results_incomplete);
-        assert!(!out.vec_degraded);
+        assert_skipped_at_cutoff(&conn, Some(&MockEmbedder::new()), tied);
     }
 }
 
@@ -917,40 +841,15 @@ fn a_session_with_unreadable_metadata_that_matches_best_is_skipped_and_flags_inc
 }
 
 #[test]
-fn an_unknown_source_vector_match_does_not_take_the_limit_slot() {
-    let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "s_valid", NOW_MS, "authentication flow discussion");
-    insert_session(&conn, "s_unknown", "mystery_source_v99", "/proj", NOW_MS);
-    insert_message(&conn, "s_unknown", "user", "unrelated topic");
-    insert_chunk(&conn, 1, "s_unknown", "authentication");
-
-    let outcome = search_with_embedder(
-        &conn,
-        "authentication",
-        &SearchOptions {
-            limit: 1,
-            ..at_now()
-        },
-        Some(&MockEmbedder::new()),
-    )
-    .unwrap();
-
-    assert_eq!(ids(&outcome.results), ["s_valid"]);
-    assert!(outcome.results_incomplete);
-}
-
-#[test]
-fn an_unknown_source_vector_match_too_old_to_reach_the_results_leaves_them_complete() {
-    let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "valid", NOW_MS, "authentication flow discussion");
-    insert_session(&conn, "old", "gemini", "/proj", NOW_MS - 365 * MS_PER_DAY);
-    insert_message(&conn, "old", "user", "unrelated topic");
-    insert_chunk(&conn, 1, "old", "authentication");
-
-    let outcome = hybrid_search_at_limit(&conn, 1);
-
-    assert_eq!(ids(&outcome.results), ["valid"]);
-    assert!(!outcome.results_incomplete);
+fn a_vector_only_hit_with_unknown_source_uses_its_stored_timestamp_at_the_cutoff() {
+    for (timestamp, incomplete) in [(NOW_MS, true), (NOW_MS - 365 * MS_PER_DAY, false)] {
+        let (_dir, conn) = setup_test_db();
+        insert_user_session(&conn, "valid", NOW_MS, "authentication flow discussion");
+        insert_session(&conn, "unknown", "unknown", "/proj", timestamp);
+        insert_message(&conn, "unknown", "user", "unrelated topic");
+        insert_chunk(&conn, 1, "unknown", "authentication");
+        assert_skipped_at_cutoff(&conn, Some(&MockEmbedder::new()), incomplete);
+    }
 }
 
 #[test]

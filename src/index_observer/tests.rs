@@ -220,52 +220,42 @@ fn slow_loader_is_announced_before_work_and_run_counts_distinguish_changes() {
         let db_file = db.as_ref().unwrap().clone();
         let observer = Observer::with_reporter(move |line| {
             output.borrow_mut().push(line.to_owned());
-            if line.contains(": committed (") {
-                let (reader, _) = open_db_readonly(&db_file).unwrap();
-                let count = |sql| {
-                    reader
-                        .query_row(sql, [], |row| row.get::<_, i64>(0))
-                        .unwrap()
-                };
-                if line.contains("fts_transaction:") {
-                    checked_by_reporter.borrow_mut().push("fts_transaction");
-                    assert_eq!(
-                        count("SELECT count(*) FROM messages"),
-                        if run == 2 { 2 } else { 1 },
-                        "FTS must be visible to another reader when saved is announced"
-                    );
-                } else if line.contains("chunking:") {
-                    checked_by_reporter.borrow_mut().push("chunking");
-                    assert_eq!(
-                        count("SELECT count(*) FROM sessions WHERE chunks_indexed = 2"),
-                        1
-                    );
-                    assert!(count("SELECT count(*) FROM qa_chunks") > 0);
-                } else if line.contains("embedding_db_save:") {
-                    checked_by_reporter.borrow_mut().push("embedding_db_save");
-                    assert!(
-                        count("SELECT count(*) FROM vec_chunks") > 0,
-                        "vectors must be visible before save notification"
-                    );
-                }
-            }
+            let Some((stage, _)) = line
+                .strip_prefix("index: ")
+                .and_then(|text| text.split_once(": committed ("))
+            else {
+                return;
+            };
+            let (query, expected) = match stage {
+                "fts_transaction" => (
+                    "SELECT count(*) FROM messages",
+                    if run == 2 { 2 } else { 1 },
+                ),
+                "chunking" => (
+                    "SELECT (SELECT count(*) FROM sessions WHERE chunks_indexed = 2) = 1
+                                 AND EXISTS (SELECT 1 FROM qa_chunks)",
+                    1,
+                ),
+                "embedding_db_save" => ("SELECT EXISTS (SELECT 1 FROM vec_chunks)", 1),
+                _ => return,
+            };
+            let (reader, _) = open_db_readonly(&db_file).unwrap();
+            let visible = reader
+                .query_row(query, [], |row| row.get::<_, i64>(0))
+                .unwrap();
+            assert_eq!(
+                visible, expected,
+                "another connection must see {stage} committed"
+            );
+            checked_by_reporter.borrow_mut().push(stage.to_owned());
         });
         let outcome = index_and_report_observed(
             &db,
             &opts,
             || {
-                assert!(
-                    lines
-                        .borrow()
-                        .iter()
-                        .any(|line| line.contains("model_load_probe: started"))
-                );
-                assert!(
-                    !lines
-                        .borrow()
-                        .iter()
-                        .any(|line| line.contains("enumeration: started"))
-                );
+                let started = |stage: &str| lines.borrow().iter().any(|line| line.contains(stage));
+                assert!(started("model_load_probe: started"));
+                assert!(!started("enumeration: started"));
                 thread::sleep(Duration::from_millis(20));
                 Ok(Arc::new(MockEmbedder::new()))
             },

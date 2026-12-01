@@ -43,8 +43,10 @@ impl Observer {
         self.counts.borrow_mut().insert(key, value);
     }
 
-    pub(crate) fn increment(&self, key: &'static str, amount: usize) {
-        *self.counts.borrow_mut().entry(key).or_default() += amount;
+    pub(crate) fn update_count(&self, key: &'static str, update: impl FnOnce(usize) -> usize) {
+        let mut counts = self.counts.borrow_mut();
+        let value = counts.entry(key).or_default();
+        *value = update(*value);
     }
 
     pub(crate) fn add_seconds(&self, key: &'static str, seconds: f64) {
@@ -75,19 +77,27 @@ impl Observer {
         self.count("chunks_stale", 0);
         self.count("chunks_save_failed", 0);
         self.count("chunks_unattempted", pending);
-        self.count("chunks_remaining_snapshot", pending);
         self.embedding_progress();
+    }
+
+    fn observed_counts(&self) -> serde_json::Value {
+        let counts = self.counts.borrow();
+        let mut observed = serde_json::json!(*counts);
+        if let Some(total) = counts.get("chunks_pending_snapshot") {
+            observed["chunks_remaining_snapshot"] = (total - counts["chunks_saved"]).into();
+        }
+        observed
     }
 
     pub(crate) fn embedding_progress(&self) {
         self.emit(&format!(
             "index: embedding counts: {}",
-            serde_json::json!(*self.counts.borrow())
+            self.observed_counts()
         ));
     }
 
     pub(crate) fn snapshot(&self) -> serde_json::Value {
-        serde_json::json!({ "seconds": *self.seconds.borrow(), "counts": *self.counts.borrow() })
+        serde_json::json!({ "seconds": *self.seconds.borrow(), "counts": self.observed_counts() })
     }
 }
 

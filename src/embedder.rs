@@ -62,8 +62,9 @@ struct BatchEmbedder<'a> {
 impl BatchEmbedder<'_> {
     fn infer(&mut self, batch: &[PendingChunk]) -> StdResult<Vec<ChunkedEmbedding>, EmbedError> {
         let texts: Vec<&str> = batch.iter().map(|chunk| chunk.content.as_str()).collect();
-        self.observer.increment("inference_batches", 1);
-        self.observer.increment("inference_chunks", batch.len());
+        self.observer.update_count("inference_batches", |n| n + 1);
+        self.observer
+            .update_count("inference_chunks", |n| n + batch.len());
         let inference = self.observer.stage("inference");
         let result = self.embedder.embed_documents_batch(&texts, self.options);
         inference.finish(if result.is_ok() {
@@ -100,19 +101,15 @@ impl BatchEmbedder<'_> {
         let saved = match save_embeddings(self.conn, batch, embeddings) {
             Ok(saved) => saved,
             Err(error) => {
-                observer.increment("chunks_save_failed", batch.len());
+                observer.update_count("chunks_save_failed", |n| n + batch.len());
                 self.first_save_error.get_or_insert(error);
                 save.finish("failed; batch rolled back");
                 return;
             }
         };
-        observer.increment("chunks_stale", batch.len() - saved);
+        observer.update_count("chunks_stale", |n| n + (batch.len() - saved));
         self.result.embedded += saved;
         observer.count("chunks_saved", self.result.embedded);
-        observer.count(
-            "chunks_remaining_snapshot",
-            self.total - self.result.embedded,
-        );
         save.finish(if saved == 0 {
             "no current results to save"
         } else {
@@ -253,31 +250,23 @@ pub(crate) fn embed_pending_observed(
         result: EmbedResult::default(),
         first_save_error: None,
     };
-    let mut unattempted = pending.len();
     let mut remaining = pending.as_slice();
-    let mut pages = 0;
-    let mut peak_bytes = 0;
-    let mut peak_chunks = 0;
     while !remaining.is_empty() {
         let extraction = observer.stage("pending_extraction");
         let (page, rest) = split_batch(remaining, PENDING_PAGE_CHUNKS, |chunk| chunk.bytes);
         remaining = rest;
         let chunks = load_page(run.conn, page)?;
         let disappeared = page.len() - chunks.len();
-        observer.increment("chunks_stale", disappeared);
-        unattempted -= disappeared;
-        observer.count("chunks_unattempted", unattempted);
-        peak_bytes = peak_bytes.max(chunks.iter().map(|chunk| chunk.content.len()).sum());
-        peak_chunks = peak_chunks.max(chunks.len());
-        pages += 1;
-        observer.count("pending_body_bytes_peak", peak_bytes);
-        observer.count("pending_page_chunks_peak", peak_chunks);
-        observer.count("pending_pages", pages);
+        observer.update_count("chunks_stale", |n| n + disappeared);
+        observer.count("chunks_unattempted", remaining.len() + chunks.len());
+        let bytes = chunks.iter().map(|chunk| chunk.content.len()).sum();
+        observer.update_count("pending_body_bytes_peak", |peak| peak.max(bytes));
+        observer.update_count("pending_page_chunks_peak", |peak| peak.max(chunks.len()));
+        observer.update_count("pending_pages", |n| n + 1);
         extraction.finish("page loaded");
         for batch in chunks.chunks(EMBED_BATCH_SIZE) {
             let inferred = run.infer(batch);
-            unattempted -= batch.len();
-            observer.count("chunks_unattempted", unattempted);
+            observer.update_count("chunks_unattempted", |n| n - batch.len());
             match inferred {
                 Ok(embeddings) => run.save(batch, &embeddings),
                 Err(_) => run.retry_halves(batch),
