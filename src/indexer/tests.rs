@@ -9,7 +9,8 @@ use std::time::{Duration, SystemTime};
 use super::*;
 use crate::classify::reclassify_sessions;
 use crate::db::{
-    collect_strings, open_db, seed_chunk_vector, seed_session, seed_session_file, setup_test_db,
+    collect_strings, open_db, seed_chunk, seed_chunk_vector, seed_session, seed_session_file,
+    setup_test_db,
 };
 use crate::embedder::{EmbedOptions, MockEmbedder, embed_pending, embed_pending_observed};
 use crate::embedding::EMBEDDING_DIMS;
@@ -957,11 +958,7 @@ fn seed_message(conn: &Connection, role: &str, text: &str) -> i64 {
 }
 
 fn seed_legacy_chunk(conn: &Connection, id: i64, content: &str) {
-    conn.execute(
-        "INSERT INTO qa_chunks (id, session_id, content, timestamp) VALUES (?1, 's1', ?2, 0)",
-        rusqlite::params![id, content],
-    )
-    .unwrap();
+    seed_chunk(conn, id, content);
     let embedding = MockEmbedder::deterministic_vector(content);
     seed_chunk_vector(conn, id, 0, &embedding);
 }
@@ -977,11 +974,13 @@ fn legacy_ranges_are_backfilled_only_when_every_stored_chunk_matches_in_order() 
     ] {
         let (_dir, mut conn) = setup_test_db();
         seed_session(&conn, "s1");
-        let first = seed_message(&conn, "user", "first");
-        seed_message(&conn, "system", "unrecognized role");
-        let question = seed_message(&conn, "user", "q");
-        seed_message(&conn, "assistant", "a");
-        let last = seed_message(&conn, "assistant", "b");
+        conn.execute_batch(
+            "INSERT INTO messages(rowid, session_id, role, text) VALUES
+            (10, 's1', 'user', 'first'), (20, 's1', 'system', 'unrecognized role'),
+            (30, 's1', 'user', 'q'), (40, 's1', 'assistant', 'a'),
+            (45, 'other', 'user', 'interleaved'), (50, 's1', 'assistant', 'b')",
+        )
+        .unwrap();
         for (id, content) in (1..).zip(&stored) {
             seed_legacy_chunk(&conn, id, content);
         }
@@ -993,9 +992,9 @@ fn legacy_ranges_are_backfilled_only_when_every_stored_chunk_matches_in_order() 
             "SELECT json_array(src_rowid_lo, src_rowid_hi) FROM qa_chunks ORDER BY id",
         );
         let expected = if matches {
-            vec![format!("[{first},{first}]"), format!("[{question},{last}]")]
+            vec!["[10,10]", "[30,50]"]
         } else {
-            vec!["[null,null]".to_owned(); stored.len()]
+            vec!["[null,null]"; stored.len()]
         };
         assert_eq!(ranges, expected, "{stored:?}");
         assert_eq!(vector_rows_with_ids_and_generations(&conn), vectors);
@@ -1011,6 +1010,14 @@ fn invalid_legacy_columns_abort_without_marking_sessions_or_backfilling_ranges()
         ),
         ("timestamp", "UPDATE sessions SET timestamp = x'ff'"),
         ("content", "UPDATE qa_chunks SET content = x'ff'"),
+        (
+            "content",
+            "INSERT INTO sessions(session_id, source, file_path) VALUES ('s2', 'claude', '/second');
+             INSERT INTO messages(session_id, role, text) VALUES ('s2', 'user', 'next'), ('s2', 'user', 'expected');
+             INSERT INTO qa_chunks(session_id, content) VALUES ('s2', 'next'), ('s2', 'wrong'), ('s2', x'ff');
+             CREATE TRIGGER early_update BEFORE UPDATE OF src_rowid_lo ON qa_chunks WHEN OLD.session_id='s2'
+             BEGIN SELECT RAISE(ABORT, 'updated before decoding every stored chunk'); END;",
+        ),
         ("file_path", "UPDATE sessions SET file_path = x'ff'"),
     ] {
         let (_dir, mut conn) = setup_test_db();
@@ -1023,7 +1030,7 @@ fn invalid_legacy_columns_abort_without_marking_sessions_or_backfilling_ranges()
             )
         };
         if column == "text" {
-            conn.execute(corrupt, []).unwrap();
+            conn.execute_batch(corrupt).unwrap();
             assert!(
                 rejected(index_chunks(&mut conn).err()),
                 "unknown role with unreadable text"
@@ -1032,7 +1039,7 @@ fn invalid_legacy_columns_abort_without_marking_sessions_or_backfilling_ranges()
         }
         seed_legacy_chunk(&conn, 1, "question");
         if column != "text" {
-            conn.execute(corrupt, []).unwrap();
+            conn.execute_batch(corrupt).unwrap();
         }
         let result = if column == "file_path" {
             backfill_session_files(&mut conn, iter::empty(), |_, _| {
@@ -1042,17 +1049,9 @@ fn invalid_legacy_columns_abort_without_marking_sessions_or_backfilling_ranges()
             backfill_rowid_ranges(&mut conn)
         };
         assert!(rejected(result.err()), "{column}");
-        assert_eq!(
-            query_i64(
-                &conn,
-                "SELECT src_rowid_lo IS NULL AND src_rowid_hi IS NULL FROM qa_chunks"
-            ),
-            1
-        );
-        assert_eq!(
-            query_i64(&conn, "SELECT files_scanned IS NULL FROM sessions"),
-            1
-        );
+        let changed_chunks = "SELECT count(*) FROM qa_chunks WHERE src_rowid_lo IS NOT NULL OR src_rowid_hi IS NOT NULL";
+        let marked_sessions = "SELECT count(*) FROM sessions WHERE files_scanned IS NOT NULL";
+        assert_eq!((query_i64(&conn, changed_chunks), query_i64(&conn, marked_sessions)), (0, 0));
     }
 }
 

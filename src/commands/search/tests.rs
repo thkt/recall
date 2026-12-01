@@ -5,8 +5,8 @@ use std::time::Duration;
 use crate::commands::open_or_create_db;
 use crate::output::render_text_notes;
 use crate::test_support::{
-    assert_healthy_chunk_result, bare_empty_db, command_index, mock_loader, printed_envelope,
-    search_command, seed_healthy_index, vec_chunk_count,
+    bare_empty_db, command_index, mock_loader, printed_envelope, search_command,
+    seed_healthy_index, vec_chunk_count,
 };
 use crate::{db, embedder};
 
@@ -346,83 +346,55 @@ fn a_skipped_session_degrades_search_only_if_it_could_reach_the_cutoff() {
 }
 
 #[test]
-fn search_shows_a_vector_only_match_with_its_closest_chunk_and_a_chunk_inspect_line() {
-    let (_dir, db_path) = command_index(|conn| {
-        conn.execute_batch(
+fn text_search_starts_before_model_loading_finishes_and_shows_vector_only_matches() {
+    let id = "0f9e8d7c-6b5a-4321-fedc-ba9876543210";
+    let (_dir, path) = command_index(|conn| {
+        conn.execute(
             "INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime)
-                 VALUES ('0f9e8d7c-6b5a-4321-fedc-ba9876543210', 'claude', '/f', '/proj', 'garden-notes', 1709251200000, 0.0);
-             INSERT INTO messages (session_id, role, text)
-                 VALUES ('0f9e8d7c-6b5a-4321-fedc-ba9876543210', 'user', 'gardening and weather notes');
-             INSERT INTO qa_chunks (id, session_id, content, timestamp)
-                 VALUES (7, '0f9e8d7c-6b5a-4321-fedc-ba9876543210', 'authentication', 1709251200000);",
+             VALUES (?1, 'claude', '/f', '/proj', 'garden-notes', 1709251200000, 0.0)",
+            [id],
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO qa_chunks (id, session_id, content, timestamp) VALUES (7, ?1, 'authentication', 1709251200000)", [id],
+        ).unwrap();
         let embedding = embedder::MockEmbedder::deterministic_vector("authentication");
         conn.execute(
-            "INSERT INTO vec_chunks (embedding, chunk_id, sub_idx) VALUES (vec_int8(?1), 7, 0)",
+            "INSERT INTO vec_chunks (embedding,chunk_id,sub_idx) VALUES (vec_int8(?1),7,0)",
             [embedder::quantize_int8(&embedding)],
         )
         .unwrap();
     });
-
-    let out = run_search_with(
-        search_command("authentication"),
-        &Some(db_path),
-        mock_loader,
-    )
-    .unwrap();
-
-    assert_eq!(
-        out.markdown,
-        concat!(
-            "Found 1 sessions:\n",
-            "\n",
-            "[1] 2024-03-01 | garden-notes | proj [claude]\n",
-            "    /proj\n",
-            "    ID: 0f9e8d7c-6b5a-4321-fedc-ba9876543210\n",
-            "    > authentication\n",
-            "    inspect: recall show 0f9e8d7c-6b5a-4321-fedc-ba9876543210 --chunk 7 --window 3\n",
-            "\n",
+    let markdown = format!(
+        "Found 1 sessions:\n\n[1] 2024-03-01 | garden-notes | proj [claude]\n    /proj\n    ID: {id}\n    > authentication\n    inspect: recall show {id} --chunk 7 --window 3\n\n"
+    );
+    let rows = serde_json::json!([{
+        "chunk": 7, "excerpt": "authentication", "inspect": format!("recall show {id} --chunk 7 --window 3"),
+        "project": "/proj", "session_id": id, "slug": "garden-notes", "source": "claude",
+        "timestamp": 1709251200000_i64,
+    }]);
+    for has_unrelated_message in [false, true] {
+        if has_unrelated_message {
+            db::open_existing_db(&path).unwrap().execute(
+                "INSERT INTO messages (session_id,role,text) VALUES (?1,'user','gardening and weather notes')", [id],
+            ).unwrap();
+        }
+        let (started, wait) = mpsc::channel();
+        let out = run_search_observing_keyword_search(
+            search_command("authentication"),
+            &Some(path.clone()),
+            move || match wait.recv_timeout(Duration::from_secs(10)) {
+                Ok(()) => mock_loader(),
+                Err(_) => Err(DegradedReason::ProbeFailed),
+            },
+            || {
+                let _ = started.send(());
+            },
         )
-    );
-    assert_envelope(
-        &out,
-        &serde_json::json!([{
-            "chunk": 7,
-            "excerpt": "authentication",
-            "inspect": "recall show 0f9e8d7c-6b5a-4321-fedc-ba9876543210 --chunk 7 --window 3",
-            "project": "/proj",
-            "session_id": "0f9e8d7c-6b5a-4321-fedc-ba9876543210",
-            "slug": "garden-notes",
-            "source": "claude",
-            "timestamp": 1709251200000_i64,
-        }]),
-        false,
-        &[],
-    );
-}
-
-#[test]
-fn search_starts_the_text_search_before_the_model_finishes_loading_and_returns_hybrid_results() {
-    let (_dir, db_path) = command_index(seed_healthy_index);
-    let (keyword_search_started, keyword_search_start) = mpsc::channel();
-
-    let out = run_search_observing_keyword_search(
-        search_command("healthy chunk"),
-        &Some(db_path),
-        move || match keyword_search_start.recv_timeout(Duration::from_secs(10)) {
-            Ok(()) => Ok(Arc::new(embedder::MockEmbedder::new()) as Arc<dyn Embed>),
-            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
-                Err(DegradedReason::ProbeFailed)
-            }
-        },
-        move || {
-            let _ = keyword_search_started.send(());
-        },
-    )
-    .unwrap();
-
-    assert_healthy_chunk_result(&out);
+        .unwrap();
+        assert_eq!(out.markdown, markdown);
+        assert_envelope(&out, &rows, false, &[]);
+    }
 }
 
 #[test]

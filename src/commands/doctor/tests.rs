@@ -57,7 +57,7 @@ impl FakeHost {
     ) -> CommandOutput {
         let root = path.parent().unwrap();
         self.serve(root, &root.join("probe"), |host| {
-            run_doctor_in(false, fix, &Some(path.to_path_buf()), host, recover)
+            run_doctor(false, fix, &Some(path.to_path_buf()), host, recover)
         })
         .unwrap()
     }
@@ -322,7 +322,7 @@ fn verbose_doctor_of_a_healthy_index_prints_the_database_path() {
 
     let out = FakeHost::healthy()
         .serve(db_dir.path(), &db_dir.path().join("probe"), |host| {
-            run_doctor_in(true, false, &Some(db_path.clone()), host, no_recover)
+            run_doctor(true, false, &Some(db_path.clone()), host, no_recover)
         })
         .unwrap();
 

@@ -58,6 +58,11 @@ fn windowed_show_uses_session_neighbors_and_marks_the_inclusive_chunk_range() {
              (4, 'a', 'past end', 100, 101), (5, 'a', 'reversed', 11, 5);",
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO qa_chunks (id, session_id, content) VALUES (6, 'a', ?1)",
+            [&over],
+        )
+        .unwrap();
     });
     let path = Some(path);
     let multi = [(5, false), (7, true), (9, true), (11, false)];
@@ -93,6 +98,9 @@ fn windowed_show_uses_session_neighbors_and_marks_the_inclusive_chunk_range() {
             "chunk {chunk}"
         );
     }
+    let legacy = run_show("a", false, Some(6), 0, &path).unwrap();
+    assert_eq!(legacy.data["content"], clipped);
+    assert!(legacy.markdown.contains(&format!("\n{clipped}\n\n")));
     let full = run_show("a", false, None, DEFAULT_WINDOW, &path).unwrap();
     let full_text = format!("{exact}界");
     assert_eq!(full.data["messages"][3]["text"], full_text);

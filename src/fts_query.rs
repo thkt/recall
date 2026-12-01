@@ -229,17 +229,15 @@ pub(crate) fn keyword_query<'q>(
 }
 
 fn prepare_match_query(conn: &Connection, query: &str) -> Result<Option<String>, SanitizeError> {
-    let segmented = segment_script_boundaries(query);
-    let keeps_a_trigram_anchor = segmented
-        .split_whitespace()
-        .any(|t| t.chars().count() >= MIN_TRIGRAM_TERM_CHARS);
-    let fts_input = if keeps_a_trigram_anchor {
-        segmented.as_str()
-    } else {
-        query
-    };
-    let terms = plain_terms(fts_input)?;
-    expand_short_terms(conn, &terms)
+    let segmented = (!query.is_ascii()).then(|| segment_script_boundaries(query));
+    let input = segmented
+        .as_deref()
+        .filter(|text| {
+            text.split_whitespace()
+                .any(|term| term.chars().count() >= MIN_TRIGRAM_TERM_CHARS)
+        })
+        .unwrap_or(query);
+    expand_short_terms(conn, &plain_terms(input)?)
 }
 
 fn join_group(mut parts: Vec<String>, separator: &str) -> Option<String> {

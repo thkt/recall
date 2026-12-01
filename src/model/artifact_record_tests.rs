@@ -1,15 +1,13 @@
 use super::*;
-use crate::commands::doctor::run_doctor_in;
 use crate::commands::index::index_embedder;
 use crate::commands::open_or_create_db;
-use crate::commands::search::run_search_in;
-use crate::commands::status::run_status_in;
 use crate::embedder::MockEmbedder;
 use crate::embedding::Embed;
 use crate::error::RecallError;
 use crate::model::tests::{FakeHost, SharedCell, search_loader};
 use crate::model::{ModelHost, cache, hash_file};
-use crate::test_support::{assert_healthy_chunk_result, search_command, seed_healthy_index};
+use crate::test_support::{assert_healthy_chunk_result, seed_healthy_index};
+use crate::{dispatch, parse_cli};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -149,7 +147,6 @@ fn command_loads_recheck_or_reuse_artifacts_and_probe() {
     let model = SyntheticModel::new();
     let db_path = model.dir.path().join("recall.db");
     seed_healthy_index(&open_or_create_db(&db_path).unwrap());
-    let db = Some(db_path);
     let host = FakeHost::healthy();
     let counts = || {
         (
@@ -160,29 +157,26 @@ fn command_loads_recheck_or_reuse_artifacts_and_probe() {
         )
     };
 
-    let status = || {
+    let call = |args: &[&str]| {
+        let mut cli = parse_cli(args.iter().map(Into::into).collect()).unwrap();
+        cli.db_path = Some(db_path.clone());
         model
-            .serve(&host, |h| run_status_in(false, &db, h))
+            .serve(&host, |h| dispatch(cli, h, no_recover))
             .unwrap()
     };
+    let status = || call(&["recall", "status"]);
     assert_eq!(status().data["model_ready"], true);
     assert_eq!(counts(), (1, 0, 0, 0), "status before verification");
 
     for loads in 1..=2 {
-        let out = model
-            .serve(&host, |h| {
-                run_search_in(search_command("healthy chunk"), &db, h)
-            })
-            .unwrap();
+        let out = call(&["recall", "search", "healthy chunk"]);
         assert_healthy_chunk_result(&out);
         assert_eq!(counts(), (2, 1, 1, loads), "search {loads}");
     }
     model.serve(&host, index_embedder).unwrap();
     assert_eq!(counts(), (3, 1, 2, 3), "index");
 
-    let doctor = model
-        .serve(&host, |h| run_doctor_in(false, false, &db, h, no_recover))
-        .unwrap();
+    let doctor = call(&["recall", "doctor"]);
     assert_eq!(doctor.data["healthy"], true);
     assert!(!doctor.degraded);
     assert_eq!(counts(), (4, 1, 3, 4), "doctor");

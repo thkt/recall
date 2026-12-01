@@ -15,7 +15,7 @@ use crate::commands::{
 use crate::db::{Compaction, compact, fix_orphan_embeddings};
 use crate::embedding::Embed;
 use crate::envelope::{CommandOutput, Note};
-use crate::model::{self, DegradedReason, ModelHost, degrade_with_warn};
+use crate::model::{DegradedReason, ModelHost, degrade_with_warn};
 use crate::runtime::{done, home_dir, info as cli_info, warning};
 use crate::{ansi, embedder, index_observer, indexer};
 
@@ -48,6 +48,7 @@ pub(crate) fn index_and_report(
     db_path: &Option<PathBuf>,
     force: bool,
     flags: &EmbedFlags,
+    host: &ModelHost<'_>,
 ) -> Result<CommandOutput> {
     let home = home_dir().context("Could not determine home directory")?;
     let roots = indexer::SessionRoots::resolve(&home, |key| env::var_os(key));
@@ -60,7 +61,7 @@ pub(crate) fn index_and_report(
     index_and_report_observed(
         db_path,
         &opts,
-        || index_embedder(&model::HOST),
+        || index_embedder(host),
         embed_options_from_flags(flags.token_budget, flags.forward_pause_ms),
         index_observer::Observer::stderr(),
     )

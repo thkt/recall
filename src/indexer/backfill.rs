@@ -41,31 +41,31 @@ pub(super) fn backfill_rowid_ranges(conn: &mut Connection) -> Result<usize> {
             })?
             .filter_map(StdResult::transpose)
             .collect::<StdResult<Vec<_>, _>>()?;
-        let chunks = chunker::chunk_messages(&messages);
-
-        let stored_chunks: Vec<(i64, String)> = tx
+        let mut chunks = chunker::chunk_messages(&messages).into_iter();
+        drop(messages);
+        let rederived = chunks.len();
+        let updates = tx
             .prepare_cached("SELECT id, content FROM qa_chunks WHERE session_id = ? ORDER BY id")?
-            .query_map([session_id], |row| row.try_into())?
-            .collect::<StdResult<_, _>>()?;
-
-        let (stored, rederived) = (stored_chunks.len(), chunks.len());
-        if stored != rederived {
-            debug!(%session_id, stored, rederived, "rowid backfill skipped: count mismatch");
+            .query_map([session_id], |row| {
+                let (id, content): (i64, String) = row.try_into()?;
+                Ok(chunks
+                    .next()
+                    .filter(|chunk| chunk.content == content)
+                    .map(|chunk| (chunk.src_rowid_lo, chunk.src_rowid_hi, id)))
+            })?
+            .collect::<StdResult<Vec<_>, _>>()?;
+        if updates.len() != rederived {
+            debug!(%session_id, stored = updates.len(), rederived, "rowid backfill skipped: count mismatch");
             continue;
         }
-        if stored_chunks
-            .iter()
-            .zip(chunks.iter())
-            .any(|((_, stored_content), chunk)| *stored_content != chunk.content)
-        {
+        if updates.contains(&None) {
             debug!(%session_id, "rowid backfill skipped: content mismatch");
             continue;
         }
-
-        for ((id, _), chunk) in stored_chunks.iter().zip(chunks.iter()) {
+        for bounds in updates.into_iter().flatten() {
             tx.execute(
                 "UPDATE qa_chunks SET src_rowid_lo = ?1, src_rowid_hi = ?2 WHERE id = ?3",
-                rusqlite::params![chunk.src_rowid_lo, chunk.src_rowid_hi, id],
+                bounds,
             )?;
         }
         backfilled += 1;

@@ -44,25 +44,6 @@ query_matches!(
 );
 
 query_matches!(
-    a_short_query_term_matches_the_indexed_words_that_start_with_it,
-    [
-        ("kube", "kubernetes cluster setup"),
-        ("swarm", "docker swarm setup"),
-    ],
-    "ku" => ["kube"],
-    "ku setup" => ["kube"],
-);
-
-query_matches!(
-    a_short_query_term_matches_an_indexed_word_that_holds_a_quote_character,
-    [
-        ("quoted", "she said q\"uick replies"),
-        ("plain", "nothing to see here"),
-    ],
-    "q" => ["quoted"],
-);
-
-query_matches!(
     a_trailing_uppercase_or_with_nothing_after_it_is_ignored,
     [
         ("hello", "hello world everyone"),
@@ -120,6 +101,9 @@ query_matches!(
 query_matches!(
     multilingual_terms_match_indexed_text,
     [
+        ("kube", "kubernetes cluster setup"),
+        ("swarm", "docker swarm setup"),
+        ("quoted", "she said q\"uick replies"),
         ("types", "Rust言語の型システム"),
         ("safe", "Rustの型安全について"),
         ("python", "Pythonのパフォーマンス"),
@@ -144,6 +128,9 @@ query_matches!(
         ("intervening-text", "漢字、 and later abc"),
         ("decoy", "のりもの が好き"),
     ],
+    "ku" => ["kube"],
+    "ku setup" => ["kube"],
+    "q" => ["quoted", "sort"],
     "型" => ["safe", "types"],
     "没有" => [],
     "Rust 型安全" => ["safe"],

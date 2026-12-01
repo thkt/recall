@@ -10,7 +10,6 @@ use clap::Args;
 
 use crate::commands::{
     ReadIndex, build_markdown, identity_mismatch_note, resolve_db_path, session_json,
-    try_load_embedder_cached_with,
 };
 use crate::date::format_timestamp;
 use crate::embedding::Embed;
@@ -96,42 +95,22 @@ impl SearchArgs {
     }
 }
 
-pub(crate) fn run_search(args: SearchArgs, db_path: &Option<PathBuf>) -> Result<CommandOutput> {
-    run_search_in(args, db_path, &model::HOST)
-}
-
-pub(crate) fn run_search_in(
-    args: SearchArgs,
-    db_path: &Option<PathBuf>,
-    host: &model::ModelHost<'_>,
-) -> Result<CommandOutput> {
-    run_search_with(args, db_path, || {
-        try_load_embedder_cached_with(|| host.load_for_search())
-    })
-}
-
 type EmbedderLoad = Result<Arc<dyn Embed>, DegradedReason>;
 
-pub(crate) fn run_search_with<F>(
+pub(crate) fn run_search_with(
     args: SearchArgs,
     db_path: &Option<PathBuf>,
-    load_embedder: F,
-) -> Result<CommandOutput>
-where
-    F: FnOnce() -> EmbedderLoad + Send,
-{
+    load_embedder: impl FnOnce() -> EmbedderLoad + Send,
+) -> Result<CommandOutput> {
     run_search_observing_keyword_search(args, db_path, load_embedder, || {})
 }
 
-fn run_search_observing_keyword_search<F>(
+fn run_search_observing_keyword_search(
     args: SearchArgs,
     db_path: &Option<PathBuf>,
-    load_embedder: F,
+    load_embedder: impl FnOnce() -> EmbedderLoad + Send,
     before_keyword_search: impl FnOnce(),
-) -> Result<CommandOutput>
-where
-    F: FnOnce() -> EmbedderLoad + Send,
-{
+) -> Result<CommandOutput> {
     let current = args.current_session()?;
     let query = args.query;
     let path = resolve_db_path(db_path)?;
