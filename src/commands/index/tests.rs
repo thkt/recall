@@ -243,13 +243,21 @@ fn legacy_file_backfill_records_touched_files_and_parse_loss_without_changing_me
 }
 
 #[test]
-fn an_index_run_that_backfills_a_legacy_index_logs_how_many_sessions_each_backfill_updated() {
+fn index_logs_session_counts_for_chunk_creation_and_legacy_backfills() {
     use std::sync::Mutex;
-    use tracing::subscriber::with_default;
 
     let index = SessionIndex::empty();
     write_backfill_session(&index.claude, "a.jsonl", "session a probe", "/proj/a.rs");
     write_backfill_session(&index.claude, "b.jsonl", "session b probe", "/proj/b.rs");
+    let log = index.root.path().join("log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("recall::indexer=debug")
+        .with_writer(Mutex::new(fs::File::create(&log).unwrap()))
+        .with_ansi(false)
+        .without_time()
+        .finish();
+
+    let _guard = tracing::subscriber::set_default(subscriber);
     index.run(false, mock_loader);
     {
         let conn = index.db();
@@ -260,24 +268,15 @@ fn an_index_run_that_backfills_a_legacy_index_logs_how_many_sessions_each_backfi
         )
         .unwrap();
     }
-    let log = index.root.path().join("log");
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter("recall::indexer=debug")
-        .with_writer(Mutex::new(fs::File::create(&log).unwrap()))
-        .with_ansi(false)
-        .without_time()
-        .finish();
-
-    with_default(subscriber, || {
-        index.run(false, mock_loader);
-    });
+    index.run(false, mock_loader);
 
     let log = fs::read_to_string(&log).unwrap();
     assert_eq!(
         log.lines()
-            .filter(|line| line.contains("legacy"))
+            .filter(|line| line.contains("Chunking complete") || line.contains("legacy"))
             .collect::<Vec<_>>(),
         [
+            "DEBUG recall::indexer::chunks: Chunking complete sessions=2 batches=1 scans=1 messages=4",
             "DEBUG recall::indexer: linked legacy chunks to rowid ranges sessions=2",
             "DEBUG recall::indexer: recorded scanned files for legacy sessions sessions=2",
         ]
