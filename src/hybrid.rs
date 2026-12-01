@@ -1,6 +1,5 @@
 use std::f64::consts::LN_2;
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::date::MS_PER_DAY;
@@ -8,45 +7,12 @@ use crate::date::MS_PER_DAY;
 pub(crate) const RECENCY_HALF_LIFE_DAYS: f64 = 30.0;
 pub(crate) const RECENCY_BOOST_WEIGHT: f64 = 0.2;
 
-fn recency_decay(now_ms: i64, ts: Option<i64>) -> f64 {
-    match ts {
-        Some(ts) => {
-            let age_days = ((now_ms as f64 - ts as f64) / MS_PER_DAY as f64).max(0.0);
-            (-LN_2 * age_days / RECENCY_HALF_LIFE_DAYS).exp()
-        }
-        None => 0.0,
-    }
-}
-
-pub(crate) fn recency_factor(now_ms: i64, ts: Option<i64>) -> f64 {
-    1.0 + RECENCY_BOOST_WEIGHT * recency_decay(now_ms, ts)
-}
-
 pub(crate) const MAX_RECENCY_FACTOR: f64 = 1.0 + RECENCY_BOOST_WEIGHT;
 
-#[derive(Clone, Copy)]
-pub(crate) enum Ranking {
-    Keyword,
-    Fused,
-}
-
-impl Ranking {
-    pub(crate) fn apply_recency<T>(
-        &self,
-        results: &mut [(T, f64)],
-        metadata: impl Fn(&T) -> (&str, Option<i64>),
-        now_ms: i64,
-    ) {
-        for (session, score) in results.iter_mut() {
-            *score *= recency_factor(now_ms, metadata(session).1);
-        }
-        results.sort_by(|a, b| {
-            b.1.total_cmp(&a.1).then_with(|| match self {
-                Self::Keyword => metadata(&a.0).0.cmp(metadata(&b.0).0),
-                Self::Fused => Ordering::Equal,
-            })
-        });
-    }
+pub(crate) fn recency_factor(now_ms: i64, ts: Option<i64>) -> f64 {
+    let Some(ts) = ts else { return 1.0 };
+    let age_days = ((now_ms as f64 - ts as f64) / MS_PER_DAY as f64).max(0.0);
+    1.0 + RECENCY_BOOST_WEIGHT * (-LN_2 * age_days / RECENCY_HALF_LIFE_DAYS).exp()
 }
 
 pub(crate) fn rrf_merge_sessions<'a>(

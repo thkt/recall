@@ -236,6 +236,31 @@ fn sessions_that_match_equally_at_the_same_time_are_listed_in_session_id_order()
 }
 
 #[test]
+fn a_tie_created_by_recency_keeps_the_original_fused_order() {
+    let (_dir, conn) = setup_test_db();
+    // Text length gives z rank 0 and a rank 12 on the keyword leg.
+    for i in 0..13 {
+        let id = match i {
+            0 => "z".to_owned(),
+            12 => "a".to_owned(),
+            _ => i.to_string(),
+        };
+        let timestamp = if i == 12 { NOW_MS } else { 0 };
+        insert_user_session(
+            &conn,
+            &id,
+            timestamp,
+            &format!("authentication{}", " filler".repeat(i)),
+        );
+    }
+    insert_chunk(&conn, 1, "6", "authentication");
+    // Only 6 gets both contributions. The boosted score for a is 1.2/72,
+    // equal to 1/60 for z, which came first before the boost.
+    let results = hybrid_search(&conn, "authentication");
+    assert_eq!(&ids(&results.results)[..3], ["6", "z", "a"]);
+}
+
+#[test]
 fn sessions_found_equally_by_the_vector_search_are_listed_in_session_id_order() {
     let (_dir, conn) = setup_test_db();
     for (chunk_id, sid) in [(1, "m"), (2, "z"), (3, "a"), (4, "q")] {
