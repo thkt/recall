@@ -13,52 +13,70 @@ impl Write for FailingWriter {
     }
 }
 
-fn output_with_text(text: &str) -> CommandOutput {
-    CommandOutput::with_notes(
-        text.to_owned(),
-        serde_json::json!({"messages": [{"text": "回答\n\"引用\""}]}),
-        true,
-        vec![Note::new("diagnostic\nwith \"quotes\"")],
-    )
-}
-
 #[test]
-fn text_output_ends_in_exactly_the_newlines_it_had_and_adds_one_only_when_missing() {
+fn text_output_preserves_trailing_newlines_and_emits_only_pending_notes() {
+    let mut out = CommandOutput::with_notes(
+        String::new(),
+        serde_json::Value::Null,
+        true,
+        vec![
+            Note::shown("already printed"),
+            Note::new("see /work/\x1b]0;PROJ\x07app"),
+            Note::new("diagnostic\nwith \"quotes\""),
+        ],
+    );
     for (text, printed) in [
         ("", ""),
         ("質問と回答", "質問と回答\n"),
         ("answer\n", "answer\n"),
         ("answer\n\n", "answer\n\n"),
     ] {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        write_success(&output_with_text(text), false, &mut stdout, &mut stderr).unwrap();
-        assert_eq!(String::from_utf8(stdout).unwrap(), printed);
-        assert_eq!(stderr, b"note: diagnostic with \"quotes\"\n");
+        out.markdown = text.into();
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        write_success(&out, false, &mut stdout, &mut stderr).unwrap();
+        assert_eq!(stdout, printed.as_bytes());
+        assert_eq!(
+            stderr,
+            b"note: see /work/app\nnote: diagnostic with \"quotes\"\n"
+        );
     }
 }
 
 #[test]
-fn json_output_prints_one_envelope_to_stdout_and_leaves_stderr_empty() {
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    write_success(
-        &output_with_text("質問と回答"),
-        true,
-        &mut stdout,
-        &mut stderr,
-    )
-    .unwrap();
-    let printed = String::from_utf8(stdout).unwrap();
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&printed).unwrap(),
-        serde_json::json!({
-            "data": {"messages": [{"text": "回答\n\"引用\""}]},
-            "degraded": true, "notes": ["diagnostic\nwith \"quotes\""],
-        })
-    );
-    assert!(printed.ends_with("}\n"));
-    assert!(stderr.is_empty());
+fn json_stdout_preserves_keys_and_scalars_and_strips_all_string_values_and_notes() {
+    let data = serde_json::json!({"key\u{7}": [null, false, 2, {"slug": "fix-\x1b[1mlogin\x1b[0m", "text": "回答\t\n\"引用\""}]});
+    for (out, expected) in [
+        (
+            CommandOutput::ok("Sessions: 5".into(), serde_json::json!({"sessions":5})),
+            r#"{"data":{"sessions":5},"degraded":false,"notes":[]}"#,
+        ),
+        (
+            CommandOutput::with_notes(
+                String::new(),
+                serde_json::Value::Null,
+                false,
+                vec![Note::shown("a\x07")],
+            ),
+            r#"{"data":null,"degraded":false,"notes":["a"]}"#,
+        ),
+        (
+            CommandOutput::with_notes(
+                "text output only".into(),
+                data,
+                true,
+                vec![
+                    Note::new("first\nline"),
+                    Note::shown("see /work/\x1b]0;PROJ\x07app"),
+                ],
+            ),
+            r#"{"data":{"key\u0007":[null,false,2,{"slug":"fix-login","text":"回答 \n\"引用\""}]},"degraded":true,"notes":["first\nline","see /work/app"]}"#,
+        ),
+    ] {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        write_success(&out, true, &mut stdout, &mut stderr).unwrap();
+        assert_eq!(stdout, format!("{expected}\n").as_bytes());
+        assert!(stderr.is_empty());
+    }
 }
 
 #[test]
@@ -90,23 +108,4 @@ fn a_closed_stdout_allows_notes_but_other_write_errors_stop_output() {
     )
     .unwrap();
     assert_eq!(stdout, b"result\n");
-}
-
-#[test]
-fn a_text_run_prints_only_the_notes_not_yet_shown_without_control_characters() {
-    let out = CommandOutput::with_notes(
-        String::new(),
-        serde_json::json!({}),
-        true,
-        vec![
-            Note::shown("already on stderr"),
-            Note::new("see /work/\u{1b}]0;PROJ\u{7}app"),
-            Note::new("first line\nsecond line"),
-        ],
-    );
-
-    assert_eq!(
-        render_text_notes(&out),
-        "note: see /work/app\nnote: first line second line\n"
-    );
 }

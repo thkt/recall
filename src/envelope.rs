@@ -1,14 +1,15 @@
-use std::borrow::Cow;
-
 use serde::{Serialize, Serializer};
 
 use crate::ansi;
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub(crate) struct CommandOutput {
+    #[serde(skip)]
     pub markdown: String,
+    #[serde(serialize_with = "serialize_data")]
     pub data: serde_json::Value,
     pub degraded: bool,
+    #[serde(serialize_with = "serialize_notes")]
     pub notes: Vec<Note>,
 }
 
@@ -28,20 +29,15 @@ impl Note {
 
     pub(crate) fn shown(text: impl Into<String>) -> Self {
         Self {
-            text: text.into(),
             shown: true,
+            ..Self::new(text)
         }
     }
 }
 
 impl CommandOutput {
     pub(crate) fn ok(markdown: String, data: serde_json::Value) -> Self {
-        Self {
-            markdown,
-            data,
-            degraded: false,
-            notes: Vec::new(),
-        }
+        Self::with_notes(markdown, data, false, Vec::new())
     }
 
     pub(crate) fn with_notes(
@@ -59,43 +55,36 @@ impl CommandOutput {
     }
 }
 
-#[derive(Serialize)]
-struct SuccessEnvelope<'a> {
-    data: StringValuesStripped<'a>,
-    degraded: bool,
-    notes: Vec<Cow<'a, str>>,
+fn serialize_notes<S: Serializer>(notes: &[Note], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(
+        notes
+            .iter()
+            .map(|note| ansi::strip_control_chars(&note.text)),
+    )
 }
 
-struct StringValuesStripped<'a>(&'a serde_json::Value);
+fn serialize_data<S: Serializer>(
+    data: &serde_json::Value,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct StringValuesStripped<'a>(
+        #[serde(serialize_with = "serialize_data")] &'a serde_json::Value,
+    );
 
-impl Serialize for StringValuesStripped<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
-            serde_json::Value::String(s) => serializer.serialize_str(&ansi::strip_control_chars(s)),
-            serde_json::Value::Array(items) => {
-                serializer.collect_seq(items.iter().map(StringValuesStripped))
-            }
-            serde_json::Value::Object(map) => serializer.collect_map(
-                map.iter()
-                    .map(|(key, value)| (key, StringValuesStripped(value))),
-            ),
-            other => other.serialize(serializer),
+    match data {
+        serde_json::Value::String(s) => serializer.serialize_str(&ansi::strip_control_chars(s)),
+        serde_json::Value::Array(items) => {
+            serializer.collect_seq(items.iter().map(StringValuesStripped))
         }
+        serde_json::Value::Object(map) => serializer.collect_map(
+            map.iter()
+                .map(|(key, value)| (key, StringValuesStripped(value))),
+        ),
+        other => other.serialize(serializer),
     }
 }
 
 pub(crate) fn render_json_success(out: &CommandOutput) -> String {
-    let env = SuccessEnvelope {
-        data: StringValuesStripped(&out.data),
-        degraded: out.degraded,
-        notes: out
-            .notes
-            .iter()
-            .map(|note| ansi::strip_control_chars(&note.text))
-            .collect(),
-    };
-    serde_json::to_string(&env).expect("SuccessEnvelope is always serializable")
+    serde_json::to_string(out).expect("CommandOutput is always serializable")
 }
-
-#[cfg(test)]
-mod tests;
