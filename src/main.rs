@@ -1,4 +1,5 @@
 mod ansi;
+mod batch;
 mod chunker;
 mod classify;
 mod commands;
