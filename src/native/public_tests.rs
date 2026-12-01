@@ -82,6 +82,7 @@ fn public_model_contract() {
     let samples = [
         "Keep the previous database for rollback.",
         "A watercolor landscape with an orange sunset.",
+        "",
     ];
     let references = samples.map(|text| gemma.embed_document(text).unwrap());
     for reference in &references {
@@ -92,13 +93,8 @@ fn public_model_contract() {
         "short inputs must not load the offset tokenizer"
     );
 
-    let texts: Vec<_> = (0..33).map(|i| samples[i % samples.len()]).collect();
-    for budget in [None, Some(1)] {
-        let inputs = if budget.is_some() {
-            &texts[..3]
-        } else {
-            &texts[..]
-        };
+    let texts: Vec<_> = samples.into_iter().cycle().take(33).collect();
+    for (inputs, budget) in [(&texts[..], None), (&texts[..3], Some(1)), (&[], None)] {
         let out = gemma
             .embed_documents_batch(
                 inputs,
@@ -123,12 +119,6 @@ fn public_model_contract() {
             );
         }
     }
-    assert!(
-        gemma
-            .embed_documents_batch(&[], &EmbedOptions::default())
-            .unwrap()
-            .is_empty()
-    );
     {
         let model = gemma.model.lock().unwrap();
         assert!(Gemma::encode(&model, &[], &EmbedOptions::default()).is_err());
@@ -137,7 +127,7 @@ fn public_model_contract() {
             if target == 513 {
                 // why-not: no inference at the other lengths; it is quadratic on CPU CI, and M3 measures full length
                 unit_vector(
-                    &Gemma::encode(&model, &[tokens], &EmbedOptions::default()).unwrap()[0],
+                    &Gemma::encode(&model, &[(0, tokens)], &EmbedOptions::default()).unwrap()[0],
                 );
             }
         }

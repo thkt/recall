@@ -12,7 +12,7 @@ fn real_model_boundaries_coverage_and_frozen_query_parity() {
         let model = gemma.model.lock().unwrap();
         for target in [511, 512, 513, 8192, 8193] {
             let t = query_boundary(&gemma, &model, target);
-            let v = Gemma::encode(&model, &[t], &EmbedOptions::default()).unwrap();
+            let v = Gemma::encode(&model, &[(0, t)], &EmbedOptions::default()).unwrap();
             assert_eq!(v[0].len(), 768);
             checks.push(serde_json::json!({"original_tokens":target,"encoded_tokens":target.min(MAX_TOKENS),"passed":true}));
         }

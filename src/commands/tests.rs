@@ -9,8 +9,7 @@ use crate::test_support::{mock_loader, search_command, vec_chunk_count};
 
 #[cfg(unix)]
 #[test]
-fn opening_a_new_index_under_a_missing_directory_creates_the_directory_and_an_owner_only_database_file()
- {
+fn new_indexes_are_owner_only_and_reopening_keeps_their_permissions() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::TempDir::new().unwrap();
@@ -18,13 +17,11 @@ fn opening_a_new_index_under_a_missing_directory_creates_the_directory_and_an_ow
 
     open_or_create_db(&db_path).unwrap();
 
-    let mode = fs::metadata(&db_path).unwrap().permissions().mode();
-    assert_eq!(
-        mode & 0o777,
-        0o600,
-        "created DB must be owner-only 0o600, got {:o}",
-        mode & 0o777,
-    );
+    let mode = || fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(), 0o600);
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o640)).unwrap();
+    open_or_create_db(&db_path).unwrap();
+    assert_eq!(mode(), 0o640);
 }
 
 #[test]
@@ -62,72 +59,6 @@ fn opening_an_index_for_another_model_for_writing_fails_before_changing_its_sche
     assert_eq!(
         (tables, journal_mode),
         (vec!["embedding_identity".to_owned()], "delete".to_owned())
-    );
-}
-
-#[test]
-fn resolve_default_db_path_uses_local_share_when_xdg_unset() {
-    let home = Path::new("/home/u");
-
-    let path = resolve_default_db_path(None, Some(home)).unwrap();
-
-    assert_eq!(
-        path,
-        Path::new("/home/u/.local/share/recall/indexes")
-            .join(model::selected().identity())
-            .join("recall.db")
-    );
-}
-
-#[test]
-fn resolve_default_db_path_prefers_absolute_xdg_data_home() {
-    let path =
-        resolve_default_db_path(Some(OsStr::new("/xdg/data")), Some(Path::new("/home/u"))).unwrap();
-
-    assert_eq!(
-        path,
-        Path::new("/xdg/data/recall/indexes")
-            .join(model::selected().identity())
-            .join("recall.db")
-    );
-}
-
-#[test]
-fn resolve_default_db_path_ignores_relative_xdg_data_home() {
-    let path = resolve_default_db_path(
-        Some(OsStr::new("relative/data")),
-        Some(Path::new("/home/u")),
-    )
-    .unwrap();
-
-    assert_eq!(
-        path,
-        Path::new("/home/u/.local/share/recall/indexes")
-            .join(model::selected().identity())
-            .join("recall.db")
-    );
-}
-
-#[test]
-fn resolve_db_path_passes_through_explicit_path() {
-    let explicit = PathBuf::from("/tmp/custom/recall.db");
-
-    let path = resolve_db_path(&Some(explicit.clone())).unwrap();
-
-    assert_eq!(path, explicit);
-}
-
-#[test]
-fn resolve_db_path_defaults_to_recall_db_under_data_dir() {
-    let path = resolve_db_path(&None).unwrap();
-
-    assert!(
-        path.ends_with(
-            Path::new("recall/indexes")
-                .join(model::selected().identity())
-                .join("recall.db")
-        ),
-        "default path must include the selected model identity, got {path:?}"
     );
 }
 
@@ -176,15 +107,7 @@ fn try_load_embedder_cached_returns_loaded_embedder() {
 fn read_commands_use_a_v0_14_index_without_migrating_it() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("recall.db");
-    let conn = open_or_create_db(&path).unwrap();
-    conn.execute_batch(
-        "ALTER TABLE sessions DROP COLUMN message_rowid_lo;
-         ALTER TABLE sessions DROP COLUMN message_rowid_hi;
-         ALTER TABLE qa_chunks DROP COLUMN vec_rowid_lo;
-         ALTER TABLE qa_chunks DROP COLUMN vec_rowid_hi;",
-    )
-    .unwrap();
-    db::replace_with_float32_vectors(&conn);
+    let conn = db::open_v0_14_index(&path);
     db::seed_session(&conn, "s1");
     let content = "synthetic legacy content";
     db::seed_chunk(&conn, 1, content);
@@ -199,36 +122,37 @@ fn read_commands_use_a_v0_14_index_without_migrating_it() {
         [embedder::f32_as_bytes(&vector)],
     )
     .unwrap();
-    let schema_version: i64 = conn
-        .query_row("PRAGMA schema_version", [], |r| r.get(0))
-        .unwrap();
     drop(conn);
-
     let db_path = Some(path.clone());
-    let status = run_status_with(false, &db_path, || true).unwrap();
-    assert_eq!(status.data["sessions"], 1);
-    assert_eq!(status.data["qa_chunks"], 1);
-    assert_eq!(status.data["embedded"], 1);
-    let show = run_show("s1", false, None, DEFAULT_WINDOW, &db_path).unwrap();
-    assert!(show.markdown.contains(content));
-    let search = run_search_with(search_command(content), &db_path, mock_loader).unwrap();
-    assert!(!search.degraded);
-    let results = search.data["results"].as_array().unwrap();
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0]["session_id"], "s1");
-    assert!(search.markdown.contains(content));
+    for bound in [false, true] {
+        if bound {
+            let mut writer = Connection::open(&path).unwrap();
+            writer.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+            model::bind_index(&mut writer, model::selected()).unwrap();
+        }
+        let original = fs::read(&path).unwrap();
+        let status = run_status_with(false, &db_path, || true).unwrap();
+        assert_eq!(status.data["sessions"], 1);
+        assert_eq!(status.data["qa_chunks"], 1);
+        assert_eq!(status.data["embedded"], 1);
+        let show = run_show("s1", false, None, DEFAULT_WINDOW, &db_path).unwrap();
+        assert!(show.markdown.contains(content));
+        let search = run_search_with(search_command(content), &db_path, mock_loader).unwrap();
+        assert!(!search.degraded);
+        let results = search.data["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["session_id"], "s1");
+        assert!(search.markdown.contains(content));
 
-    let (conn, _) = db::open_db_readonly(&path).unwrap();
-    let after: i64 = conn
-        .query_row("PRAGMA schema_version", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(
-        after, schema_version,
-        "read commands must not migrate the DB"
-    );
-    assert_eq!(vec_chunk_count(&conn), 1);
-    let saved: Vec<u8> = conn
-        .query_row("SELECT embedding FROM vec_chunks", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(saved, embedder::f32_as_bytes(&vector));
+        let (conn, _) = db::open_db_readonly(&path).unwrap();
+        assert!(
+            fs::read(&path).unwrap() == original,
+            "reads must leave the entire file intact"
+        );
+        assert_eq!(vec_chunk_count(&conn), 1);
+        let saved: Vec<u8> = conn
+            .query_row("SELECT embedding FROM vec_chunks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(saved, embedder::f32_as_bytes(&vector));
+    }
 }

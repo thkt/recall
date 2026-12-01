@@ -64,8 +64,7 @@ fn old_indexes_recover_message_owners_and_keep_their_rows_and_chunks_on_reopen()
     for v0_14 in [true, false] {
         let tmp = NamedTempFile::new().unwrap();
         let conn = if v0_14 {
-            build_v0_14_index(tmp.path());
-            Connection::open(tmp.path()).unwrap()
+            open_v0_14_index(tmp.path())
         } else {
             let conn = open_db(tmp.path()).unwrap();
             conn.execute_batch(
@@ -185,11 +184,11 @@ const SUPPORT_TABLES_V0_14: &str = "CREATE TABLE parse_diagnostics (
          WHERE id = NEW.id;
      END;";
 
-fn build_v0_14_index(path: &Path) {
-    build_index(path, SESSIONS_V0_14, CHUNKS_V0_14, SUPPORT_TABLES_V0_14);
+pub(crate) fn open_v0_14_index(path: &Path) -> Connection {
+    build_index(path, SESSIONS_V0_14, CHUNKS_V0_14, SUPPORT_TABLES_V0_14)
 }
 
-fn build_index(path: &Path, sessions: &str, chunks: &str, support: &str) {
+fn build_index(path: &Path, sessions: &str, chunks: &str, support: &str) -> Connection {
     ensure_sqlite_vec().unwrap();
     let conn = Connection::open(path).unwrap();
     conn.execute_batch(&format!(
@@ -205,13 +204,13 @@ fn build_index(path: &Path, sessions: &str, chunks: &str, support: &str) {
          {support}"
     ))
     .unwrap();
+    conn
 }
 
 #[test]
 fn schema_markers_distinguish_unsupported_incomplete_and_current_indexes() {
     let tmp = NamedTempFile::new().unwrap();
-    build_v0_14_index(tmp.path());
-    let mut conn = Connection::open(tmp.path()).unwrap();
+    let mut conn = open_v0_14_index(tmp.path());
     assert_eq!(schema_state(&conn).unwrap(), SchemaState::Current);
     for (expected, changes) in [
         (

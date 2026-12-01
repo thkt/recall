@@ -1,5 +1,4 @@
 use std::env;
-use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{OpenOptions, create_dir_all};
 use std::io::{self, ErrorKind};
@@ -59,10 +58,10 @@ fn create_db_file(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn open_or_create_db(path: &Path) -> Result<Connection> {
-    match create_db_file(path) {
-        Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e).context("Failed to create database file"),
+    if let Err(error) = create_db_file(path)
+        && error.kind() != ErrorKind::AlreadyExists
+    {
+        return Err(error).context("Failed to create database file");
     }
     {
         let (existing, _) = db::open_db_readonly(path)?;
@@ -82,26 +81,16 @@ pub(crate) fn identity_mismatch_note(error: &model::IndexIdentityError) -> Note 
 }
 
 pub(crate) fn resolve_db_path(db_path: &Option<PathBuf>) -> Result<PathBuf> {
-    match db_path {
-        Some(p) => Ok(p.clone()),
-        None => resolve_default_db_path(
-            env::var_os("XDG_DATA_HOME").as_deref(),
-            home_dir().as_deref(),
-        ),
+    if let Some(path) = db_path {
+        return Ok(path.clone());
     }
-}
-
-fn resolve_default_db_path(xdg_data_home: Option<&OsStr>, home: Option<&Path>) -> Result<PathBuf> {
-    let data_home = match xdg_data_home.map(Path::new) {
-        Some(p) if p.is_absolute() => p.to_path_buf(),
-        _ => home
-            .context("Could not determine home directory")?
-            .join(".local")
-            .join("share"),
-    };
+    let data_home = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| home_dir().map(|home| home.join(".local/share")))
+        .context("Could not determine home directory")?;
     Ok(data_home
-        .join("recall")
-        .join("indexes")
+        .join("recall/indexes")
         .join(model::selected().identity())
         .join("recall.db"))
 }

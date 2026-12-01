@@ -9,6 +9,7 @@ use crate::db::{
 use crate::embedding::EMBEDDING_DIMS;
 use crate::index_observer::{recording, stable_lines};
 use crate::test_support::vec_chunk_count;
+use rusqlite::types::Type;
 
 pub(crate) fn embed_pending(conn: &mut Connection, embedder: &dyn Embed) -> Result<EmbedResult> {
     observe(conn, embedder, None, &Observer::default())
@@ -295,6 +296,15 @@ impl<F: Fn(&mut [ChunkedEmbedding]) + Send + Sync> Embed for AfterInference<F> {
     }
 }
 
+fn saved_vector(conn: &Connection, id: i64) -> (i64, Vec<u8>) {
+    conn.query_row(
+        "SELECT rowid, embedding FROM vec_chunks WHERE chunk_id = ?1",
+        [id],
+        |row| row.try_into(),
+    )
+    .unwrap()
+}
+
 fn assert_vectors_match_current_content(conn: &Connection) {
     let mut stmt = conn
         .prepare(
@@ -302,17 +312,9 @@ fn assert_vectors_match_current_content(conn: &Connection) {
              LEFT JOIN qa_chunks c ON c.id = v.chunk_id",
         )
         .unwrap();
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })
-        .unwrap();
+    let rows = stmt.query_map([], |row| row.try_into()).unwrap();
     for row in rows {
-        let (bytes, content, sub_idx) = row.unwrap();
+        let (bytes, content, sub_idx): (Vec<u8>, String, i64) = row.unwrap();
         assert_eq!(
             bytes,
             quantize_int8(&MockEmbedder::deterministic_vector(&content))
@@ -350,15 +352,7 @@ fn interrupted_inference_saves_only_unchanged_generations_and_preserves_newer_ve
             0,
             &MockEmbedder::deterministic_vector("another worker saved this"),
         );
-        *other_saved.lock().unwrap() = Some(
-            other
-                .query_row(
-                    "SELECT rowid, embedding FROM vec_chunks WHERE chunk_id = 7",
-                    [],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
-                )
-                .unwrap(),
-        );
+        *other_saved.lock().unwrap() = Some(saved_vector(&other, 7));
     });
     let progress = Mutex::new(Vec::new());
     let observer = Observer::default();
@@ -372,14 +366,10 @@ fn interrupted_inference_saves_only_unchanged_generations_and_preserves_newer_ve
     assert_eq!((result.embedded, result.failed_count), (2, 0));
     assert_eq!(*progress.lock().unwrap(), vec![(2, 7)]);
     assert_settled_counts(&observer, 2, 0, 5, 0);
-    let preserved = conn
-        .query_row(
-            "SELECT rowid, embedding FROM vec_chunks WHERE chunk_id = 7",
-            [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
-        )
-        .unwrap();
-    assert_eq!(Some(preserved), other_saved.into_inner().unwrap());
+    assert_eq!(
+        Some(saved_vector(&conn, 7)),
+        other_saved.into_inner().unwrap()
+    );
     assert_vectors_match_current_content(&conn);
     let mut pending: Vec<_> = pending_snapshot(&conn)
         .unwrap()
@@ -417,17 +407,6 @@ fn overlapping_index_processes_keep_vectors_for_the_replacement_text() {
     }
 
     struct Worker(Child);
-    impl Worker {
-        fn finish(&mut self) {
-            wait_until(|| match self.0.try_wait().unwrap() {
-                Some(status) => {
-                    assert!(status.success(), "index worker failed: {status}");
-                    true
-                }
-                None => false,
-            });
-        }
-    }
     impl Drop for Worker {
         fn drop(&mut self) {
             let _ = self.0.kill();
@@ -441,31 +420,32 @@ fn overlapping_index_processes_keep_vectors_for_the_replacement_text() {
         )).unwrap();
     }
 
-    if let Some(root) = env::var_os("RECALL_EMBED_RACE_ROOT") {
-        let root = Path::new(&root);
-        let pause = env::var("RECALL_EMBED_RACE_ROLE").unwrap() == "old";
-        let owned_root = root.to_path_buf();
-        let embedder = AfterInference(move |_| {
-            if pause {
-                fs::write(owned_root.join("inference-ready"), b"ready").unwrap();
-                wait_until(|| owned_root.join("resume").exists());
-            }
-        });
+    fn index(root: &Path, embedder: Arc<dyn Embed>, expected_embedded: usize) {
         let result = index_and_report_with(
             &Some(root.join("race.db")),
             &IndexOptions {
                 force: true,
-                claude_dir: &root.join("claude"),
-                codex_dir: &root.join("codex"),
-                codex_archived_dir: None,
+                ..IndexOptions::incremental(&root.join("claude"), &root.join("codex"))
             },
-            || Ok(Arc::new(embedder) as Arc<dyn Embed>),
+            || Ok(embedder),
         )
         .unwrap();
-        let expected_embedded = if pause { 0 } else { 1 };
         assert_eq!(result.data["embedded"], expected_embedded);
         assert_eq!(result.data["failed_count"], 0);
         assert_eq!(result.data["observations"]["counts"]["inference_chunks"], 1);
+    }
+
+    if let Some(root) = env::var_os("RECALL_EMBED_RACE_ROOT") {
+        let root = Path::new(&root);
+        let owned_root = root.to_owned();
+        index(
+            root,
+            Arc::new(AfterInference(move |_| {
+                fs::write(owned_root.join("inference-ready"), b"ready").unwrap();
+                wait_until(|| owned_root.join("resume").exists());
+            })),
+            0,
+        );
         return;
     }
 
@@ -474,14 +454,14 @@ fn overlapping_index_processes_keep_vectors_for_the_replacement_text() {
     fs::create_dir(root.join("claude")).unwrap();
     fs::create_dir(root.join("codex")).unwrap();
     write_session(root, "old synthetic question");
-    let spawn = |role| {
-        Worker(Command::new(env::current_exe().unwrap())
-        .args(["--exact", "embedder::tests::overlapping_index_processes_keep_vectors_for_the_replacement_text", "--nocapture"])
-        .env("RECALL_EMBED_RACE_ROOT", root)
-        .env("RECALL_EMBED_RACE_ROLE", role)
-        .spawn().unwrap())
-    };
-    let mut old = spawn("old");
+    let test = "embedder::tests::overlapping_index_processes_keep_vectors_for_the_replacement_text";
+    let mut old = Worker(
+        Command::new(env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("RECALL_EMBED_RACE_ROOT", root)
+            .spawn()
+            .unwrap(),
+    );
     wait_until(|| {
         assert!(
             old.0.try_wait().unwrap().is_none(),
@@ -490,37 +470,32 @@ fn overlapping_index_processes_keep_vectors_for_the_replacement_text() {
         root.join("inference-ready").exists()
     });
     let conn = open_db(&root.join("race.db")).unwrap();
-    let original: (i64, i64) = conn
-        .query_row("SELECT id, generation FROM qa_chunks", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+    let session_chunk = || -> (i64, i64, String) {
+        conn.query_row("SELECT id, generation, content FROM qa_chunks", [], |row| {
+            row.try_into()
         })
-        .unwrap();
+        .unwrap()
+    };
+    let (id, generation, original) = session_chunk();
+    assert_eq!(original, "old synthetic question");
     write_session(root, "new synthetic question");
-    let mut new = spawn("new");
-    new.finish();
-    let replacement: (i64, i64, String) = conn
-        .query_row("SELECT id, generation, content FROM qa_chunks", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .unwrap();
-    assert_eq!(replacement.0, original.0, "exercise actual tail-ID reuse");
-    assert_ne!(replacement.1, original.1);
-    assert!(replacement.2.contains("new synthetic question"));
-    let saved: (i64, Vec<u8>) = conn
-        .query_row("SELECT rowid, embedding FROM vec_chunks", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .unwrap();
+    index(root, Arc::new(MockEmbedder::new()), 1);
+    let (replacement_id, replacement_generation, body) = session_chunk();
+    assert_eq!(id, replacement_id, "exercise actual tail-ID reuse");
+    assert_ne!(generation, replacement_generation);
+    assert_eq!(body, "new synthetic question");
+    let saved = saved_vector(&conn, id);
     fs::write(root.join("resume"), b"resume").unwrap();
-    old.finish();
-    let after: (i64, Vec<u8>) = conn
-        .query_row("SELECT rowid, embedding FROM vec_chunks", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+    wait_until(|| {
+        old.0.try_wait().unwrap().is_some_and(|status| {
+            assert!(status.success(), "old index worker failed: {status}");
+            true
         })
-        .unwrap();
+    });
     assert_eq!(
-        after, saved,
-        "discarding stale work must not touch current vectors"
+        saved_vector(&conn, id),
+        saved,
+        "a stale worker must preserve the new vector row and bytes"
     );
     assert_eq!(vec_chunk_count(&conn), 1);
     assert_eq!(pending_count(&conn).unwrap(), 0);
@@ -750,27 +725,16 @@ fn later_pages_reject_replaced_and_deleted_generations_without_loading_new_bodie
 }
 
 #[test]
-fn saving_a_changed_chunk_again_replaces_all_its_old_vectors_and_records_the_new_rowids() {
+fn resaving_chunks_replaces_their_vectors_after_checking_every_recorded_range() {
     let (_dir, mut conn) = setup_test_db();
     seed_chunks(&conn, 2, |id| format!("content {id}"));
+    let pending = pending_snapshot(&conn).unwrap();
+    assert_eq!(pending[0].id, 1);
     embed_pending(&mut conn, &MockEmbedder::with_vectors_per_text(2)).unwrap();
     conn.execute("UPDATE qa_chunks SET content = 'changed' WHERE id = 1", [])
         .unwrap();
-    let changed = conn
-        .query_row(
-            "SELECT id, generation, content FROM qa_chunks WHERE id = 1",
-            [],
-            |r| {
-                Ok(PendingChunk {
-                    id: r.get(0)?,
-                    generation: r.get(1)?,
-                    content: r.get(2)?,
-                })
-            },
-        )
-        .unwrap();
-
-    let chunks = [changed];
+    let chunks = load_page(&conn, &pending[..1]).unwrap();
+    assert_eq!(chunks[0].content, "changed");
     let vectors = [MockEmbedder::with_vectors_per_text(3)
         .embed_document(&chunks[0].content)
         .unwrap()];
@@ -798,13 +762,26 @@ fn saving_a_changed_chunk_again_replaces_all_its_old_vectors_and_records_the_new
         ),
         ["[0,0,2]", "[1,1,2]", "[2,2,2]"]
     );
+
+    conn.execute("UPDATE qa_chunks SET vec_rowid_hi = x'ff' WHERE id = 2", [])
+        .unwrap();
+    let chunks = load_page(&conn, &pending).unwrap();
+    let wrong_width = ChunkedEmbedding::try_new(vec![vec![0.0]]).unwrap();
+    let [valid] = vectors;
+    let error = save_embeddings(&mut conn, &chunks, &[wrong_width, valid]).unwrap_err();
+    assert!(
+        matches!(error.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::InvalidColumnType(_, name, Type::Blob)) if name == "vec_rowid_hi"),
+        "{error}"
+    );
+    assert_eq!(vec_chunk_count(&conn), 5);
 }
 
 #[test]
 fn indexing_stores_each_embedding_component_times_300_rounded_into_int8() {
     let (_dir, mut conn) = setup_test_db();
     seed_chunks(&conn, 1, |_| "rounding".to_owned());
-    let chunks = load_page(&conn, &pending_snapshot(&conn).unwrap()).unwrap();
+    let pending = pending_snapshot(&conn).unwrap();
+    let chunks = load_page(&conn, &pending).unwrap();
     let mut vector = vec![0.0; EMBEDDING_DIMS];
     vector[..11].copy_from_slice(&[
         0.1,

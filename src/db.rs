@@ -484,4 +484,6 @@ pub(crate) fn replace_with_float32_vectors(conn: &Connection) {
 }
 
 #[cfg(test)]
+pub(crate) use tests::open_v0_14_index;
+#[cfg(test)]
 mod tests;

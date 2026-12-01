@@ -233,19 +233,65 @@ fn show_search_and_classify_preview_report_a_missing_database_without_creating_i
 }
 
 #[test]
-fn status_verbose_includes_db_path() {
+fn status_uses_the_explicit_environment_or_model_specific_default_database() {
     let dir = TempDir::new().unwrap();
-    assert_eq!(exit_code(recall(dir.path()).arg("index")), 0);
-
-    assert_text(
-        recall(dir.path()).args(["status", "--verbose"]),
-        0,
-        &format!(
+    let root = dir.path();
+    let manifest = setup_cached_default_model(root);
+    for custom in [false, true] {
+        let command = || {
+            let mut cmd = recall(root);
+            cmd.current_dir(root).env("HOME", root);
+            if custom {
+                cmd.arg("--model-manifest").arg(&manifest);
+            }
+            cmd
+        };
+        let db = root.join(if custom { "custom.db" } else { "recall.db" });
+        assert_eq!(exit_code(command().env("RECALL_DB", &db).arg("index")), 0);
+        let identity: String = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT fingerprint FROM embedding_identity", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let suffix = Path::new("recall/indexes").join(identity).join("recall.db");
+        let local = root.join(".local/share").join(&suffix);
+        let xdg = root.join("xdg");
+        for (base, expected) in [
+            (None, &local),
+            (Some(Path::new("")), &local),
+            (Some(Path::new("relative")), &local),
+            (Some(&xdg), &xdg.join(suffix)),
+        ] {
+            let mut cmd = command();
+            cmd.env_remove("RECALL_DB").env_remove("XDG_DATA_HOME");
+            if let Some(base) = base {
+                cmd.env("XDG_DATA_HOME", base);
+            }
+            assert_text(cmd.arg("status"), 0, "", &database_not_found(expected));
+            assert!(!expected.exists());
+        }
+        let expected = format!(
             "Sessions: 0\nQA chunks: 0\nEmbedded: 0/0\nModel: not installed (run `recall model download`)\nDB: {}\n",
-            dir.path().join("recall.db").display()
-        ),
-        "",
-    );
+            db.display()
+        );
+        assert_text(
+            command()
+                .env("RECALL_DB", &db)
+                .args(["status", "--verbose"]),
+            0,
+            &expected,
+            "",
+        );
+        assert_text(
+            command()
+                .env("RECALL_DB", &db)
+                .args(["status", "--db-path", "override.db"]),
+            0,
+            "",
+            &database_not_found(Path::new("override.db")),
+        );
+    }
 }
 
 #[test]

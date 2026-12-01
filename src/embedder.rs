@@ -26,10 +26,9 @@ struct PendingIdentity {
     bytes: i64,
 }
 
-struct PendingChunk {
-    id: i64,
+struct PendingChunk<'a> {
+    identity: &'a PendingIdentity,
     content: String,
-    generation: i64,
 }
 
 pub(crate) fn f32_as_bytes(v: &[f32]) -> &[u8] {
@@ -138,12 +137,12 @@ fn save_embeddings(
         for (chunked, chunk) in embeddings.iter().zip(batch) {
             if let Some(recorded) = check
                 .query_row(
-                    rusqlite::params![chunk.id, chunk.content, chunk.generation],
+                    rusqlite::params![chunk.identity.id, chunk.content, chunk.identity.generation],
                     |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
                 )
                 .optional()?
             {
-                current.push((chunked, chunk.id, recorded));
+                current.push((chunked, chunk.identity.id, recorded));
             }
         }
     }
@@ -201,7 +200,10 @@ fn pending_snapshot(conn: &Connection) -> Result<Vec<PendingIdentity>> {
     Ok(pending)
 }
 
-fn load_page(conn: &Connection, identities: &[PendingIdentity]) -> Result<Vec<PendingChunk>> {
+fn load_page<'a>(
+    conn: &Connection,
+    identities: &'a [PendingIdentity],
+) -> Result<Vec<PendingChunk<'a>>> {
     let mut query =
         conn.prepare_cached("SELECT content FROM qa_chunks WHERE id = ?1 AND generation = ?2")?;
     let mut chunks = Vec::with_capacity(identities.len());
@@ -212,11 +214,7 @@ fn load_page(conn: &Connection, identities: &[PendingIdentity]) -> Result<Vec<Pe
             })
             .optional()?
         {
-            chunks.push(PendingChunk {
-                id: identity.id,
-                generation: identity.generation,
-                content,
-            });
+            chunks.push(PendingChunk { identity, content });
         }
     }
     Ok(chunks)
