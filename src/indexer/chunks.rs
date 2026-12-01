@@ -17,7 +17,6 @@ use std::time::Instant;
 #[derive(Default)]
 pub(crate) struct ChunkStats {
     pub chunks_created: usize,
-    pub sessions_chunked: usize,
     pub message_batches: usize,
     pub message_scans: usize,
     pub messages_read: usize,
@@ -91,7 +90,8 @@ pub(super) fn index_chunks_observed(
         let (batch, rest) = split_batch(remaining, CHUNK_BATCH_SESSIONS, |session| session.2);
         let mut messages = read_chunk_batch(&tx, batch, &mut stats)?;
         stats.message_batches += 1;
-        for (session_id, timestamp, _) in batch {
+        let completed_before_batch = total - remaining.len();
+        for (offset, (session_id, timestamp, _)) in batch.iter().enumerate() {
             let body = messages.remove(session_id).unwrap_or_default();
             let chunks = chunker::chunk_messages(&body);
             if chunks.is_empty() {
@@ -102,20 +102,19 @@ pub(super) fn index_chunks_observed(
             }
             stats.chunks_created += chunks.len();
             chunk_state::record_chunked(&tx, session_id)?;
-            stats.sessions_chunked += 1;
-            stage.progress(stats.sessions_chunked, total);
+            stage.progress(completed_before_batch + offset + 1, total);
         }
         remaining = rest;
     }
     tx.execute_batch("DROP TABLE chunk_message_rows;")?;
     tx.commit()?;
     observer.count("sessions_chunk_remaining", 0);
-    observer.count("sessions_chunked_committed", stats.sessions_chunked);
+    observer.count("sessions_chunked_committed", total);
     observer.count("sessions_chunked_empty", empty);
     observer.count("chunks_created_committed", stats.chunks_created);
     stage.finish("committed");
     debug!(
-        sessions = stats.sessions_chunked,
+        sessions = total,
         batches = stats.message_batches,
         scans = stats.message_scans,
         messages = stats.messages_read,
@@ -127,18 +126,15 @@ pub(super) fn index_chunks_observed(
 fn stage_pending_sessions(tx: &Transaction) -> Result<Vec<PendingChunkSession>> {
     tx.execute_batch(CREATE_CHUNK_MESSAGE_ROWS)?;
     tx.execute(STAGE_CHUNK_MESSAGES, [])?;
-    let sessions: Vec<PendingChunkSession> = {
-        let mut stmt = tx.prepare(concat!(
-            "SELECT s.session_id, s.timestamp, COALESCE(SUM(r.text_bytes), 0)
+    let mut stmt = tx.prepare(concat!(
+        "SELECT s.session_id, s.timestamp, COALESCE(SUM(r.text_bytes), 0)
              FROM sessions s LEFT JOIN chunk_message_rows r ON r.session_id = s.session_id
              WHERE ",
-            chunks_pending!(),
-            " GROUP BY s.session_id ORDER BY s.session_id"
-        ))?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        rows.collect::<StdResult<_, _>>()?
-    };
-    Ok(sessions)
+        chunks_pending!(),
+        " GROUP BY s.session_id ORDER BY s.session_id"
+    ))?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(rows.collect::<StdResult<_, _>>()?)
 }
 
 fn read_chunk_batch(

@@ -1095,49 +1095,13 @@ fn a_session_chunked_to_nothing_is_not_chunked_again_after_a_reopen_until_its_lo
     assert_eq!(index_from_dirs(&mut conn, &opts, true).unwrap().indexed, 1);
     let first = Observer::default();
     index_chunks_observed(&mut conn, &first).unwrap();
-    assert_eq!(
-        first.snapshot()["counts"],
-        serde_json::json!({
-            "chunks_created_committed": 0,
-            "sessions_chunk_pending": 1,
-            "sessions_chunk_remaining": 0,
-            "sessions_chunked_committed": 1,
-            "sessions_chunked_empty": 1,
-        })
-    );
+    assert_eq!(first.snapshot()["counts"], completed_chunk_counts(1, 1, 0));
     assert!(collect_strings(&conn, "SELECT content FROM qa_chunks").is_empty());
 
     drop(conn);
     let mut conn = open_db(&dir.path().join("test.db")).unwrap();
     assert_eq!(index_from_dirs(&mut conn, &opts, true).unwrap().indexed, 0);
-    let (unchanged, lines) = recording();
-    let stats = index_chunks_observed(&mut conn, &unchanged).unwrap();
-    assert_eq!(
-        (
-            stats.message_scans,
-            stats.message_batches,
-            stats.messages_read
-        ),
-        (0, 0, 0),
-        "a session already chunked to nothing costs no FTS scan, no body batch and no message read"
-    );
-    assert_eq!(
-        stable_lines(&lines.borrow()),
-        [
-            "index: chunking: started (not yet complete)",
-            "index: chunking: no pending sessions"
-        ]
-    );
-    assert_eq!(
-        unchanged.snapshot()["counts"],
-        serde_json::json!({
-            "chunks_created_committed": 0,
-            "sessions_chunk_pending": 0,
-            "sessions_chunk_remaining": 0,
-            "sessions_chunked_committed": 0,
-            "sessions_chunked_empty": 0,
-        })
-    );
+    assert_no_pending_chunks(&mut conn);
 
     fs::write(&log.file, format!("{answer}\n{question}")).unwrap();
     assert_eq!(index_from_dirs(&mut conn, &opts, true).unwrap().indexed, 1);
@@ -1145,13 +1109,7 @@ fn a_session_chunked_to_nothing_is_not_chunked_again_after_a_reopen_until_its_lo
     index_chunks_observed(&mut conn, &appended).unwrap();
     assert_eq!(
         appended.snapshot()["counts"],
-        serde_json::json!({
-            "chunks_created_committed": 1,
-            "sessions_chunk_pending": 1,
-            "sessions_chunk_remaining": 0,
-            "sessions_chunked_committed": 1,
-            "sessions_chunked_empty": 0,
-        })
+        completed_chunk_counts(1, 0, 1)
     );
     assert_eq!(
         collect_strings(&conn, "SELECT content FROM qa_chunks"),
@@ -1522,13 +1480,7 @@ fn a_failed_chunk_completion_rolls_back_the_whole_pass_and_the_next_pass_chunks_
     index_chunks_observed(&mut conn, &retry).unwrap();
     assert_eq!(
         retry.snapshot()["counts"],
-        serde_json::json!({
-            "chunks_created_committed": 1,
-            "sessions_chunk_pending": 2,
-            "sessions_chunk_remaining": 0,
-            "sessions_chunked_committed": 2,
-            "sessions_chunked_empty": 1,
-        }),
+        completed_chunk_counts(2, 1, 1),
         "the empty session chunked before the failure is pending again"
     );
     assert_eq!(
@@ -1537,14 +1489,29 @@ fn a_failed_chunk_completion_rolls_back_the_whole_pass_and_the_next_pass_chunks_
     );
 }
 
-#[test]
-fn chunk_pass_with_nothing_pending_reports_no_pending_sessions_and_zero_counts() {
-    let (_dir, mut conn) = setup_test_db();
+fn completed_chunk_counts(sessions: usize, empty: usize, chunks: usize) -> serde_json::Value {
+    serde_json::json!({
+        "chunks_created_committed": chunks,
+        "sessions_chunk_pending": sessions,
+        "sessions_chunk_remaining": 0,
+        "sessions_chunked_committed": sessions,
+        "sessions_chunked_empty": empty,
+    })
+}
+
+fn assert_no_pending_chunks(conn: &mut Connection) {
     let (observer, lines) = recording();
-
-    let stats = index_chunks_observed(&mut conn, &observer).unwrap();
-
+    let stats = index_chunks_observed(conn, &observer).unwrap();
     assert_eq!(stats.chunks_created, 0);
+    assert_eq!(
+        (
+            stats.message_scans,
+            stats.message_batches,
+            stats.messages_read
+        ),
+        (0, 0, 0),
+        "an idle pass costs no FTS scan, no body batch and no message read"
+    );
     assert_eq!(
         stable_lines(&lines.borrow()),
         [
@@ -1554,14 +1521,14 @@ fn chunk_pass_with_nothing_pending_reports_no_pending_sessions_and_zero_counts()
     );
     assert_eq!(
         observer.snapshot()["counts"],
-        serde_json::json!({
-            "chunks_created_committed": 0,
-            "sessions_chunk_pending": 0,
-            "sessions_chunk_remaining": 0,
-            "sessions_chunked_committed": 0,
-            "sessions_chunked_empty": 0,
-        })
+        completed_chunk_counts(0, 0, 0)
     );
+}
+
+#[test]
+fn chunk_pass_with_nothing_pending_reports_no_pending_sessions_and_zero_counts() {
+    let (_dir, mut conn) = setup_test_db();
+    assert_no_pending_chunks(&mut conn);
 }
 
 #[test]
@@ -1593,13 +1560,7 @@ fn chunk_pass_with_pending_sessions_reports_its_stage_lines_and_counts_and_store
     );
     assert_eq!(
         observer.snapshot()["counts"],
-        serde_json::json!({
-            "chunks_created_committed": 1,
-            "sessions_chunk_pending": 3,
-            "sessions_chunk_remaining": 0,
-            "sessions_chunked_committed": 3,
-            "sessions_chunked_empty": 2,
-        })
+        completed_chunk_counts(3, 2, 1)
     );
     assert_eq!(
         collect_strings(
@@ -1614,13 +1575,7 @@ fn chunk_pass_with_pending_sessions_reports_its_stage_lines_and_counts_and_store
     index_chunks_observed(&mut conn, &next).unwrap();
     assert_eq!(
         next.snapshot()["counts"],
-        serde_json::json!({
-            "chunks_created_committed": 0,
-            "sessions_chunk_pending": 1,
-            "sessions_chunk_remaining": 0,
-            "sessions_chunked_committed": 1,
-            "sessions_chunked_empty": 1,
-        }),
+        completed_chunk_counts(1, 1, 0),
         "a second pass on the same connection chunks only the new session"
     );
 }
@@ -1668,19 +1623,17 @@ fn chunk_batches_of_65_interleaved_sessions_preserve_order_and_search_ranges() {
          FROM turns, n ORDER BY turn, i DESC;",
     )
     .unwrap();
-    let observer = Observer::default();
+    let (observer, lines) = recording();
 
     let stats = index_chunks_observed(&mut conn, &observer).unwrap();
 
+    assert!(stable_lines(&lines.borrow()).ends_with(&[
+        "index: chunking: processed=65/65 unprocessed=0 committed=0".to_owned(),
+        "index: chunking: committed".to_owned(),
+    ]));
     assert_eq!(
         observer.snapshot()["counts"],
-        serde_json::json!({
-            "chunks_created_committed": 65,
-            "sessions_chunk_pending": 65,
-            "sessions_chunk_remaining": 0,
-            "sessions_chunked_committed": 65,
-            "sessions_chunked_empty": 0,
-        })
+        completed_chunk_counts(65, 0, 65)
     );
     assert_eq!(
         collect_strings(
