@@ -90,26 +90,22 @@ fn noise_tags_are_removed_from_messages_but_command_output_and_plain_text_stay()
 
 #[test]
 fn iso_timestamps_set_the_session_time_in_utc_milliseconds() {
-    assert_eq!(
-        session_time_of_a_log_whose_only_entry_carries(&json!("2026-03-01T00:00:00Z")),
-        Some(1_772_323_200_000)
-    );
-    assert_eq!(
-        session_time_of_a_log_whose_only_entry_carries(&json!("2026-03-01T12:30:45.123Z")),
-        Some(1_772_368_245_123)
-    );
-    assert_eq!(
-        session_time_of_a_log_whose_only_entry_carries(&json!("2026-03-01T12:30:45.5Z")),
-        Some(1_772_368_245_500)
-    );
-    assert_eq!(
-        session_time_of_a_log_whose_only_entry_carries(&json!("2026-03-01T12:30:45.12Z")),
-        Some(1_772_368_245_120)
-    );
+    for (timestamp, expected) in [
+        ("2026-03-01T00:00:00Z", 1_772_323_200_000),
+        ("2026-03-01T12:30:45.123Z", 1_772_368_245_123),
+        ("2026-03-01T12:30:45.5Z", 1_772_368_245_500),
+        ("2026-03-01T12:30:45.12Z", 1_772_368_245_120),
+    ] {
+        assert_eq!(
+            session_time_of_a_log_whose_only_entry_carries(&json!(timestamp)),
+            Some(expected),
+            "{timestamp}"
+        );
+    }
 }
 
 #[test]
-fn timestamps_that_are_not_utc_strings_leave_the_session_without_a_time() {
+fn invalid_timestamps_leave_the_session_without_a_time() {
     for timestamp in [
         json!("2026-03-01T12:00:00+09:00"),
         json!("2026-03-01T12:00:00+0900"),
@@ -117,6 +113,15 @@ fn timestamps_that_are_not_utc_strings_leave_the_session_without_a_time() {
         json!("2026-03-01T12:00:00.500+09:00"),
         json!("2026-03-01T12:00:00"),
         json!(1_709_251_200_000_i64),
+        Value::Null,
+        json!("2026"),
+        json!("2026-03-01T00:00:00Ü"),
+        json!("2026/03/01T12:00:00Z"),
+        json!("2026-03-01T12:00:00.5xZ"),
+        json!("2026-03-01T24:00:00Z"),
+        json!("2026-03-01T12:60:00Z"),
+        json!("2026-03-01T12:00:60Z"),
+        json!("1900-02-29T00:00:00Z"),
     ] {
         assert_eq!(
             session_time_of_a_log_whose_only_entry_carries(&timestamp),
@@ -124,42 +129,6 @@ fn timestamps_that_are_not_utc_strings_leave_the_session_without_a_time() {
             "{timestamp}"
         );
     }
-}
-
-#[test]
-fn malformed_timestamps_leave_the_session_without_a_time() {
-    assert_eq!(
-        session_time_of_a_log_whose_only_entry_carries(&Value::Null),
-        None
-    );
-    assert_eq!(
-        session_time_of_a_log_whose_only_entry_carries(&json!("2026")),
-        None
-    );
-    assert_eq!(
-        session_time_of_a_log_whose_only_entry_carries(&json!("2026-03-01T00:00:00Ü")),
-        None
-    );
-    assert_eq!(
-        session_time_of_a_log_whose_only_entry_carries(&json!("2026/03/01T12:00:00Z")),
-        None
-    );
-    assert_eq!(
-        session_time_of_a_log_whose_only_entry_carries(&json!("2026-03-01T12:00:00.5xZ")),
-        None
-    );
-    assert_eq!(
-        session_time_of_a_log_whose_only_entry_carries(&json!("2026-03-01T24:00:00Z")),
-        None
-    );
-    assert_eq!(
-        session_time_of_a_log_whose_only_entry_carries(&json!("2026-03-01T12:60:00Z")),
-        None
-    );
-    assert_eq!(
-        session_time_of_a_log_whose_only_entry_carries(&json!("2026-03-01T12:00:60Z")),
-        None
-    );
 }
 
 #[test]
