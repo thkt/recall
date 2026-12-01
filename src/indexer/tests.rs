@@ -2,6 +2,7 @@ mod refresh;
 mod reuse;
 
 use std::ffi::OsString;
+use std::iter;
 use std::slice;
 use std::time::{Duration, SystemTime};
 
@@ -1170,29 +1171,57 @@ fn legacy_ranges_are_backfilled_only_when_every_stored_chunk_matches_in_order() 
 }
 
 #[test]
-fn unreadable_text_is_an_error_even_when_the_stored_role_would_be_skipped() {
-    let (_dir, mut conn) = setup_test_db();
-    seed_session(&conn, "s1");
-    seed_message(&conn, "user", "question");
-    conn.execute(
-        "INSERT INTO messages (session_id, role, text) VALUES ('s1', 'other', X'FF')",
-        [],
-    )
-    .unwrap();
-    let rejected_blob_text = |error: Option<anyhow::Error>| {
-        matches!(
-            error.as_ref().and_then(anyhow::Error::downcast_ref),
-            Some(rusqlite::Error::InvalidColumnType(_, name, Type::Blob)) if name == "text"
-        )
-    };
-    assert!(rejected_blob_text(index_chunks(&mut conn).err()));
-    assert!(collect_strings(&conn, "SELECT content FROM qa_chunks").is_empty());
-    seed_legacy_chunk(&conn, 1, "question");
-    assert!(rejected_blob_text(backfill_rowid_ranges(&mut conn).err()));
-    assert_eq!(
-        query_i64(&conn, "SELECT src_rowid_lo IS NULL FROM qa_chunks"),
-        1
-    );
+fn invalid_legacy_columns_abort_without_marking_sessions_or_backfilling_ranges() {
+    for (column, corrupt) in [
+        (
+            "text",
+            "INSERT INTO messages(session_id, role, text) VALUES ('s1', 'other', x'ff')",
+        ),
+        ("timestamp", "UPDATE sessions SET timestamp = x'ff'"),
+        ("content", "UPDATE qa_chunks SET content = x'ff'"),
+        ("file_path", "UPDATE sessions SET file_path = x'ff'"),
+    ] {
+        let (_dir, mut conn) = setup_test_db();
+        seed_session(&conn, "s1");
+        seed_message(&conn, "user", "question");
+        let rejected = |error: Option<anyhow::Error>| {
+            matches!(
+                error.as_ref().and_then(anyhow::Error::downcast_ref),
+                Some(rusqlite::Error::InvalidColumnType(_, name, Type::Blob)) if name == column
+            )
+        };
+        if column == "text" {
+            conn.execute(corrupt, []).unwrap();
+            assert!(
+                rejected(index_chunks(&mut conn).err()),
+                "unknown role with unreadable text"
+            );
+            assert_eq!(query_i64(&conn, "SELECT count(*) FROM qa_chunks"), 0);
+        }
+        seed_legacy_chunk(&conn, 1, "question");
+        if column != "text" {
+            conn.execute(corrupt, []).unwrap();
+        }
+        let result = if column == "file_path" {
+            backfill_session_files(&mut conn, iter::empty(), |_, _| {
+                panic!("invalid pending row was visited")
+            })
+        } else {
+            backfill_rowid_ranges(&mut conn)
+        };
+        assert!(rejected(result.err()), "{column}");
+        assert_eq!(
+            query_i64(
+                &conn,
+                "SELECT src_rowid_lo IS NULL AND src_rowid_hi IS NULL FROM qa_chunks"
+            ),
+            1
+        );
+        assert_eq!(
+            query_i64(&conn, "SELECT files_scanned IS NULL FROM sessions"),
+            1
+        );
+    }
 }
 
 #[test]
@@ -1273,7 +1302,21 @@ fn legacy_file_backfill_retries_only_unseen_or_unreadable_known_sources() {
     ]);
     let pending = "SELECT session_id FROM sessions WHERE files_scanned IS NULL ORDER BY session_id";
     let files = "SELECT session_id || ' ' || path FROM session_files ORDER BY session_id";
-    assert_eq!(backfill_session_files(&mut conn, &inputs, None).unwrap(), 3);
+    let run = |conn: &mut Connection, inputs: &HashSet<PathBuf>, pending| {
+        let paths = inputs.iter().map(|path| {
+            assert_ne!(pending, 0, "completed sessions need no input lookup");
+            path.as_path()
+        });
+        let mut visited = 0;
+        let marked = backfill_session_files(conn, paths, |done, total| {
+            assert_eq!((done, total), (visited, pending));
+            visited += 1;
+        })
+        .unwrap();
+        assert_eq!(visited, pending);
+        marked
+    };
+    assert_eq!(run(&mut conn, &inputs, 5), 3);
     assert_eq!(collect_strings(&conn, pending), ["unreadable", "unseen"]);
     assert!(collect_strings(&conn, files).is_empty());
     assert_eq!(
@@ -1291,10 +1334,7 @@ fn legacy_file_backfill_retries_only_unseen_or_unreadable_known_sources() {
         inputs.insert(path(name));
     }
     for expected_marked in [2, 0] {
-        assert_eq!(
-            backfill_session_files(&mut conn, &inputs, None).unwrap(),
-            expected_marked
-        );
+        assert_eq!(run(&mut conn, &inputs, expected_marked), expected_marked);
         assert!(collect_strings(&conn, pending).is_empty());
         assert!(load_parse_diagnostics(&conn).unwrap().is_empty());
         assert_eq!(
@@ -2176,215 +2216,137 @@ const ROLLOUT_TURNS: &str = concat!(
     "\n",
 );
 
-fn compress_log(plain: &Path) -> PathBuf {
-    let compressed = plain.with_file_name(format!(
-        "{}.zst",
-        plain.file_name().unwrap().to_str().unwrap()
-    ));
-    let body = fs::read(plain).unwrap();
-    fs::write(&compressed, zstd::encode_all(body.as_slice(), 0).unwrap()).unwrap();
-    compressed
-}
-
-fn session_row(conn: &Connection) -> Vec<String> {
-    collect_strings(
-        conn,
-        "SELECT json_array(session_id, file_path, slug, project, timestamp) FROM sessions",
-    )
-}
-
 const ROLLOUT_META: &str = r#"{"timestamp":"2026-04-27T00:00:00Z","type":"session_meta","payload":{"id":"01900000-0000-7000-8000-000000000001","cwd":"/proj"}}"#;
 
-fn session_identity_without_its_path(conn: &Connection) -> Vec<String> {
-    collect_strings(
-        conn,
-        "SELECT json_array(session_id, slug, project, timestamp) FROM sessions",
-    )
-}
-
-fn assert_rollout_relocated(body: &str, archive: bool) {
-    let (_db, mut conn) = setup_test_db();
-    let roots = CodexRoots::new();
-    let opts = IndexOptions {
-        codex_archived_dir: archive.then_some(roots.archived.as_path()),
-        ..roots.opts()
-    };
-    let live = roots.day.join(ROLLOUT_NAME);
-    fs::write(&live, body).unwrap();
-    scan_and_chunk(&mut conn, &opts, true);
-    assert_eq!(embed_test_chunks(&mut conn), 1);
-    let identity = session_identity_without_its_path(&conn);
-    let vectors = chunk_vectors_without_ids(&conn);
-
-    let mut moved = compress_log(&live);
-    if archive {
-        let archived = roots.archived.join(moved.file_name().unwrap());
-        fs::rename(&moved, &archived).unwrap();
-        moved = archived;
-    }
-    fs::remove_file(live).unwrap();
-    let stats = index_from_dirs(&mut conn, &opts, true).unwrap();
-
-    assert_eq!(stats.total_sessions, 1);
-    assert!(stats.skipped_roots.is_empty());
-    assert_eq!(
-        collect_strings(&conn, "SELECT file_path FROM sessions"),
-        [moved.to_str().unwrap()]
-    );
-    assert_eq!(session_identity_without_its_path(&conn), identity);
-    assert_eq!(chunk_vectors_without_ids(&conn), vectors);
-    index_chunks(&mut conn).unwrap();
-    assert_reported_diagnostics(stats.unresolved_files, &conn, &[]);
-}
-
 #[test]
-fn relocating_a_rollout_keeps_its_identity_and_vectors_with_or_without_metadata() {
+fn codex_rollouts_keep_their_identity_and_vectors_through_compression_and_relocation() {
     for archive in [false, true] {
         for body in [
-            &format!("{ROLLOUT_META}\n{ROLLOUT_TURNS}")[..],
-            ROLLOUT_TURNS,
+            format!("{ROLLOUT_META}\n{ROLLOUT_TURNS}"),
+            ROLLOUT_TURNS.into(),
         ] {
-            assert_rollout_relocated(body, archive);
+            let (_db, mut conn) = setup_test_db();
+            let roots = CodexRoots::new();
+            let opts = IndexOptions {
+                codex_archived_dir: archive.then_some(roots.archived.as_path()),
+                ..roots.opts()
+            };
+            let plain = roots.day.join(ROLLOUT_NAME);
+            let mut compressed = plain.with_added_extension("zst");
+            fs::write(&plain, &body).unwrap();
+            fs::write(&compressed, zstd::encode_all(body.as_bytes(), 0).unwrap()).unwrap();
+
+            let first = scan_and_chunk(&mut conn, &opts, true);
+            assert_eq!((first.indexed, first.total_sessions), (1, 1));
+            assert_eq!(embed_test_chunks(&mut conn), 1);
+            let identity = |conn: &Connection| {
+                collect_strings(
+                    conn,
+                    "SELECT json_array(session_id, slug, project, timestamp) FROM sessions",
+                )
+            };
+            let owner = |conn: &Connection| collect_strings(conn, "SELECT file_path FROM sessions");
+            let saved = identity(&conn);
+            let vectors = chunk_vectors_without_ids(&conn);
+            assert!(!vectors.is_empty());
+            assert_eq!(index_from_dirs(&mut conn, &opts, true).unwrap().indexed, 0);
+            assert_eq!(owner(&conn), [plain.to_str().unwrap()]);
+
+            if archive {
+                let archived = roots.archived.join(compressed.file_name().unwrap());
+                fs::rename(&compressed, &archived).unwrap();
+                compressed = archived;
+            }
+            fs::remove_file(&plain).unwrap();
+            let moved = scan_and_chunk(&mut conn, &opts, true);
+            assert_eq!(moved.total_sessions, 1);
+            assert!(moved.skipped_roots.is_empty());
+            assert_reported_diagnostics(moved.unresolved_files, &conn, &[]);
+            assert_eq!(owner(&conn), [compressed.to_str().unwrap()]);
+            assert_eq!(identity(&conn), saved);
+            assert_eq!(chunk_vectors_without_ids(&conn), vectors);
+
+            // A shadowed archive still exists, but cannot supply legacy file links.
+            let twin = compressed.with_extension("");
+            conn.execute("UPDATE sessions SET files_scanned = NULL", [])
+                .unwrap();
+            for shadowed in [true, false] {
+                if shadowed {
+                    fs::write(&twin, "").unwrap();
+                } else {
+                    fs::remove_file(&twin).unwrap();
+                }
+                let scan = index_from_dirs(&mut conn, &opts, true).unwrap();
+                settle(&mut conn, &scan, &Observer::default()).unwrap();
+                assert_eq!(
+                    query_i64(
+                        &conn,
+                        "SELECT COUNT(*) FROM sessions WHERE files_scanned IS NULL"
+                    ),
+                    i64::from(shadowed)
+                );
+                assert_eq!(owner(&conn), [compressed.to_str().unwrap()]);
+                assert_eq!(identity(&conn), saved);
+                assert_eq!(chunk_vectors_without_ids(&conn), vectors);
+            }
         }
     }
 }
 
 #[test]
-fn plain_codex_log_is_indexed_once_when_its_compressed_copy_sits_beside_it() {
-    let (_db, mut conn) = setup_test_db();
+fn only_supported_session_logs_are_indexed_and_a_broken_codex_frame_keeps_its_own_diagnostic() {
     let roots = CodexRoots::new();
-    let plain = roots.day.join(ROLLOUT_NAME);
-    fs::write(&plain, ROLLOUT_TURNS).unwrap();
-    compress_log(&plain);
-    let opts = roots.opts();
-
-    let first = scan_and_chunk(&mut conn, &opts, true);
-    let second = index_from_dirs(&mut conn, &opts, true).unwrap();
-
-    assert_eq!((first.indexed, first.total_sessions), (1, 1));
-    assert_eq!(
-        second.indexed, 0,
-        "while Codex compresses a log, the plain file and its .zst copy coexist; indexing both would make each run replace the session row with the other path"
-    );
-    assert_eq!(
-        collect_strings(&conn, "SELECT file_path FROM sessions"),
-        [plain.to_str().unwrap()]
-    );
-}
-
-#[test]
-fn compressed_codex_log_keeps_its_session_while_an_empty_plain_copy_sits_beside_it() {
-    let (_db, mut conn) = setup_test_db();
-    let roots = CodexRoots::new();
-    let plain = roots.day.join(ROLLOUT_NAME);
-    fs::write(&plain, ROLLOUT_TURNS).unwrap();
-    compress_log(&plain);
-    fs::remove_file(&plain).unwrap();
-    let opts = roots.opts();
-    scan_and_chunk(&mut conn, &opts, true);
-    embed_test_chunks(&mut conn);
-    conn.execute("UPDATE sessions SET files_scanned = NULL", [])
-        .unwrap();
-    let row_before = session_row(&conn);
-    let vectors_before = chunk_vectors_without_ids(&conn);
-    assert!(!vectors_before.is_empty());
-
-    fs::write(&plain, "").unwrap();
-    let scanned = index_from_dirs(&mut conn, &opts, true).unwrap();
-    settle(&mut conn, &scanned, &Observer::default()).unwrap();
-    let pending = "SELECT COUNT(*) FROM sessions WHERE files_scanned IS NULL";
-    assert_eq!(query_i64(&conn, pending), 1);
-    assert_eq!(session_row(&conn), row_before);
-    assert_eq!(chunk_vectors_without_ids(&conn), vectors_before);
-
-    fs::remove_file(plain).unwrap();
-    let scanned = index_from_dirs(&mut conn, &opts, true).unwrap();
-    settle(&mut conn, &scanned, &Observer::default()).unwrap();
-    assert_eq!(query_i64(&conn, pending), 0);
-    assert_eq!(chunk_vectors_without_ids(&conn), vectors_before);
-}
-
-#[test]
-fn compressed_logs_are_indexed_only_from_codex_roots() {
-    let (_db, mut conn) = setup_test_db();
-    let tmp = TempDir::new().unwrap();
-    let claude_dir = tmp.path().join("claude_projects");
-    let codex_dir = tmp.path().join("codex_sessions");
-    fs::create_dir_all(&claude_dir).unwrap();
-    fs::create_dir_all(&codex_dir).unwrap();
-    fs::write(
-        claude_dir.join("a.jsonl.zst"),
-        zstd::encode_all(FRESHNESS_QUESTION.as_bytes(), 0).unwrap(),
-    )
-    .unwrap();
-    fs::write(
-        claude_dir.join("b.zst"),
-        zstd::encode_all(FRESHNESS_QUESTION.as_bytes(), 0).unwrap(),
-    )
-    .unwrap();
-    fs::write(claude_dir.join("c.jsonl.gz"), FRESHNESS_QUESTION).unwrap();
-    let codex_log = codex_dir
-        .join("rollout-2026-04-27T00-00-00-01900000-0000-7000-8000-000000000002.jsonl.zst");
-    fs::write(
-        &codex_log,
-        zstd::encode_all(rollout_body(2, "compressed").as_bytes(), 0).unwrap(),
-    )
-    .unwrap();
-    fs::write(
-        codex_dir.join("b.zst"),
-        zstd::encode_all(rollout_body(3, "bare zst").as_bytes(), 0).unwrap(),
-    )
-    .unwrap();
-    fs::write(codex_dir.join("c.jsonl.gz"), rollout_body(4, "gz")).unwrap();
-
-    let stats = index_from_dirs(
-        &mut conn,
-        &IndexOptions::incremental(&claude_dir, &codex_dir),
-        true,
-    )
-    .unwrap();
-
-    assert_eq!(
-        collect_strings(&conn, "SELECT session_id FROM sessions"),
-        ["01900000-0000-7000-8000-000000000002"]
-    );
-    assert_eq!(
-        collect_strings(&conn, "SELECT file_path FROM sessions"),
-        [codex_log.to_str().unwrap()]
-    );
-    index_chunks(&mut conn).unwrap();
-    assert_reported_diagnostics(stats.unresolved_files, &conn, &[]);
-}
-
-#[test]
-fn undecodable_compressed_codex_log_is_reported_as_a_read_error_and_other_sessions_index() {
-    let (_db, mut conn) = setup_test_db();
-    let tmp = TempDir::new().unwrap();
-    let claude_dir = tmp.path().join("claude_projects");
-    let codex_dir = tmp.path().join("codex_sessions");
-    let day_dir = codex_dir.join("2026/04/27");
-    fs::create_dir_all(&day_dir).unwrap();
-    fs::write(day_dir.join(ROLLOUT_NAME), ROLLOUT_TURNS).unwrap();
-    let corrupt =
-        day_dir.join("rollout-2026-04-27T00-00-00-01900000-0000-7000-8000-000000000002.jsonl.zst");
-    let mut truncated = zstd::encode_all(ROLLOUT_TURNS.as_bytes(), 0).unwrap();
-    truncated.truncate(truncated.len() / 2);
-    fs::write(&corrupt, truncated).unwrap();
-
-    let stats = index_from_dirs(
-        &mut conn,
-        &IndexOptions::incremental(&claude_dir, &codex_dir),
-        true,
-    )
-    .unwrap();
-
-    assert_eq!((stats.indexed, stats.total_sessions), (1, 1));
-    index_chunks(&mut conn).unwrap();
-    assert_reported_diagnostics(
-        stats.unresolved_files,
-        &conn,
-        &[diagnostic(&corrupt, Source::Codex, NO_LINE_ERRORS, true)],
-    );
+    fs::create_dir_all(&roots.claude).unwrap();
+    // A matching basename in another root is a separate log.
+    let good = roots
+        .archived
+        .join(ROLLOUT_NAME)
+        .with_added_extension("zst");
+    let corrupt = roots.day.join(rollout_name(3)).with_added_extension("zst");
+    fs::write(roots.day.join(ROLLOUT_NAME), ROLLOUT_TURNS).unwrap();
+    let frame = zstd::encode_all(rollout_body(2, "compressed").as_bytes(), 0).unwrap();
+    fs::write(&good, &frame).unwrap();
+    let claude = zstd::encode_all(FRESHNESS_QUESTION.as_bytes(), 0).unwrap();
+    for (dir, name, bytes) in [
+        (&roots.claude, "a.jsonl.zst", claude.as_slice()),
+        (&roots.claude, "b.zst", &claude),
+        (&roots.claude, "c.jsonl.gz", FRESHNESS_QUESTION.as_bytes()),
+        (&roots.day, "b.zst", &frame),
+        (&roots.day, "c.jsonl.gz", rollout_body(4, "gz").as_bytes()),
+    ] {
+        fs::write(dir.join(name), bytes).unwrap();
+    }
+    for broken in [false, true] {
+        let (_db, mut conn) = setup_test_db();
+        let mut diagnostics = Vec::new();
+        if broken {
+            fs::write(&corrupt, &frame[..frame.len() / 2]).unwrap();
+            diagnostics.push(diagnostic(&corrupt, Source::Codex, NO_LINE_ERRORS, true));
+        }
+        let observer = Observer::default();
+        let scan = index_from_dirs_observed(&mut conn, &roots.opts(), true, &observer).unwrap();
+        assert_eq!(
+            observer.snapshot()["counts"]["files_discovered"],
+            2 + usize::from(broken)
+        );
+        assert_eq!((scan.indexed, scan.total_sessions), (2, 2));
+        assert_eq!(
+            session_ids(&conn),
+            [
+                "01900000-0000-7000-8000-000000000002",
+                ROLLOUT_NAME.strip_suffix(".jsonl").unwrap()
+            ]
+        );
+        assert_eq!(
+            collect_strings(&conn, "SELECT file_path FROM sessions ORDER BY session_id"),
+            [
+                good.to_str().unwrap(),
+                roots.day.join(ROLLOUT_NAME).to_str().unwrap()
+            ]
+        );
+        index_chunks(&mut conn).unwrap();
+        assert_reported_diagnostics(scan.unresolved_files, &conn, &diagnostics);
+    }
 }
 
 fn rollout_name(n: u8) -> String {

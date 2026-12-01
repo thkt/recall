@@ -184,42 +184,52 @@ fn help_exits_success() {
 }
 
 #[test]
-fn show_without_database_exits_usage() {
+fn show_search_and_classify_preview_report_a_missing_database_without_creating_it() {
     let dir = TempDir::new().unwrap();
-
-    assert_text(
-        recall(dir.path()).args(["show", "deadbeef"]),
-        64,
-        "",
-        "error: Database not found. Run `recall index` first.\n",
-    );
-    assert_eq!(listing(dir.path()), Vec::<String>::new());
-}
-
-#[test]
-fn search_without_an_index_says_to_run_recall_index_and_creates_no_file() {
-    let dir = TempDir::new().unwrap();
-
-    assert_text(
-        recall(dir.path()).args(["search", "anything"]),
-        0,
-        "",
-        NO_SESSIONS_INDEXED,
-    );
-    assert_eq!(listing(dir.path()), Vec::<String>::new());
-}
-
-#[test]
-fn a_bare_word_runs_a_search_for_it() {
-    let dir = TempDir::new().unwrap();
-
-    assert_text(
-        recall(dir.path()).arg("someword"),
-        0,
-        "",
-        NO_SESSIONS_INDEXED,
-    );
-    assert_eq!(listing(dir.path()), Vec::<String>::new());
+    for (file, all) in [("recall.db", false), ("absent/nested/recall.db", true)] {
+        let db = dir.path().join(file);
+        for (args, code, message) in [
+            (
+                &["show", "deadbeef"][..],
+                64,
+                "error: Database not found. Run `recall index` first.\n",
+            ),
+            (&["search", "anything"], 0, NO_SESSIONS_INDEXED),
+            (&["someword"], 0, NO_SESSIONS_INDEXED),
+        ] {
+            assert_text(
+                recall(dir.path()).env("RECALL_DB", &db).args(args),
+                code,
+                "",
+                message,
+            );
+            assert!(listing(dir.path()).is_empty());
+        }
+        assert_json(
+            recall(dir.path())
+                .env("RECALL_DB", &db)
+                .args(["search", "anything", "--json"]),
+            &serde_json::json!({"data":{"results":[]},"degraded":false,"notes":[]}),
+            NO_SESSIONS_INDEXED,
+        );
+        let mut preview = recall(dir.path());
+        preview
+            .arg("--db-path")
+            .arg(&db)
+            .args(["classify", "--dry-run", "--json"]);
+        if all {
+            preview.arg("--all");
+        }
+        assert_json(
+            &mut preview,
+            &serde_json::json!({
+                "data":{"automated":0,"classified":0,"dry_run":true,"interactive":0},
+                "degraded":false,"notes":[]
+            }),
+            "",
+        );
+        assert!(listing(dir.path()).is_empty());
+    }
 }
 
 #[test]
@@ -775,35 +785,6 @@ fn classify_reports_and_dry_run_previews() {
         "classified 2 session(s): 1 automated, 1 interactive\n",
         "",
     );
-}
-
-#[test]
-fn classify_preview_of_missing_database_keeps_the_path_absent() {
-    let dir = TempDir::new().unwrap();
-    let nothing_classified = serde_json::json!({
-        "data": {"automated": 0, "classified": 0, "dry_run": true, "interactive": 0},
-        "degraded": false,
-        "notes": [],
-    });
-
-    assert_json(
-        recall(dir.path())
-            .arg("--db-path")
-            .arg(dir.path().join("recall.db"))
-            .args(["classify", "--dry-run", "--json"]),
-        &nothing_classified,
-        "",
-    );
-    assert_eq!(listing(dir.path()), Vec::<String>::new());
-    assert_json(
-        recall(dir.path())
-            .arg("--db-path")
-            .arg(dir.path().join("absent/nested/recall.db"))
-            .args(["classify", "--dry-run", "--json", "--all"]),
-        &nothing_classified,
-        "",
-    );
-    assert_eq!(listing(dir.path()), Vec::<String>::new());
 }
 
 fn index_claude_sessions(dir: &Path, sessions: &[(&str, &[&str])]) {

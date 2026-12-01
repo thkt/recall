@@ -52,7 +52,7 @@ pub struct IndexStats {
     pub elapsed_secs: f64,
     pub skipped_roots: Vec<SkippedRoot>,
     pub preserved_embedded: usize,
-    backfill_sources: HashSet<PathBuf>,
+    backfill_sources: Vec<(PathBuf, Source)>,
 }
 
 #[derive(Default)]
@@ -484,7 +484,7 @@ pub(crate) fn index_from_dirs_observed(
         elapsed_secs: start.elapsed().as_secs_f64(),
         skipped_roots,
         preserved_embedded: totals.preserved_embedded,
-        backfill_sources: scan.inputs.into_iter().map(|(path, _)| path).collect(),
+        backfill_sources: scan.inputs,
     })
 }
 
@@ -508,11 +508,14 @@ pub(crate) fn settle(
             "linked legacy chunks to rowid ranges"
         );
     }
-    let on_backfill_progress = |done: usize, total: usize| {
-        backfill.progress(done, total);
-    };
-    let scanned_backfilled =
-        backfill_session_files(conn, &scanned.backfill_sources, Some(&on_backfill_progress))?;
+    let scanned_backfilled = backfill_session_files(
+        conn,
+        scanned
+            .backfill_sources
+            .iter()
+            .map(|(path, _)| path.as_path()),
+        |done, total| backfill.progress(done, total),
+    )?;
     let parse_diagnostics = load_parse_diagnostics(conn)?;
     if scanned_backfilled > 0 {
         debug!(

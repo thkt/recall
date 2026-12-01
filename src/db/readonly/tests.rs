@@ -61,100 +61,80 @@ fn an_unwritable_directory_requires_copying_the_wal_with_the_database() {
     }
 }
 
+fn assert_read_only_session(db: &Path, expected_tier: OpenTier) {
+    let (conn, tier) = open_db_readonly(db).unwrap();
+    assert_eq!(tier, expected_tier);
+    assert_eq!(
+        collect_strings(&conn, "SELECT session_id FROM sessions"),
+        ["s1"]
+    );
+    assert_eq!(
+        conn.query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        30_000
+    );
+    assert_eq!(
+        conn.execute("CREATE TABLE probe_write (x INTEGER)", [])
+            .unwrap_err()
+            .to_string(),
+        "attempt to write a readonly database"
+    );
+}
+
 #[test]
-fn a_read_only_open_in_a_writable_directory_opens_the_live_database_and_rejects_writes() {
-    let dir = tempfile::TempDir::new().unwrap();
+fn a_read_only_open_in_a_writable_directory_reads_the_live_wal() {
+    let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("recall.db");
-    let uncheckpointed_writer = open_db(&db).unwrap();
-    seed_session(&uncheckpointed_writer, "s1");
-
-    let (conn, tier) = open_db_readonly(&db).unwrap();
-    let error = conn
-        .execute("CREATE TABLE probe_write (x INTEGER)", [])
-        .unwrap_err();
-
-    assert_eq!(
-        (
-            tier,
-            collect_strings(&conn, "SELECT session_id FROM sessions"),
-            error.to_string()
-        ),
-        (
-            OpenTier::Direct,
-            vec!["s1".to_owned()],
-            "attempt to write a readonly database".to_owned()
-        )
-    );
+    let writer = open_db(&db).unwrap();
+    seed_session(&writer, "s1");
+    assert_read_only_session(&db, OpenTier::Direct);
 }
 
-#[test]
-fn a_read_only_open_of_a_missing_database_fails_without_creating_any_file() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let missing = dir.path().join("nope.db");
-
-    let error = open_db_readonly(&missing).err().unwrap();
-
+fn assert_missing_db(parent: &Path, missing: &Path) {
+    let before = file_names(parent);
     assert_eq!(
-        (error.to_string(), file_names(dir.path())),
-        (
-            format!("unable to open database file: {}", missing.display()),
-            Vec::<String>::new()
-        )
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn a_read_only_open_of_a_missing_database_in_a_read_only_directory_fails_with_the_path_it_was_given()
- {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = tempfile::TempDir::new().unwrap();
-    let missing = dir.path().join("nope.db");
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
-
-    if root_skip::skip_if_root(dir.path()) {
-        return;
-    }
-
-    let result = open_db_readonly(&missing);
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
-
-    assert_eq!(
-        result.err().unwrap().to_string(),
+        open_db_readonly(missing).unwrap_err().to_string(),
         format!("unable to open database file: {}", missing.display())
     );
+    assert_eq!(file_names(parent), before);
+}
+
+#[test]
+fn a_missing_database_or_parent_fails_without_creating_files() {
+    let dir = tempfile::tempdir().unwrap();
+    for path in ["absent.db", "absent/recall.db"] {
+        assert_missing_db(dir.path(), &dir.path().join(path));
+    }
 }
 
 #[cfg(unix)]
 #[test]
-fn a_database_in_a_read_only_directory_whose_name_holds_uri_delimiters_opens_from_its_last_checkpoint()
- {
-    use std::os::unix::fs::PermissionsExt;
+fn an_unwritable_directory_with_uri_delimiters_reads_its_checkpoint_or_reports_the_missing_path() {
+    use std::{mem::DropGuard, os::unix::fs::PermissionsExt};
 
-    let root = tempfile::TempDir::new().unwrap();
-    let uri_delimiters_and_a_multibyte_character = "a%20b#c?d日";
-    let dir = root.path().join(uri_delimiters_and_a_multibyte_character);
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("a%20b#c?d日");
     fs::create_dir(&dir).unwrap();
     let db = dir.join("recall.db");
     seed_session(&open_db(&db).unwrap(), "s1");
+    let before = fs::read(&db).unwrap();
+    let alias = root.path().join("a b#c?d日");
+    fs::create_dir(&alias).unwrap();
+    seed_session(&open_db(&alias.join("recall.db")).unwrap(), "wrong-db");
+    let corrupt = dir.join("corrupt.db");
+    fs::write(&corrupt, [b'x'; 100]).unwrap();
+    let permissions = fs::metadata(&dir).unwrap().permissions();
+    let _restore = DropGuard::new(&dir, |dir| fs::set_permissions(dir, permissions).unwrap());
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
-
-    if root_skip::skip_if_root(&dir) {
-        return;
+    if !root_skip::skip_if_root(&dir) {
+        assert_missing_db(&dir, &dir.join("absent.db"));
+        assert_eq!(
+            open_db_readonly(&corrupt).unwrap_err().to_string(),
+            "file is not a database"
+        );
+        assert_read_only_session(&db, OpenTier::Immutable);
+        assert!(fs::read(&db).unwrap() == before);
     }
-
-    let opened = open_db_readonly(&db);
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let (conn, tier) = opened.unwrap();
-    assert_eq!(
-        (
-            tier,
-            collect_strings(&conn, "SELECT session_id FROM sessions")
-        ),
-        (OpenTier::Immutable, vec!["s1".to_owned()])
-    );
 }
 
 #[cfg(unix)]
@@ -185,126 +165,55 @@ fn failing_to_remove_the_write_probe_warns_with_its_path_and_the_error() {
 }
 
 #[cfg(target_os = "macos")]
-fn shm_path(path: &Path) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push("-shm");
-    PathBuf::from(s)
-}
+#[test]
+fn a_read_only_mount_without_shared_memory_opens_the_checkpoint_and_requires_a_copy() {
+    use std::{mem::DropGuard, process::Command};
 
-#[cfg(target_os = "macos")]
-struct ReadOnlyMount {
-    mountpoint: tempfile::TempDir,
-    _dmg_dir: tempfile::TempDir,
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for ReadOnlyMount {
-    fn drop(&mut self) {
-        use std::process::Command;
-
+    let stage = tempfile::tempdir().unwrap();
+    let src = stage.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let db = src.join("recall.db");
+    seed_session(&open_db(&db).unwrap(), "s1");
+    let _ = fs::remove_file(src.join("recall.db-shm"));
+    fs::write(wal_path(&db), b"synthetic-uncommitted-wal-bytes").unwrap();
+    let dmg = stage.path().join("recall.dmg");
+    let run = |cmd: &mut Command| {
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{cmd:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(Command::new("hdiutil")
+        .args(["create", "-volname", "recalltest", "-srcfolder"])
+        .arg(&src)
+        .args(["-fs", "HFS+", "-format", "UDZO", "-ov"])
+        .arg(&dmg));
+    let mount = tempfile::tempdir().unwrap();
+    run(Command::new("hdiutil")
+        .args(["attach", "-readonly", "-nobrowse", "-mountpoint"])
+        .arg(mount.path())
+        .arg(&dmg));
+    let _mounted = DropGuard::new(mount.path(), |path| {
         match Command::new("hdiutil")
             .args(["detach", "-force", "-quiet"])
-            .arg(self.mountpoint.path())
+            .arg(path)
             .status()
         {
             Ok(status) if status.success() => {}
             result => eprintln!(
                 "hdiutil detach {} failed ({result:?}); the recalltest volume may stay mounted",
-                self.mountpoint.path().display()
+                path.display()
             ),
         }
-    }
-}
+    });
 
-#[cfg(target_os = "macos")]
-impl ReadOnlyMount {
-    fn db_path(&self) -> PathBuf {
-        self.mountpoint.path().join("recall.db")
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn attach_readonly_wal_only_db() -> ReadOnlyMount {
-    use std::process::Command;
-
-    let stage = tempfile::TempDir::new().unwrap();
-    let src_dir = stage.path().join("src");
-    fs::create_dir(&src_dir).unwrap();
-    let db_path = src_dir.join("recall.db");
-    {
-        let conn = open_db(&db_path).unwrap();
-        drop(conn);
-    }
-    fs::remove_file(shm_path(&db_path)).ok();
-    fs::write(wal_path(&db_path), b"synthetic-uncommitted-wal-bytes").unwrap();
-
-    let dmg_path = stage.path().join("recall.dmg");
-    let create = Command::new("hdiutil")
-        .args(["create", "-volname", "recalltest", "-srcfolder"])
-        .arg(&src_dir)
-        .args(["-fs", "HFS+", "-format", "UDZO", "-ov"])
-        .arg(&dmg_path)
-        .output()
-        .expect("failed to spawn hdiutil create");
-    assert!(
-        create.status.success(),
-        "hdiutil create failed: {}",
-        String::from_utf8_lossy(&create.stderr)
-    );
-
-    let mountpoint = tempfile::TempDir::new().unwrap();
-    let attach = Command::new("hdiutil")
-        .args(["attach", "-readonly", "-nobrowse", "-mountpoint"])
-        .arg(mountpoint.path())
-        .arg(&dmg_path)
-        .output()
-        .expect("failed to spawn hdiutil attach");
-    assert!(
-        attach.status.success(),
-        "hdiutil attach failed: {}",
-        String::from_utf8_lossy(&attach.stderr)
-    );
-
-    ReadOnlyMount {
-        mountpoint,
-        _dmg_dir: stage,
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn a_read_only_mount_without_shared_memory_opens_the_checkpoint_and_requires_a_copy() {
-    let mount = attach_readonly_wal_only_db();
-
-    let (conn, tier) = open_db_readonly(&mount.db_path())
-        .expect("open_db_readonly must succeed via the immutable fallback");
+    let db = mount.path().join("recall.db");
+    assert_read_only_session(&db, OpenTier::Immutable);
     assert_eq!(
-        tier,
-        OpenTier::Immutable,
-        "a read-only mount without -shm must select the immutable tier"
-    );
-
-    conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
-        .expect("sqlite_master read must succeed (no SQLITE_CANTOPEN error 14)");
-    assert_eq!(
-        tier.stale_wal_note(&mount.db_path()).as_deref(),
+        OpenTier::Immutable.stale_wal_note(&db).as_deref(),
         Some(READ_ONLY_DIR_NOTE)
-    );
-}
-
-#[test]
-fn a_read_only_open_under_a_missing_directory_fails_without_creating_the_directory() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let db = dir.path().join("nonexistent_subdir").join("recall.db");
-
-    let error = open_db_readonly(&db).err().unwrap();
-
-    assert_eq!(
-        (error.to_string(), file_names(dir.path())),
-        (
-            format!("unable to open database file: {}", db.display()),
-            Vec::<String>::new()
-        )
     );
 }
 
