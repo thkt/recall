@@ -43,42 +43,14 @@ fn fusion_of_no_hits_is_empty() {
 }
 
 #[test]
-fn a_fresh_session_overtakes_a_year_old_one_that_scored_ten_percent_higher() {
-    let mut results = vec![("old".to_owned(), 1.1), ("new".to_owned(), 1.0)];
-
-    Ranking::Fused.apply_recency(
-        &mut results,
-        |sid| {
-            (
-                sid.as_str(),
-                match sid.as_str() {
-                    "new" => Some(NOW_MS),
-                    _ => Some(NOW_MS - 365 * MS_PER_DAY),
-                },
-            )
-        },
-        NOW_MS,
-    );
-
-    assert_eq!(results[0].0, "new");
-}
-
-#[test]
-fn a_session_without_a_timestamp_keeps_its_score() {
-    let mut results = vec![("undated".to_owned(), 0.5)];
-
-    Ranking::Fused.apply_recency(&mut results, |id| (id.as_str(), None), NOW_MS);
-
-    assert_eq!(results, [("undated".to_owned(), 0.5)]);
-}
-
-#[test]
-fn the_recency_factor_never_exceeds_max_recency_factor_even_for_a_future_timestamp() {
-    let year_ago = NOW_MS - 365 * MS_PER_DAY;
-    let tomorrow = NOW_MS + MS_PER_DAY;
-
-    for ts in [None, Some(year_ago), Some(NOW_MS), Some(tomorrow)] {
-        assert!(recency_factor(NOW_MS, ts) <= MAX_RECENCY_FACTOR, "{ts:?}");
+fn recency_uses_a_thirty_day_half_life_and_caps_future_timestamps() {
+    for (ts, expected) in [
+        (None, 1.0),
+        (Some(NOW_MS - 30 * MS_PER_DAY), 1.1),
+        (Some(NOW_MS), MAX_RECENCY_FACTOR),
+        (Some(NOW_MS + MS_PER_DAY), MAX_RECENCY_FACTOR),
+    ] {
+        assert_eq!(recency_factor(NOW_MS, ts), expected, "{ts:?}");
     }
-    assert_eq!(recency_factor(NOW_MS, Some(NOW_MS)), MAX_RECENCY_FACTOR);
+    assert!(1.1 * recency_factor(NOW_MS, Some(NOW_MS - 365 * MS_PER_DAY)) < MAX_RECENCY_FACTOR);
 }

@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -554,7 +555,7 @@ pub fn search_awaiting_embedder<'e>(
                 .into_iter()
                 .map(|v| (v.session_id, v.chunk_id))
                 .collect();
-            (fused, hybrid::Ranking::Fused)
+            (fused, Ranking::Fused)
         }
         Ok(None) | Err(_) => {
             let scores = order
@@ -564,7 +565,7 @@ pub fn search_awaiting_embedder<'e>(
                     (id, -rank)
                 })
                 .collect();
-            (scores, hybrid::Ranking::Keyword)
+            (scores, Ranking::Keyword)
         }
     };
     let (sessions, results_incomplete) = ranked_sessions(
@@ -582,10 +583,16 @@ pub fn search_awaiting_embedder<'e>(
     })
 }
 
+#[derive(Clone, Copy)]
+enum Ranking {
+    Keyword,
+    Fused,
+}
+
 fn ranked_sessions(
     scores: Vec<(String, f64)>,
     mut candidates: HashMap<String, Option<DecodedSession>>,
-    ranking: hybrid::Ranking,
+    ranking: Ranking,
     limit: usize,
     now_ms: i64,
     unreadable_rows: bool,
@@ -595,7 +602,8 @@ fn ranked_sessions(
     for (id, score) in scores {
         let factor = match candidates.remove(&id).flatten() {
             Some(DecodedSession::Known(session)) => {
-                readable.push((session, score));
+                let adjusted = score * hybrid::recency_factor(now_ms, session.timestamp);
+                readable.push((session, adjusted));
                 continue;
             }
             Some(DecodedSession::UnknownSource { timestamp, .. }) => {
@@ -606,11 +614,12 @@ fn ranked_sessions(
         let bound = score * factor;
         best_skipped = Some(best_skipped.map_or(bound, |best| best.max(bound)));
     }
-    ranking.apply_recency(
-        &mut readable,
-        |s| (s.session_id.as_str(), s.timestamp),
-        now_ms,
-    );
+    readable.sort_by(|(left, a), (right, b)| {
+        b.total_cmp(a).then_with(|| match ranking {
+            Ranking::Keyword => left.session_id.cmp(&right.session_id),
+            Ranking::Fused => Ordering::Equal,
+        })
+    });
     let results_incomplete = unreadable_rows
         || best_skipped
             .is_some_and(|best| readable.get(limit - 1).is_none_or(|(_, cut)| best >= *cut));
