@@ -30,33 +30,40 @@ pub(crate) fn chunk_messages(messages: &[(i64, Message)]) -> Vec<QAChunk> {
         if question.role != Role::User || question.text.is_empty() {
             continue;
         }
-        let answer = turn[1..]
-            .iter()
-            .map(|(_, message)| message.text.as_str())
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let joined;
+        let answer = match &turn[1..] {
+            [] => "",
+            [(_, message)] => &message.text,
+            answers => {
+                joined = answers
+                    .iter()
+                    .map(|(_, message)| message.text.as_str())
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                &joined
+            }
+        };
         let mut append = |mut text: &str, prefix: &str| {
-            let limit = MAX_CHUNK_BYTES - prefix.len();
+            let separator = if prefix.is_empty() { "" } else { "\n" };
+            let limit = MAX_CHUNK_BYTES - prefix.len() - separator.len();
             while !text.is_empty() {
                 let (part, rest) = text.split_at(find_split_boundary(text, limit));
                 chunks.push(QAChunk {
-                    content: format!("{prefix}{part}"),
+                    content: [prefix, separator, part].concat(),
                     src_rowid_lo: *lo,
                     src_rowid_hi: turn[turn.len() - 1].0,
                 });
                 text = rest.trim_start_matches('\n');
             }
         };
-        if !answer.is_empty() {
-            let available = MAX_CHUNK_BYTES.saturating_sub(question.text.len() + 1);
-            if answer.len() <= available || available >= 4 {
-                append(&answer, &format!("{}\n", question.text));
-                continue;
-            }
+        let available = MAX_CHUNK_BYTES.saturating_sub(question.text.len() + 1);
+        if !answer.is_empty() && (answer.len() <= available || available >= 4) {
+            append(answer, &question.text);
+            continue;
         }
         append(&question.text, "");
-        append(&answer, "");
+        append(answer, "");
     }
     chunks
 }

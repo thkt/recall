@@ -285,29 +285,18 @@ fn status_uses_the_explicit_environment_or_model_specific_default_database() {
 #[test]
 fn indexing_over_an_old_embedding_table_with_rows_refuses_and_keeps_them() {
     let dir = TempDir::new().unwrap();
-    let db = dir.path().join("recall.db");
-    rusqlite::Connection::open(&db)
+    rusqlite::Connection::open(dir.path().join("recall.db"))
         .unwrap()
         .execute_batch(
             "CREATE TABLE vec_chunks (chunk_id INTEGER, embedding BLOB);
              INSERT INTO vec_chunks VALUES (7, x'00');",
         )
         .unwrap();
-
-    let (code, stdout, stderr) = outcome(recall(dir.path()).arg("index"));
-
-    assert_eq!((code, stdout.as_str()), (Some(65), ""));
+    let before = index_snapshot(dir.path());
+    assert_index_refused(dir.path(), "index");
     assert!(
-        stderr.ends_with(&format!("error: {UNSUPPORTED_INDEX}\n")),
-        "{stderr}"
-    );
-    assert_eq!(
-        rusqlite::Connection::open(&db)
-            .unwrap()
-            .query_row("SELECT chunk_id FROM vec_chunks", [], |r| r
-                .get::<_, i64>(0))
-            .unwrap(),
-        7
+        index_snapshot(dir.path()) == before,
+        "index changed the old vectors"
     );
 }
 
@@ -1018,22 +1007,20 @@ fn with_read_only(dir: &Path, check: impl FnOnce()) {
     }
 }
 
+fn index_snapshot(dir: &Path) -> (Vec<String>, Vec<u8>) {
+    (listing(dir), fs::read(dir.join("recall.db")).unwrap())
+}
+
 #[cfg(unix)]
 fn with_stale_snapshot(dir: &Path, check: impl FnOnce()) {
     leave_uncheckpointed_wal(dir);
-    let db = dir.join("recall.db");
-    let before = fs::read(&db).unwrap();
-    let files = listing(dir);
+    let before = index_snapshot(dir);
     with_read_only(dir, check);
-    assert!(
-        fs::read(db).unwrap() == before,
-        "a read changed the database"
-    );
+    assert!(index_snapshot(dir) == before, "a read changed the index");
     assert_eq!(
         fs::read(dir.join("recall.db-wal")).unwrap(),
         b"uncheckpointed-frames"
     );
-    assert_eq!(listing(dir), files);
 }
 
 #[test]
@@ -1054,8 +1041,21 @@ fn incomplete_index_names_the_repair_and_exits_with_a_data_error() {
 
 const UNSUPPORTED_INDEX: &str = "this index's schema predates recall 0.14.0 and cannot be opened; build a new index with `recall index` at another `--db-path`, or upgrade this one by running `recall classify` from recall 0.16.1 on it";
 
-fn seed_v0_13_index(dir: &Path) {
-    rusqlite::Connection::open(dir.join("recall.db"))
+fn assert_index_refused(dir: &Path, command: &str) {
+    let (code, stdout, stderr) = outcome(recall(dir).arg(command));
+    assert_eq!((code, stdout.as_str()), (Some(65), ""), "recall {command}");
+    assert!(
+        stderr.ends_with(&format!("error: {UNSUPPORTED_INDEX}\n")),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn every_command_refuses_an_index_older_than_v0_14_with_one_message_and_leaves_the_file_as_it_was()
+{
+    let dir = TempDir::new().unwrap();
+    let path = dir.path();
+    rusqlite::Connection::open(path.join("recall.db"))
         .unwrap()
         .execute_batch(
             "CREATE TABLE sessions (
@@ -1071,50 +1071,39 @@ fn seed_v0_13_index(dir: &Path) {
              INSERT INTO messages (session_id, role, text) VALUES ('s1', 'user', 'hello world');",
         )
         .unwrap();
-}
-
-#[test]
-fn every_command_refuses_an_index_older_than_v0_14_with_one_message_and_leaves_the_file_as_it_was()
-{
-    let dir = TempDir::new().unwrap();
-    seed_v0_13_index(dir.path());
-    let stored = || {
-        let mut names: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        names.sort();
-        (names, fs::read(dir.path().join("recall.db")).unwrap())
-    };
-    let before = stored();
+    let before = index_snapshot(path);
     let refusal = format!("error: {UNSUPPORTED_INDEX}\n");
 
     for args in [
-        vec!["search", "hello"],
-        vec!["status"],
-        vec!["show", "s1"],
-        vec!["classify", "--dry-run"],
-        vec!["classify"],
+        &["search", "hello"][..],
+        &["status"],
+        &["show", "s1"],
+        &["classify", "--dry-run"],
+        &["classify"],
     ] {
-        assert_eq!(
-            outcome(recall(dir.path()).args(&args)),
-            (Some(65), String::new(), refusal.clone()),
-            "recall {args:?}"
+        assert_text(recall(path).args(args), 65, "", &refusal);
+        assert!(
+            index_snapshot(path) == before,
+            "recall {args:?} changed the index"
         );
     }
     for command in ["index", "rebuild"] {
-        let (code, stdout, stderr) = outcome(recall(dir.path()).arg(command));
-        assert_eq!((code, stdout.as_str()), (Some(65), ""), "recall {command}");
-        assert!(stderr.ends_with(&refusal), "recall {command}: {stderr}");
+        assert_index_refused(path, command);
+        assert!(
+            index_snapshot(path) == before,
+            "recall {command} changed the index"
+        );
     }
-    let (_, doctor, _) = outcome(recall(dir.path()).arg("doctor"));
+    let (_, doctor, _) = outcome(recall(path).arg("doctor"));
+    let (detail, remedy) = UNSUPPORTED_INDEX.split_once("; ").unwrap();
     assert!(
-        doctor.contains(
-            "  schema [FAIL] this index's schema predates recall 0.14.0 and cannot be opened -> build a new index with `recall index` at another `--db-path`, or upgrade this one by running `recall classify` from recall 0.16.1 on it\n"
-        ),
+        doctor.contains(&format!("  schema [FAIL] {detail} -> {remedy}\n")),
         "{doctor}"
     );
-    assert!(stored() == before, "a refused command changed the index");
+    assert!(
+        index_snapshot(path) == before,
+        "recall doctor changed the index"
+    );
 }
 
 #[cfg(unix)]

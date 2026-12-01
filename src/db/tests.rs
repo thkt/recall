@@ -1,6 +1,6 @@
 use super::*;
 use crate::embedder::{INT8_SCALE, f32_as_bytes, pending_count, quantize_int8};
-use rusqlite::types::Value;
+use rusqlite::types::{Type, Value};
 use std::fs;
 use tempfile::NamedTempFile;
 
@@ -405,17 +405,12 @@ fn reopen_migrated_index(conn: Connection, path: &Path) -> Connection {
 #[test]
 fn upgrading_int8_ranges_keeps_contiguous_and_orphan_vectors_and_requeues_gapped_owners() {
     let tmp = NamedTempFile::new().unwrap();
-    let conn = open_db(tmp.path()).unwrap();
+    let mut conn = open_db(tmp.path()).unwrap();
     seed_session(&conn, "s1");
-    for (id, content) in [
-        (1, "two vectors"),
-        (2, "split vectors"),
-        (3, "between"),
-        (4, "inside the orphan"),
-    ] {
-        seed_chunk(&conn, id, content);
+    for id in 1..=4 {
+        seed_chunk(&conn, id, "stored chunk");
     }
-    for (rowid, owner, sub, level) in [
+    let rows = [
         (41, 1, 0, 0_u8),
         (42, 1, 1, 25),
         (50, 2, 0, 30),
@@ -424,7 +419,8 @@ fn upgrading_int8_ranges_keeps_contiguous_and_orphan_vectors_and_requeues_gapped
         (88, 99, 0, 40),
         (89, 4, 0, 45),
         (90, 99, 1, 50),
-    ] {
+    ];
+    for (rowid, owner, sub, level) in rows {
         conn.execute(
             "INSERT INTO vec_chunks (rowid, chunk_id, sub_idx, embedding)
              VALUES (?1, ?2, ?3, vec_int8(?4))",
@@ -433,48 +429,45 @@ fn upgrading_int8_ranges_keeps_contiguous_and_orphan_vectors_and_requeues_gapped
         .unwrap();
     }
     let check_nearest = |conn: &Connection| {
-        let nearest = "SELECT json_array(c.id, v.rowid, v.distance = 0) FROM qa_chunks c
-                       JOIN (SELECT rowid, chunk_id, distance FROM vec_chunks
-                             WHERE embedding MATCH vec_int8(?1)
-                             ORDER BY distance LIMIT ?2) v ON c.id = v.chunk_id
-                       ORDER BY v.distance";
-        let hits = conn
-            .prepare(nearest)
-            .unwrap()
-            .query_map(rusqlite::params![vec![0_u8; EMBEDDING_DIMS], 2], |row| {
-                row.get::<_, String>(0)
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        assert_eq!(hits, ["[1,41,1]", "[3,51,0]"]);
+        let nearest = format!(
+            "SELECT json_array(c.id, v.rowid, v.distance = 0) FROM qa_chunks c
+           JOIN (SELECT rowid, chunk_id, distance FROM vec_chunks
+                 WHERE embedding MATCH vec_int8(zeroblob({EMBEDDING_DIMS}))
+                 ORDER BY distance LIMIT 2) v ON c.id = v.chunk_id ORDER BY v.distance"
+        );
+        assert_eq!(collect_strings(conn, &nearest), ["[1,41,1]", "[3,51,0]"]);
     };
+    let mut kept = embeddings(&conn);
+    kept.retain(|&(_, owner, _, _)| owner != 2);
+    assert_eq!(kept.len(), 6);
     check_nearest(&conn);
     conn.execute_batch(
         "ALTER TABLE qa_chunks DROP COLUMN vec_rowid_lo;
          ALTER TABLE qa_chunks DROP COLUMN vec_rowid_hi;",
     )
     .unwrap();
+    conn.execute_batch(
+        "CREATE TEMP TABLE vec_chunks AS SELECT rowid,
+             CASE WHEN rowid=90 THEN x'ff' ELSE chunk_id END AS chunk_id FROM main.vec_chunks;
+         CREATE TEMP TRIGGER early_update BEFORE UPDATE ON main.qa_chunks
+             BEGIN SELECT RAISE(ABORT,'wrote before reading the last owner'); END;",
+    )
+    .unwrap();
+    let before = schema_snapshot(&conn);
+    let error = migrate_vector_rowid_range_if_needed(&mut conn).unwrap_err();
+    assert!(
+        matches!(error.downcast_ref::<rusqlite::Error>(),
+        Some(rusqlite::Error::InvalidColumnType(1, name, Type::Blob)) if name == "chunk_id"),
+        "{error}"
+    );
+    assert_eq!(schema_snapshot(&conn), before);
     drop(conn);
     let conn = open_db(tmp.path()).unwrap();
     assert_eq!(
         collect_strings(&conn, VECTOR_RANGES),
         ["[1,41,42]", "[2,null,null]", "[3,51,51]", "[4,89,89]"]
     );
-    assert_eq!(
-        collect_strings(
-            &conn,
-            "SELECT json_array(rowid, chunk_id, sub_idx) FROM vec_chunks ORDER BY rowid"
-        ),
-        [
-            "[41,1,0]",
-            "[42,1,1]",
-            "[51,3,0]",
-            "[88,99,0]",
-            "[89,4,0]",
-            "[90,99,1]"
-        ]
-    );
+    assert_eq!(embeddings(&conn), kept);
     assert_eq!(pending_count(&conn).unwrap(), 1);
 
     check_nearest(&conn);
@@ -636,6 +629,8 @@ fn failed_vector_migration_preserves_the_original_table_and_all_its_rows() {
     for (value, conflict) in [
         (Value::Blob(vec![0; 3]), false),
         (Value::Text("invalid".into()), false),
+        (Value::Integer(42), false),
+        (Value::Real(1.25), false),
         (Value::Null, false),
         (Value::Blob(vec![0; size]), true),
     ] {
@@ -664,7 +659,7 @@ fn failed_vector_migration_preserves_the_original_table_and_all_its_rows() {
             _ => assert!(
                 matches!(
                     error.downcast_ref::<rusqlite::Error>(),
-                    Some(rusqlite::Error::InvalidColumnType(3, _, _))
+                    Some(rusqlite::Error::InvalidColumnType(3, name, kind)) if name == "embedding" && *kind == value.data_type()
                 ),
                 "{error}"
             ),

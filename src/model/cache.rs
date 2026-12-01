@@ -144,22 +144,13 @@ pub(super) fn download_artifacts(spec: &ModelSpec, root: &Path) -> Result<()> {
     } else {
         legacy_dirs()
     };
-    download_artifacts_at(root, spec, &legacy)
-}
-
-pub(super) fn download_artifacts_at(
-    root: &Path,
-    spec: &ModelSpec,
-    legacy: &[PathBuf],
-) -> Result<()> {
     let _lock = lock_cache(root)?;
     let mut client: Option<Client> = None;
     for (name, url, expected) in artifacts(spec) {
         let destination = root.join(name);
-        if destination.is_file() && hash_file(&destination)? == expected {
-            continue;
-        }
-        if reuse_artifact(root, name, expected, legacy)? {
+        if (destination.is_file() && hash_file(&destination)? == expected)
+            || reuse_artifact(root, name, expected, &legacy)?
+        {
             continue;
         }
         let client = match &client {
