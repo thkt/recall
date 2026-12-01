@@ -8,14 +8,6 @@ use crate::parser::tests::{parse_checked_session, turns, write_test_jsonl as wri
 const USER_TURN: &str = r#"{"timestamp":"2026-01-18T01:40:00Z","type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"hello"}]}}"#;
 const UUID_NAME: &str = "rollout-2026-01-18T01-37-09-019bccd1-564a-73b3-b3b0-f6b12671ed24.jsonl";
 
-fn slug_of_a_one_turn_log_at(relative: &str) -> String {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join(relative);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, USER_TURN).unwrap();
-    parse_checked_session(&path, Source::Codex).metadata.slug
-}
-
 #[test]
 fn user_and_assistant_turns_become_messages() {
     let tmp = write_jsonl(&[
@@ -50,18 +42,24 @@ fn developer_turns_and_injected_instructions_are_not_messages() {
 #[test]
 fn session_meta_sets_the_session_id_and_project() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(UUID_NAME);
-    fs::write(
+    for (filename, slug) in [
+        (UUID_NAME, "2026-01-18-019bccd1"),
+        ("rollout-undated.jsonl", "019bccd3"),
+    ] {
+        let path = dir.path().join(filename);
+        fs::write(
         &path,
         r#"{"timestamp":"2026-01-17T16:39:33Z","type":"session_meta","payload":{"id":"019bccd3-8798-7e11-b1d1-c61959201d0b","cwd":"/home/me/codex-proj"}}"#,
     )
     .unwrap();
 
-    let metadata = parse_checked_session(&path, Source::Codex).metadata;
+        let metadata = parse_checked_session(&path, Source::Codex).metadata;
 
-    assert_eq!(metadata.session_id, "019bccd3-8798-7e11-b1d1-c61959201d0b");
-    assert_eq!(metadata.project, "/home/me/codex-proj");
-    assert_eq!(metadata.source, Source::Codex);
+        assert_eq!(metadata.session_id, "019bccd3-8798-7e11-b1d1-c61959201d0b");
+        assert_eq!(metadata.project, "/home/me/codex-proj");
+        assert_eq!(metadata.source, Source::Codex);
+        assert_eq!(metadata.slug, slug);
+    }
 }
 
 #[test]
@@ -75,49 +73,41 @@ fn a_session_without_turns_is_kept_with_no_messages() {
 }
 
 #[test]
-fn the_slug_joins_the_date_directory_and_the_uuid_from_the_file_name() {
-    assert_eq!(
-        slug_of_a_one_turn_log_at(&format!("sessions/2026/01/18/{UUID_NAME}")),
-        "2026-01-18-019bccd1"
-    );
-    assert_eq!(
-        slug_of_a_one_turn_log_at("sessions/2026/01/18/rollout-2026-01-19T00-00-00-x.jsonl"),
-        "2026-01-18"
-    );
-}
-
-#[test]
-fn an_archived_log_takes_the_slug_date_from_its_rollout_name() {
-    assert_eq!(
-        slug_of_a_one_turn_log_at(&format!("archived_sessions/{UUID_NAME}")),
-        "2026-01-18-019bccd1"
-    );
-}
-
-#[test]
-fn a_name_without_a_valid_date_or_uuid_falls_back_to_the_session_id() {
-    assert_eq!(
-        slug_of_a_one_turn_log_at(
-            "archived_sessions/rollout-x-019bccd1-564a-73b3-b3b0-f6b12671ed24.jsonl"
+fn slug_prefers_the_session_directory_then_the_rollout_date_and_keeps_the_filename_short_id() {
+    let root = tempfile::tempdir().unwrap();
+    for (relative, expected) in [
+        (
+            format!("sessions/2026/01/18/{UUID_NAME}").as_str(),
+            "2026-01-18-019bccd1",
         ),
-        "019bccd1"
-    );
-    assert_eq!(
-        slug_of_a_one_turn_log_at("archived_sessions/rollout-2026-1-18T01.jsonl"),
-        "rollout-"
-    );
-    assert_eq!(
-        slug_of_a_one_turn_log_at("archived_sessions/rollout-2026-13-01T00-00-00-x.jsonl"),
-        "rollout-"
-    );
-    assert_eq!(
-        slug_of_a_one_turn_log_at("archived_sessions/rollout-2026-02-30T00-00-00-x.jsonl"),
-        "rollout-"
-    );
-    assert_eq!(
-        slug_of_a_one_turn_log_at("archived_sessions/other-2026-01-18.jsonl"),
-        "other-20"
-    );
+        (
+            "sessions/2026/01/18/rollout-2026-01-19T00-00-00-x.jsonl",
+            "2026-01-18",
+        ),
+        (UUID_NAME, "2026-01-18-019bccd1"),
+        (
+            "rollout-x-019bccd1-564a-73b3-b3b0-f6b12671ed24.jsonl",
+            "019bccd1",
+        ),
+        ("rollout-2026-1-18T01.jsonl", "rollout-"),
+        ("rollout-2026-13-01T00-00-00-x.jsonl", "rollout-"),
+        ("rollout-2026-02-30T00-00-00-x.jsonl", "rollout-"),
+        ("other-2026-01-18.jsonl", "other-20"),
+        ("sessions/2026/xx/99/session.jsonl", "2026-xx-99"),
+        (
+            "alias-a1b2c3d4-a123-wxyz-zzzz-invalid_tail_here.jsonl",
+            "a1b2c3d4",
+        ),
+    ] {
+        let path = root.path().join("archived_sessions").join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, USER_TURN).unwrap();
+        assert_eq!(
+            parse_checked_session(&path, Source::Codex).metadata.slug,
+            expected,
+            "{relative}"
+        );
+    }
 }
 
 #[test]
@@ -263,61 +253,50 @@ const TURNS: &str = concat!(
     "\n",
 );
 
-fn plain_and_compressed(body: &str) -> (ParseResult, ParseResult) {
+#[test]
+fn plain_and_compressed_logs_resolve_the_same_metadata_and_turns_with_or_without_a_header() {
     let root = tempfile::tempdir().unwrap();
-    let plain = root
-        .path()
-        .join("plain/sessions/2026/04/27")
-        .join(ROLLOUT_NAME);
-    let compressed = root
-        .path()
-        .join("zst/sessions/2026/04/27")
-        .join(format!("{ROLLOUT_NAME}.zst"));
-    fs::create_dir_all(plain.parent().unwrap()).unwrap();
-    fs::create_dir_all(compressed.parent().unwrap()).unwrap();
-    fs::write(&plain, body).unwrap();
-    fs::write(&compressed, zstd::encode_all(body.as_bytes(), 0).unwrap()).unwrap();
-    (
-        parse_checked_session(&plain, Source::Codex),
-        parse_checked_session(&compressed, Source::Codex),
-    )
-}
-
-#[test]
-fn a_compressed_log_with_session_meta_parses_like_its_plain_copy() {
-    let (plain, compressed) = plain_and_compressed(&format!("{META}\n{TURNS}"));
-
-    assert_eq!(
-        compressed.metadata.session_id,
-        "01900000-0000-7000-8000-000000000001"
-    );
-    assert_eq!(compressed.metadata.slug, "2026-04-27-01900000");
-    assert_eq!(compressed.metadata.session_id, plain.metadata.session_id);
-    assert_eq!(compressed.metadata.slug, plain.metadata.slug);
-    assert_eq!(compressed.metadata.project, plain.metadata.project);
-    assert_eq!(compressed.metadata.timestamp, plain.metadata.timestamp);
-    assert_eq!(
-        turns(&compressed),
-        [
-            (Role::User, "compressed question"),
-            (Role::Assistant, "compressed answer")
-        ]
-    );
-    assert_eq!(compressed.origin, plain.origin);
-    assert!(compressed.diagnostics.is_empty());
-}
-
-#[test]
-fn a_compressed_log_without_session_meta_takes_its_id_from_the_name_like_its_plain_copy() {
-    let (plain, compressed) = plain_and_compressed(TURNS);
-
-    assert_eq!(
-        compressed.metadata.session_id,
-        "rollout-2026-04-27T00-00-00-01900000-0000-7000-8000-000000000001"
-    );
-    assert_eq!(compressed.metadata.session_id, plain.metadata.session_id);
-    assert_eq!(compressed.metadata.slug, plain.metadata.slug);
-    assert_eq!(turns(&compressed), turns(&plain));
-    assert_eq!(compressed.origin, plain.origin);
-    assert!(compressed.diagnostics.is_empty());
+    let dir = root.path().join("sessions/2026/04/27");
+    fs::create_dir_all(&dir).unwrap();
+    for (body, id, project, timestamp) in [
+        (
+            format!("{META}\n{TURNS}"),
+            "01900000-0000-7000-8000-000000000001",
+            "/proj",
+            1_777_248_000_000,
+        ),
+        (
+            TURNS.to_owned(),
+            ROLLOUT_NAME.strip_suffix(".jsonl").unwrap(),
+            "",
+            1_777_248_001_000,
+        ),
+    ] {
+        for (name, bytes) in [
+            (ROLLOUT_NAME.to_owned(), body.as_bytes().to_owned()),
+            (
+                format!("{ROLLOUT_NAME}.zst"),
+                zstd::encode_all(body.as_bytes(), 0).unwrap(),
+            ),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            let parsed = parse_checked_session(&path, Source::Codex);
+            assert_eq!(parsed.metadata.session_id, id);
+            assert_eq!(parsed.metadata.slug, "2026-04-27-01900000");
+            assert_eq!(parsed.metadata.project, project);
+            assert_eq!(parsed.metadata.timestamp, Some(timestamp));
+            assert_eq!(
+                turns(&parsed),
+                [
+                    (Role::User, "compressed question"),
+                    (Role::Assistant, "compressed answer")
+                ]
+            );
+            assert!(parsed.origin.has_records);
+            assert!(!parsed.origin.automated());
+            assert!(!parsed.origin.identity_conflict);
+            assert!(parsed.diagnostics.is_empty());
+        }
+    }
 }

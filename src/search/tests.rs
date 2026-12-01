@@ -693,92 +693,52 @@ fn assert_authentication_route(
 }
 
 #[test]
-fn a_failing_vector_leg_falls_back_to_text_matches_and_flags_degraded() {
+fn absent_empty_and_failed_vector_searches_preserve_the_keyword_order() {
     let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "s1", NOW_MS, "authentication flow discussion");
-    insert_chunk(&conn, 1, "s1", "content");
-
-    assert_authentication_route(
-        &conn,
-        Some(&MockEmbedder::failing_after(0)),
-        &["s1"],
-        TextFallback,
-    );
-}
-
-#[test]
-fn a_failing_vector_leg_ranks_text_matches_as_a_search_without_a_model_does() {
     let repeated = "authentication authentication authentication";
     let mentioned_once = "authentication came up once in a long discussion about deployment \
-         pipelines, database migrations, release notes, dashboard layouts, and onboarding \
-         checklists for the next quarter";
-    let (_dir, conn) = setup_test_db();
-    insert_session(&conn, "old", "claude", "/proj", NOW_MS - 365 * MS_PER_DAY);
-    insert_message(&conn, "old", "user", repeated);
+        pipelines, database migrations, release notes, dashboard layouts, and onboarding \
+        checklists for the next quarter";
+    insert_user_session(&conn, "old", NOW_MS - 365 * MS_PER_DAY, repeated);
+    insert_user_session(&conn, "new", NOW_MS - MS_PER_DAY, mentioned_once);
+    let order = &["old", "new"];
+    let model = MockEmbedder::failing_after(0);
+
+    assert_authentication_route(&conn, Some(&model), order, Complete);
+    assert_eq!(model.calls(), 0, "there are no stored vectors to query");
+
     insert_chunk(&conn, 1, "old", repeated);
-    insert_session(&conn, "new", "claude", "/proj", NOW_MS - MS_PER_DAY);
-    insert_message(&conn, "new", "user", mentioned_once);
     insert_chunk(&conn, 2, "new", mentioned_once);
+    assert_authentication_route(&conn, None, order, Complete);
+    assert_authentication_route(&conn, Some(&model), order, TextFallback);
+    assert_eq!(model.calls(), 1);
 
-    let without_model = search_with_embedder(&conn, "authentication", &at_now(), None).unwrap();
-    let failed_vector_leg = search_with_embedder(
-        &conn,
-        "authentication",
-        &at_now(),
-        Some(&MockEmbedder::failing_after(0)),
-    )
-    .unwrap();
-
-    assert_eq!(ids(&without_model.results), ["old", "new"]);
-    assert_eq!(ids(&failed_vector_leg.results), ids(&without_model.results));
-    assert!(failed_vector_leg.vec_degraded);
-}
-
-#[test]
-fn a_failing_vector_leg_flags_degraded_even_with_no_text_match() {
-    let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "s1", NOW_MS, "totally unrelated weather forecast");
-    insert_chunk(&conn, 1, "s1", "weather forecast");
-
-    assert_authentication_route(
-        &conn,
-        Some(&MockEmbedder::failing_after(0)),
-        &[],
-        TextFallback,
+    conn.execute_batch("DROP TABLE vec_chunks").unwrap();
+    assert_authentication_route(&conn, Some(&model), order, TextFallback);
+    assert_eq!(
+        model.calls(),
+        1,
+        "the storage probe failed before embedding"
     );
 }
 
 #[test]
-fn a_failing_vector_leg_flags_degraded_when_every_text_match_is_dropped() {
+fn a_vector_failure_is_visible_even_when_all_keyword_results_are_missing_or_unreadable() {
     let (_dir, conn) = setup_test_db();
+    insert_user_session(
+        &conn,
+        "weather",
+        NOW_MS,
+        "totally unrelated weather forecast",
+    );
+    insert_chunk(&conn, 1, "weather", "weather forecast");
+    let model = MockEmbedder::failing_after(0);
+    assert_authentication_route(&conn, Some(&model), &[], TextFallback);
+
     insert_session(&conn, "weird", "gemini", "/proj", NOW_MS);
     insert_message(&conn, "weird", "user", "authentication flow design");
-    insert_chunk(&conn, 1, "weird", "authentication flow");
-
-    assert_authentication_route(
-        &conn,
-        Some(&MockEmbedder::failing_after(0)),
-        &[],
-        IncompleteFallback,
-    );
-}
-
-#[test]
-fn an_unreadable_vector_table_falls_back_to_text_matches_and_flags_degraded() {
-    let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "s1", NOW_MS, "authentication flow discussion");
-    conn.execute_batch("DROP TABLE vec_chunks;").unwrap();
-
-    assert_authentication_route(&conn, Some(&MockEmbedder::new()), &["s1"], TextFallback);
-}
-
-#[test]
-fn an_index_without_embeddings_answers_from_text_without_calling_the_model() {
-    let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "s1", NOW_MS, "authentication flow discussion");
-    let model = MockEmbedder::new();
-    assert_authentication_route(&conn, Some(&model), &["s1"], Complete);
-    assert_eq!(model.calls(), 0);
+    insert_chunk(&conn, 2, "weird", "authentication flow");
+    assert_authentication_route(&conn, Some(&model), &[], IncompleteFallback);
 }
 
 #[test]

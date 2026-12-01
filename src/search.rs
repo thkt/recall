@@ -530,15 +530,14 @@ pub fn search_awaiting_embedder<'e>(
         mut candidates,
         unreadable_rows,
     } = found;
-    let mut vec_degraded = vectors.is_err();
     let mut vec_chunks = HashMap::new();
-    let (scores, ranking) = match vectors {
+    let (scores, ranking, vec_degraded) = match vectors {
         Ok(Some(vectors)) => {
             let mut fused = rrf_merge_sessions(
                 order.iter().map(|(id, rank)| (id.as_str(), *rank)),
                 vectors.iter().map(|v| (v.session_id.as_str(), v.distance)),
             );
-            vec_degraded = drop_vec_only_sessions_matching_not(
+            let degraded = drop_vec_only_sessions_matching_not(
                 conn,
                 &message_sessions,
                 &keyword.not_operands,
@@ -555,9 +554,9 @@ pub fn search_awaiting_embedder<'e>(
                 .into_iter()
                 .map(|v| (v.session_id, v.chunk_id))
                 .collect();
-            (fused, Ranking::Fused)
+            (fused, Ranking::Fused, degraded)
         }
-        Ok(None) | Err(_) => {
+        unavailable @ (Ok(None) | Err(_)) => {
             let scores = order
                 .into_iter()
                 .map(|(id, rank)| {
@@ -565,7 +564,7 @@ pub fn search_awaiting_embedder<'e>(
                     (id, -rank)
                 })
                 .collect();
-            (scores, Ranking::Keyword)
+            (scores, Ranking::Keyword, unavailable.is_err())
         }
     };
     let (sessions, results_incomplete) = ranked_sessions(

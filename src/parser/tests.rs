@@ -14,15 +14,6 @@ pub(super) fn write_test_jsonl(lines: &[&str]) -> tempfile::NamedTempFile {
     tmp
 }
 
-fn assert_classification_matches(path: &Path, source: Source, full: &ParseResult) {
-    let classification = parse_classification(File::open(path).unwrap(), path, source)
-        .unwrap()
-        .unwrap();
-    assert_eq!(classification.session_id, full.metadata.session_id);
-    assert_eq!(classification.origin, full.origin);
-    assert_eq!(classification.diagnostics, full.diagnostics);
-}
-
 pub(super) fn turns(parsed: &ParseResult) -> Vec<(Role, &str)> {
     parsed
         .messages
@@ -35,7 +26,12 @@ pub(super) fn parse_checked_session(path: &Path, source: Source) -> ParseResult 
     let parsed = parse_session_including_empty(path, source)
         .unwrap()
         .unwrap();
-    assert_classification_matches(path, source, &parsed);
+    let classification = parse_classification(File::open(path).unwrap(), path, source)
+        .unwrap()
+        .unwrap();
+    assert_eq!(classification.session_id, parsed.metadata.session_id);
+    assert_eq!(classification.origin, parsed.origin);
+    assert_eq!(classification.diagnostics, parsed.diagnostics);
     parsed
 }
 
@@ -151,165 +147,75 @@ fn every_source_round_trips_through_its_stored_name() {
     assert_eq!(Source::from_db("Claude"), None);
 }
 
-fn claude_and_codex_line_diagnostics_checking_classification(bytes: &[u8]) -> [[i64; 3]; 2] {
-    let file = tempfile::NamedTempFile::new().unwrap();
-    fs::write(file.path(), bytes).unwrap();
-    let claude = parse_session_including_empty(file.path(), Source::Claude)
-        .unwrap()
-        .unwrap();
-    let codex = parse_session_including_empty(file.path(), Source::Codex)
-        .unwrap()
-        .unwrap();
-    assert_classification_matches(file.path(), Source::Claude, &claude);
-    assert_classification_matches(file.path(), Source::Codex, &codex);
-    [claude.diagnostics, codex.diagnostics].map(|d| {
-        [
-            d.invalid_json_lines,
-            d.invalid_utf8_lines,
-            d.incomplete_tail_lines,
+#[test]
+fn a_bad_line_counts_once_and_leaves_prior_evidence_intact_for_both_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample.jsonl");
+    for (source, first, other) in [
+        (
+            Source::Claude,
+            r#"{"type":"user","sessionId":"sample","isSidechain":true}"#,
+            r#"{"type":"assistant","sessionId":"other"}"#,
+        ),
+        (
+            Source::Codex,
+            r#"{"type":"session_meta","payload":{"id":"sample","source":{"internal":"guardian"}}}"#,
+            r#"{"type":"session_meta","payload":{"id":"other"}}"#,
+        ),
+    ] {
+        let mixed = [
+            b"{bad\n\xff\n{bad\n\xff\n".as_slice(),
+            other.as_bytes(),
+            b"\n{\"type\":",
         ]
-    })
-}
-
-#[test]
-fn line_diagnostics_tell_corrupt_lines_from_a_possibly_unfinished_last_line() {
-    assert_eq!(
-        claude_and_codex_line_diagnostics_checking_classification(
-            b"{\"type\":\"progress\"}\n \t\r\n"
-        ),
-        [[0, 0, 0]; 2]
-    );
-    assert_eq!(
-        claude_and_codex_line_diagnostics_checking_classification(b"{\"type\":\"progress\"}"),
-        [[0, 0, 0]; 2]
-    );
-    assert_eq!(
-        claude_and_codex_line_diagnostics_checking_classification(b"{\"type\":"),
-        [[0, 0, 1]; 2]
-    );
-    assert_eq!(
-        claude_and_codex_line_diagnostics_checking_classification(b"{\"type\":\n"),
-        [[1, 0, 0]; 2]
-    );
-    assert_eq!(
-        claude_and_codex_line_diagnostics_checking_classification(b"{broken"),
-        [[1, 0, 0]; 2]
-    );
-    assert_eq!(
-        claude_and_codex_line_diagnostics_checking_classification(b"\xff\n"),
-        [[0, 1, 0]; 2]
-    );
-    assert_eq!(
-        claude_and_codex_line_diagnostics_checking_classification(b"\xff"),
-        [[0, 1, 0]; 2]
-    );
-    assert_eq!(
-        claude_and_codex_line_diagnostics_checking_classification(b"{\"text\":\"\xe3\x81"),
-        [[0, 0, 1]; 2]
-    );
-    assert_eq!(
-        claude_and_codex_line_diagnostics_checking_classification(b"{\"text\":\"\xe3\x81\n"),
-        [[0, 1, 0]; 2]
-    );
-}
-
-const CLAUDE_SIDECHAIN: &str =
-    r#"{"type":"user","sessionId":"sample","isSidechain":true,"message":{"content":"question"}}"#;
-const CLAUDE_OTHER_ID: &str = r#"{"type":"assistant","sessionId":"other"}"#;
-const CODEX_GUARDIAN: &str =
-    r#"{"type":"session_meta","payload":{"id":"sample","source":{"internal":"guardian"}}}"#;
-const CODEX_OTHER_ID: &str = r#"{"type":"session_meta","payload":{"id":"other"}}"#;
-
-fn origin_checking_classification_after_an_automated_first_line(
-    source: Source,
-    first: &str,
-    tail: &[u8],
-) -> (bool, bool, [i64; 3]) {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("sample.jsonl");
-    let mut input = format!("{first}\n").into_bytes();
-    input.extend_from_slice(tail);
-    fs::write(&path, input).unwrap();
-    let full = parse_session_including_empty(&path, source)
-        .unwrap()
-        .unwrap();
-    assert_classification_matches(&path, source, &full);
-    let d = full.diagnostics;
-    (
-        full.origin.identity_conflict,
-        full.origin.automated(),
-        [
-            d.invalid_json_lines,
-            d.invalid_utf8_lines,
-            d.incomplete_tail_lines,
-        ],
-    )
-}
-
-#[test]
-fn a_conflicting_session_id_cancels_automated_evidence_but_bad_lines_do_not() {
-    assert_eq!(
-        origin_checking_classification_after_an_automated_first_line(
-            Source::Claude,
-            CLAUDE_SIDECHAIN,
-            CLAUDE_OTHER_ID.as_bytes()
-        ),
-        (true, false, [0, 0, 0])
-    );
-    assert_eq!(
-        origin_checking_classification_after_an_automated_first_line(
-            Source::Claude,
-            CLAUDE_SIDECHAIN,
-            b"{bad\n"
-        ),
-        (false, true, [1, 0, 0])
-    );
-    assert_eq!(
-        origin_checking_classification_after_an_automated_first_line(
-            Source::Claude,
-            CLAUDE_SIDECHAIN,
-            b"\xff\n"
-        ),
-        (false, true, [0, 1, 0])
-    );
-    assert_eq!(
-        origin_checking_classification_after_an_automated_first_line(
-            Source::Claude,
-            CLAUDE_SIDECHAIN,
-            b"{\"type\":"
-        ),
-        (false, true, [0, 0, 1])
-    );
-    assert_eq!(
-        origin_checking_classification_after_an_automated_first_line(
-            Source::Codex,
-            CODEX_GUARDIAN,
-            CODEX_OTHER_ID.as_bytes()
-        ),
-        (true, false, [0, 0, 0])
-    );
-    assert_eq!(
-        origin_checking_classification_after_an_automated_first_line(
-            Source::Codex,
-            CODEX_GUARDIAN,
-            b"{bad\n"
-        ),
-        (false, true, [1, 0, 0])
-    );
-    assert_eq!(
-        origin_checking_classification_after_an_automated_first_line(
-            Source::Codex,
-            CODEX_GUARDIAN,
-            b"\xff\n"
-        ),
-        (false, true, [0, 1, 0])
-    );
-    assert_eq!(
-        origin_checking_classification_after_an_automated_first_line(
-            Source::Codex,
-            CODEX_GUARDIAN,
-            b"{\"type\":"
-        ),
-        (false, true, [0, 0, 1])
-    );
+        .concat();
+        for (tail, errors, conflict) in [
+            (
+                b"{\"type\":\"progress\"}\n \t\r\n".as_slice(),
+                [0, 0, 0],
+                false,
+            ),
+            (b"{\"type\":\"progress\"}", [0, 0, 0], false),
+            (b"{\"type\":", [0, 0, 1], false),
+            (b"{\"type\":\n", [1, 0, 0], false),
+            (b"{broken", [1, 0, 0], false),
+            (b"{bad\n", [1, 0, 0], false),
+            (b"\xff\n", [0, 1, 0], false),
+            (b"\xff", [0, 1, 0], false),
+            (b"{\"text\":\"\xe3\x81", [0, 0, 1], false),
+            (b"{\"text\":\"\xe3\x81\n", [0, 1, 0], false),
+            (other.as_bytes(), [0, 0, 0], true),
+            (&mixed, [2, 2, 1], true),
+        ] {
+            for prefix in ["", first] {
+                let bytes = if prefix.is_empty() {
+                    tail.to_vec()
+                } else {
+                    [prefix.as_bytes(), b"\n", tail].concat()
+                };
+                fs::write(&path, bytes).unwrap();
+                let parsed = parse_checked_session(&path, source);
+                let d = parsed.diagnostics;
+                assert_eq!(
+                    [
+                        d.invalid_json_lines,
+                        d.invalid_utf8_lines,
+                        d.incomplete_tail_lines
+                    ],
+                    errors,
+                    "{source} {tail:?}"
+                );
+                assert_eq!(parsed.origin.has_records, !prefix.is_empty() || conflict);
+                assert_eq!(
+                    parsed.origin.identity_conflict, conflict,
+                    "{source} {tail:?}"
+                );
+                assert_eq!(
+                    parsed.origin.automated(),
+                    !prefix.is_empty() && !conflict,
+                    "{source} {tail:?}"
+                );
+            }
+        }
+    }
 }

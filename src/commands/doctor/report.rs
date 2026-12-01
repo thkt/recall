@@ -21,7 +21,6 @@ pub(super) fn render_doctor_report(
 ) -> CommandOutput {
     let mut notes = Vec::new();
     let mut checks_json = Vec::with_capacity(checks.len());
-    let mut healthy = true;
     let check_lines = build_markdown(|buf| {
         for (name, status) in checks {
             let (detail, remedy) = match status {
@@ -30,7 +29,6 @@ pub(super) fn render_doctor_report(
                 CheckStatus::Fail(detail, remedy) => (Some(detail), Some(remedy)),
             };
             let ok = remedy.is_none();
-            healthy &= ok;
             write!(buf, "  {name} [{}]", if ok { "ok" } else { "FAIL" })?;
             if let Some(detail) = detail {
                 write!(buf, " {detail}")?;
@@ -46,6 +44,8 @@ pub(super) fn render_doctor_report(
         }
         Ok(())
     });
+    // Check health is reported separately from any later repair errors.
+    let healthy = notes.is_empty();
     let markdown = build_markdown(|buf| {
         writeln!(
             buf,
@@ -83,8 +83,5 @@ pub(super) fn render_doctor_report(
         "model_recovered": recovery.map(Result::is_ok),
         "model_recovery_retryable": recovery.and_then(|r| r.as_ref().err()).map(RecallError::retryable),
     });
-    let degraded = !healthy
-        || orphan_repair.is_some_and(Result::is_err)
-        || recovery.is_some_and(Result::is_err);
-    CommandOutput::with_notes(markdown, data, degraded, notes)
+    CommandOutput::with_notes(markdown, data, !notes.is_empty(), notes)
 }

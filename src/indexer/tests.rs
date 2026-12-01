@@ -245,35 +245,6 @@ fn a_log_reduced_to_metadata_stores_an_empty_message_range() {
     );
 }
 
-#[test]
-fn a_log_rewritten_under_another_session_id_loses_the_messages_of_the_session_it_held() {
-    let (_db_dir, mut conn) = setup_test_db();
-    let log = OneLog::new("codex", "rollout-test.jsonl");
-    let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    rewrite_with_mtime(&log.file, SESSION_A_LOG, t0);
-    index_from_dirs(&mut conn, &log.opts(), true).unwrap();
-    rewrite_with_mtime(
-        &log.file,
-        concat!(
-            r#"{"type":"session_meta","payload":{"id":"session-b","source":"exec"}}"#,
-            "\n",
-            r#"{"type":"response_item","payload":{"role":"user","content":"other question"}}"#,
-        ),
-        t0 + Duration::from_secs(10),
-    );
-
-    index_from_dirs(&mut conn, &log.opts(), true).unwrap();
-
-    assert_eq!(
-        collect_strings(&conn, MESSAGES_BY_SESSION),
-        [r#"["session-b","other question"]"#]
-    );
-    assert_eq!(
-        collect_strings(&conn, "SELECT session_id FROM sessions"),
-        ["session-b"]
-    );
-}
-
 const SESSION_A_LOG: &str = concat!(
     r#"{"type":"session_meta","payload":{"id":"session-a","source":"exec"}}"#,
     "\n",
@@ -1200,12 +1171,7 @@ fn seed_message(conn: &Connection, role: &str, text: &str) -> i64 {
         rusqlite::params![role, text],
     )
     .unwrap();
-    conn.query_row(
-        "SELECT rowid FROM messages WHERE session_id = 's1' AND text = ?1",
-        [text],
-        |r| r.get(0),
-    )
-    .unwrap()
+    conn.last_insert_rowid()
 }
 
 fn seed_legacy_chunk(conn: &Connection, id: i64, content: &str) {
@@ -1230,6 +1196,7 @@ fn legacy_ranges_are_backfilled_only_when_every_stored_chunk_matches_in_order() 
         let (_dir, mut conn) = setup_test_db();
         seed_session(&conn, "s1");
         let first = seed_message(&conn, "user", "first");
+        seed_message(&conn, "system", "unrecognized role");
         let question = seed_message(&conn, "user", "q");
         seed_message(&conn, "assistant", "a");
         let last = seed_message(&conn, "assistant", "b");
@@ -1254,101 +1221,76 @@ fn legacy_ranges_are_backfilled_only_when_every_stored_chunk_matches_in_order() 
 }
 
 #[test]
-fn edit_and_write_file_paths_are_stored_as_touched_files_and_kept_out_of_messages_and_chunks() {
+fn unreadable_text_is_an_error_even_when_the_stored_role_would_be_skipped() {
     let (_dir, mut conn) = setup_test_db();
-    let tmp = TempDir::new().unwrap();
-    let claude_dir = tmp.path().join("claude_projects");
-    fs::create_dir_all(&claude_dir).unwrap();
-    fs::write(
-        claude_dir.join("edit_session.jsonl"),
-        concat!(
-            r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"please make the edits"},"timestamp":"2026-03-01T00:00:00Z"}"#,
-            "\n",
-            r#"{"type":"assistant","cwd":"/proj","message":{"role":"assistant","content":[{"type":"text","text":"doing the edits"},{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"/proj/alpha_marker.rs","old_string":"x","new_string":"y"}},{"type":"tool_use","id":"t2","name":"Write","input":{"file_path":"/proj/beta_marker.rs","content":"filecontents"}}]},"timestamp":"2026-03-01T00:00:01Z"}"#,
-        ),
+    seed_session(&conn, "s1");
+    seed_message(&conn, "user", "question");
+    conn.execute(
+        "INSERT INTO messages (session_id, role, text) VALUES ('s1', 'other', X'FF')",
+        [],
     )
     .unwrap();
-    let codex_dir = tmp.path().join("codex_sessions");
+    assert!(matches!(
+        index_chunks(&mut conn)
+            .err()
+            .as_ref()
+            .and_then(anyhow::Error::downcast_ref),
+        Some(rusqlite::Error::InvalidColumnType(3, ..))
+    ));
+    assert!(collect_strings(&conn, "SELECT content FROM qa_chunks").is_empty());
+    seed_legacy_chunk(&conn, 1, "question");
+    assert!(matches!(
+        backfill_rowid_ranges(&mut conn)
+            .err()
+            .as_ref()
+            .and_then(anyhow::Error::downcast_ref),
+        Some(rusqlite::Error::InvalidColumnType(2, ..))
+    ));
+    assert_eq!(
+        query_i64(&conn, "SELECT src_rowid_lo IS NULL FROM qa_chunks"),
+        1
+    );
+}
 
-    index_from_dirs(
-        &mut conn,
-        &IndexOptions::incremental(&claude_dir, &codex_dir),
-        true,
-    )
-    .unwrap();
-    index_chunks(&mut conn).unwrap();
-
+#[test]
+fn indexing_keeps_valid_edit_and_write_paths_separate_from_message_and_chunk_text() {
+    let (_dir, mut conn) = setup_test_db();
+    let log = OneLog::new("claude", "edit_session.jsonl");
+    let mut blocks = vec![serde_json::json!({"type":"text", "text":"doing the edits"})];
+    for (name, path) in [
+        ("Edit", "/proj/alpha.rs"),
+        ("Write", "/proj/beta.rs"),
+        ("Edit", "/proj/bad\nname.rs"),
+        ("Write", &"a".repeat(100_000)),
+        ("Edit", ""),
+    ] {
+        let input = if name == "Edit" {
+            serde_json::json!({"file_path":path,"old_string":"before","new_string":"after"})
+        } else {
+            serde_json::json!({"file_path":path,"content":"written text"})
+        };
+        let id = format!("tool-{}", blocks.len());
+        blocks.push(serde_json::json!({"type":"tool_use","id":id,"name":name,"input":input}));
+    }
+    let user = r#"{"type":"user","message":{"role":"user","content":"please edit"}}"#;
+    let reply =
+        serde_json::json!({"type":"assistant","message":{"role":"assistant","content":blocks}});
+    fs::write(&log.file, format!("{user}\n{reply}\n")).unwrap();
+    scan_and_chunk(&mut conn, &log.opts(), true);
     assert_eq!(
         collect_strings(
             &conn,
             "SELECT session_id || ' ' || path FROM session_files ORDER BY path"
         ),
-        [
-            "edit_session /proj/alpha_marker.rs",
-            "edit_session /proj/beta_marker.rs"
-        ],
-        "Edit and Write file_path values are stored as the session's touched files"
+        ["edit_session /proj/alpha.rs", "edit_session /proj/beta.rs"]
     );
     assert_eq!(
         collect_strings(&conn, "SELECT text FROM messages ORDER BY rowid"),
-        ["please make the edits", "doing the edits"],
-        "messages hold the text blocks only, not the tool_use inputs"
+        ["please edit", "doing the edits"]
     );
     assert_eq!(
         collect_strings(&conn, "SELECT content FROM qa_chunks"),
-        ["please make the edits\ndoing the edits"],
-        "chunks hold the text blocks only, not the tool_use inputs"
-    );
-}
-
-#[test]
-fn touched_file_paths_that_are_empty_too_long_or_contain_a_newline_are_dropped() {
-    let (_dir, mut conn) = setup_test_db();
-    let tmp = TempDir::new().unwrap();
-    let claude_dir = tmp.path().join("claude_projects");
-    fs::create_dir_all(&claude_dir).unwrap();
-
-    let long_path = format!("/proj/{}.rs", "a".repeat(100_000));
-    let assistant = serde_json::json!({
-        "type": "assistant",
-        "cwd": "/proj",
-        "message": {
-            "role": "assistant",
-            "content": [
-                {"type": "text", "text": "editing"},
-                {"type": "tool_use", "id": "t1", "name": "Edit",
-                 "input": {"file_path": "/proj/valid_control.rs", "old_string": "x", "new_string": "y"}},
-                {"type": "tool_use", "id": "t2", "name": "Edit",
-                 "input": {"file_path": "/proj/bad\nname.rs", "old_string": "x", "new_string": "y"}},
-                {"type": "tool_use", "id": "t3", "name": "Write",
-                 "input": {"file_path": long_path, "content": "z"}},
-                {"type": "tool_use", "id": "t4", "name": "Edit",
-                 "input": {"file_path": "", "old_string": "x", "new_string": "y"}}
-            ]
-        },
-        "timestamp": "2026-03-01T00:00:01Z"
-    });
-    let user_line = r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"edit these files"},"timestamp":"2026-03-01T00:00:00Z"}"#;
-    let contents = format!(
-        "{}\n{}\n",
-        user_line,
-        serde_json::to_string(&assistant).unwrap()
-    );
-    fs::write(claude_dir.join("filter_session.jsonl"), contents).unwrap();
-    let codex_dir = tmp.path().join("codex_sessions");
-
-    index_from_dirs(
-        &mut conn,
-        &IndexOptions::incremental(&claude_dir, &codex_dir),
-        true,
-    )
-    .unwrap();
-
-    let paths = collect_strings(&conn, "SELECT path FROM session_files ORDER BY path");
-    assert_eq!(
-        paths,
-        vec!["/proj/valid_control.rs".to_owned()],
-        "only the valid file_path is kept; newline / over-length / empty are filtered"
+        ["please edit\ndoing the edits"]
     );
 }
 
@@ -2765,78 +2707,52 @@ fn an_unreadable_archive_or_parent_preserves_logs_moved_out_of_the_live_root() {
     }
 }
 
-const SESSION_LOGS: &str =
-    "SELECT json_array(session_id, file_path) FROM sessions ORDER BY session_id";
-
-fn session_log(session_id: u8, log: &Path) -> String {
-    session_message(session_id, log.to_str().unwrap())
-}
-
-fn session_message(session_id: u8, text: &str) -> String {
-    serde_json::json!([
-        format!("01900000-0000-7000-8000-0000000000{session_id:02}"),
-        text
-    ])
-    .to_string()
-}
-
 #[test]
-fn a_log_rewritten_under_a_new_session_id_keeps_the_session_another_log_took_over_in_the_same_run()
-{
-    let (_db, mut conn) = setup_test_db();
-    let roots = CodexRoots::new();
-    let renamed = roots.archived.join("rollout-a.jsonl");
-    fs::write(&renamed, rollout_body(1, "first")).unwrap();
-    index_from_dirs(&mut conn, &roots.opts(), true).unwrap();
+fn a_rewritten_archive_log_can_replace_only_the_session_it_still_owns() {
+    let new_body = rollout_body(2, "renamed");
+    let inherited = (1, "live", Some("inherited question"));
+    let renamed = (2, "archive", Some("renamed question"));
+    let empty = (1, "archive", None);
+    for (has_heir, body, updated, empty_files, expected) in [
+        (false, new_body.as_str(), 1, 0, vec![renamed]),
+        (true, new_body.as_str(), 2, 0, vec![inherited, renamed]),
+        (false, ROLLOUT_META, 1, 0, vec![empty]),
+        (true, ROLLOUT_META, 1, 1, vec![inherited]),
+    ] {
+        let (_db, mut conn) = setup_test_db();
+        let roots = CodexRoots::new();
+        let archive = roots.archived.join("rollout-a.jsonl");
+        let live = roots.day.join("rollout-b.jsonl");
+        fs::write(&archive, rollout_body(1, "first")).unwrap();
+        index_from_dirs(&mut conn, &roots.opts(), true).unwrap();
+        if has_heir {
+            fs::write(&live, rollout_body(1, "inherited")).unwrap();
+        }
+        fs::write(&archive, body).unwrap();
 
-    fs::write(&renamed, rollout_body(2, "renamed")).unwrap();
-    let heir = roots.day.join("rollout-b.jsonl");
-    fs::write(&heir, rollout_body(1, "inherited")).unwrap();
-    index_from_dirs(&mut conn, &roots.opts(), true).unwrap();
-
-    assert_eq!(
-        collect_strings(&conn, SESSION_LOGS),
-        [session_log(1, &heir), session_log(2, &renamed)]
-    );
-    assert_eq!(
-        collect_strings(&conn, MESSAGES_BY_SESSION),
-        [
-            session_message(1, "inherited question"),
-            session_message(2, "renamed question")
-        ]
-    );
-}
-
-#[test]
-fn a_log_reduced_to_metadata_counts_as_empty_and_keeps_the_session_another_log_took_over_in_the_same_run()
- {
-    let (_db, mut conn) = setup_test_db();
-    let roots = CodexRoots::new();
-    let emptied = roots.archived.join("rollout-a.jsonl");
-    fs::write(&emptied, rollout_body(1, "first")).unwrap();
-    index_from_dirs(&mut conn, &roots.opts(), true).unwrap();
-
-    fs::write(&emptied, ROLLOUT_META).unwrap();
-    let heir = roots.day.join("rollout-b.jsonl");
-    fs::write(&heir, rollout_body(1, "inherited")).unwrap();
-    let observer = Observer::default();
-    let stats = index_from_dirs_observed(&mut conn, &roots.opts(), true, &observer).unwrap();
-
-    assert_eq!(
-        (
-            stats.indexed,
-            observer.snapshot()["counts"]["files_empty"].clone()
-        ),
-        (1, serde_json::json!(1))
-    );
-    assert_eq!(
-        collect_strings(&conn, SESSION_LOGS),
-        [session_log(1, &heir)]
-    );
-    assert_eq!(
-        collect_strings(&conn, MESSAGES_BY_SESSION),
-        [session_message(1, "inherited question")]
-    );
+        let observer = Observer::default();
+        let stats = index_from_dirs_observed(&mut conn, &roots.opts(), true, &observer).unwrap();
+        assert_eq!(stats.indexed, updated);
+        assert_eq!(observer.snapshot()["counts"]["files_empty"], empty_files);
+        let mut owners = Vec::new();
+        let mut messages = Vec::new();
+        for (id, owner, question) in expected {
+            let session = format!("01900000-0000-7000-8000-0000000000{id:02}");
+            let path = if owner == "live" { &live } else { &archive };
+            owners.push(serde_json::json!([session, path]).to_string());
+            if let Some(question) = question {
+                messages.push(serde_json::json!([session, question]).to_string());
+            }
+        }
+        assert_eq!(
+            collect_strings(
+                &conn,
+                "SELECT json_array(session_id, file_path) FROM sessions ORDER BY session_id"
+            ),
+            owners
+        );
+        assert_eq!(collect_strings(&conn, MESSAGES_BY_SESSION), messages);
+    }
 }
 
 const SESSION_VECTORS: &str = "SELECT json_array(c.session_id, c.id, c.vec_rowid_lo, c.vec_rowid_hi, v.rowid, v.sub_idx) \

@@ -159,10 +159,9 @@ pub fn parse_codex_session(path: &Path) -> Result<Option<ParseResult>> {
         session_id, origin, ..
     } = log;
 
-    let slug = match (&date_slug, &uuid_short) {
+    let slug = match (date_slug, uuid_short) {
         (Some(d), Some(u)) => format!("{d}-{u}"),
-        (Some(d), None) => d.clone(),
-        (None, Some(u)) => u.clone(),
+        (Some(part), None) | (None, Some(part)) => part,
         (None, None) => session_id.chars().take(8).collect(),
     };
 
@@ -183,21 +182,17 @@ pub fn parse_codex_session(path: &Path) -> Result<Option<ParseResult>> {
 }
 
 fn extract_date_from_path(path: &str) -> Option<String> {
-    let segments: Vec<&str> = path.split('/').collect();
-    for window in segments.windows(4) {
-        if window[0] == "sessions"
-            && window[1].len() == 4
-            && window[1].chars().all(|c| c.is_ascii_digit())
-            && window[2].len() == 2
-            && window[3].len() == 2
+    let segments: Vec<_> = path.split('/').collect();
+    for &[dir, year, month, day] in segments.array_windows() {
+        if dir == "sessions"
+            && year.len() == 4
+            && year.bytes().all(|c| c.is_ascii_digit())
+            && month.len() == 2
+            && day.len() == 2
         {
-            return Some(format!("{}-{}-{}", window[1], window[2], window[3]));
+            return Some(format!("{year}-{month}-{day}"));
         }
     }
-    date_from_rollout_name(path)
-}
-
-fn date_from_rollout_name(path: &str) -> Option<String> {
     let name = path.rsplit('/').next()?;
     let date = name.strip_prefix("rollout-")?.get(..10)?;
     let is_shaped = date.bytes().enumerate().all(|(i, b)| match i {
@@ -215,20 +210,19 @@ fn date_from_rollout_name(path: &str) -> Option<String> {
 }
 
 fn extract_uuid_short(filename: &str) -> Option<String> {
-    let parts: Vec<&str> = filename.split('-').collect();
-    for window in parts.windows(5) {
-        if window[0].len() == 8
-            && window[1].len() == 4
-            && window[2].len() == 4
-            && window[3].len() == 4
-            && window[4].len() >= 12
-            && window[0].chars().all(|c| c.is_ascii_hexdigit())
-            && window[1].chars().all(|c| c.is_ascii_hexdigit())
-        {
-            return Some(window[0].to_owned());
-        }
-    }
-    None
+    let parts: Vec<_> = filename.split('-').collect();
+    parts
+        .array_windows()
+        .find_map(|&[short, second, third, fourth, tail]| {
+            (short.len() == 8
+                && [second, third, fourth].iter().all(|part| part.len() == 4)
+                && tail.len() >= 12
+                && short
+                    .bytes()
+                    .chain(second.bytes())
+                    .all(|c| c.is_ascii_hexdigit()))
+            .then(|| short.to_owned())
+        })
 }
 
 #[cfg(test)]

@@ -339,33 +339,23 @@ fn scan_jsonl_reader(log: impl Read, mut process: impl FnMut(&Value)) -> Result<
             break;
         }
         let terminated = bytes.last() == Some(&b'\n');
-        let raw_line = match str::from_utf8(&bytes) {
-            Ok(line) => line,
-            Err(e) => {
-                if !terminated && e.error_len().is_none() {
-                    diagnostics.incomplete_tail_lines += 1;
-                } else {
-                    diagnostics.invalid_utf8_lines += 1;
-                }
-                continue;
+        match str::from_utf8(&bytes) {
+            Err(e) if !terminated && e.error_len().is_none() => {
+                diagnostics.incomplete_tail_lines += 1;
             }
-        };
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
+            Err(_) => diagnostics.invalid_utf8_lines += 1,
+            Ok(raw) => {
+                let line = raw.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str(line) {
+                    Ok(entry) => process(&entry),
+                    Err(e) if !terminated && e.is_eof() => diagnostics.incomplete_tail_lines += 1,
+                    Err(_) => diagnostics.invalid_json_lines += 1,
+                }
+            }
         }
-        let entry: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(e) => {
-                if !terminated && e.is_eof() {
-                    diagnostics.incomplete_tail_lines += 1;
-                } else {
-                    diagnostics.invalid_json_lines += 1;
-                }
-                continue;
-            }
-        };
-        process(&entry);
     }
 
     Ok(diagnostics)

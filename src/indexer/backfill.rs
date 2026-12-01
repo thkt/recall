@@ -3,36 +3,14 @@ use std::path::{Path, PathBuf};
 use std::result::Result as StdResult;
 
 use anyhow::Result;
-use rusqlite::{Connection, Transaction};
+use rusqlite::Connection;
 use tracing::debug;
 
+use super::chunks::read_chunk_message;
 use super::diagnostics::{LogRead, read_log};
 use super::insert_session_files;
 use crate::chunker;
-use crate::parser::{Message, Role, Source, parse_session_including_empty};
-
-fn read_session_messages(tx: &Transaction, session_id: &str) -> Result<Vec<(i64, Message)>> {
-    let mut stmt = tx.prepare_cached(
-        "SELECT rowid, role, text FROM messages WHERE session_id = ? ORDER BY rowid",
-    )?;
-    let rows = stmt.query_map([session_id], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    })?;
-    let mut msgs = Vec::new();
-    for r in rows {
-        let (rowid, role_str, text) = r?;
-        let Some(role) = Role::from_db(&role_str) else {
-            debug!(role = %role_str, session_id, "unknown role");
-            continue;
-        };
-        msgs.push((rowid, Message { role, text }));
-    }
-    Ok(msgs)
-}
+use crate::parser::{Source, parse_session_including_empty};
 
 pub(super) fn backfill_rowid_ranges(conn: &mut Connection) -> Result<usize> {
     let sessions: Vec<String> = {
@@ -54,7 +32,15 @@ pub(super) fn backfill_rowid_ranges(conn: &mut Connection) -> Result<usize> {
     let tx = conn.transaction()?;
     let mut backfilled = 0;
     for session_id in &sessions {
-        let messages = read_session_messages(&tx, session_id)?;
+        let messages = tx
+            .prepare_cached(
+                "SELECT rowid, role, text FROM messages WHERE session_id = ? ORDER BY rowid",
+            )?
+            .query_map([session_id], |row| {
+                read_chunk_message(row, 0, |role| debug!(%role, session_id, "unknown role"))
+            })?
+            .filter_map(StdResult::transpose)
+            .collect::<StdResult<Vec<_>, _>>()?;
         let chunks = chunker::chunk_messages(&messages);
 
         let stored_chunks: Vec<(i64, String)> = {

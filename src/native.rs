@@ -15,7 +15,7 @@ use std::ops::Range;
 use std::{
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, MutexGuard, OnceLock},
     thread,
 };
 use tokenizers::Tokenizer;
@@ -131,11 +131,20 @@ impl Gemma {
         result
     }
 
-    fn query_tokens(&self, model: &LlamaModel, text: &str) -> Result<Vec<LlamaToken>> {
-        let prefix = &self.spec.query_prefix;
-        let mut t = model
+    fn locked_model(&self) -> Result<MutexGuard<'_, LlamaModel>> {
+        self.model
+            .lock()
+            .map_err(|_| anyhow::anyhow!("model lock poisoned"))
+    }
+
+    fn prefixed_tokens(model: &LlamaModel, prefix: &str, text: &str) -> Vec<LlamaToken> {
+        model
             .vocab()
-            .tokenize(format!("{prefix}{text}").as_bytes(), true, false);
+            .tokenize(format!("{prefix}{text}").as_bytes(), true, false)
+    }
+
+    fn query_tokens(&self, model: &LlamaModel, text: &str) -> Result<Vec<LlamaToken>> {
+        let mut t = Self::prefixed_tokens(model, &self.spec.query_prefix, text);
         ensure!(!t.is_empty(), "empty token sequence");
         if t.len() > MAX_TOKENS {
             t.truncate(MAX_TOKENS);
@@ -147,13 +156,7 @@ impl Gemma {
     }
 
     fn document_tokens(&self, model: &LlamaModel, text: &str) -> Result<Vec<DocumentWindow>> {
-        let tokenize = |s: &str| {
-            model.vocab().tokenize(
-                format!("{}{s}", self.spec.document_prefix).as_bytes(),
-                true,
-                false,
-            )
-        };
+        let tokenize = |s| Self::prefixed_tokens(model, &self.spec.document_prefix, s);
         let full = tokenize(text);
         if full.len() <= MAX_TOKENS {
             ensure!(!full.is_empty(), "empty token sequence");
@@ -215,10 +218,7 @@ impl Gemma {
 
 impl Embed for Gemma {
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
-        let m = self
-            .model
-            .lock()
-            .map_err(|_| anyhow::anyhow!("model lock poisoned"))?;
+        let m = self.locked_model()?;
         let t = self.query_tokens(&m, text)?;
         Ok(Self::encode(&m, &[t], &EmbedOptions::default())?.remove(0))
     }
@@ -232,10 +232,7 @@ impl Embed for Gemma {
         texts: &[&str],
         options: &EmbedOptions,
     ) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
-        let m = self
-            .model
-            .lock()
-            .map_err(|_| anyhow::anyhow!("model lock poisoned"))?;
+        let m = self.locked_model()?;
         let mut out: Vec<Vec<Vec<f32>>> = texts.iter().map(|_| Vec::new()).collect();
         let budget = options
             .token_budget

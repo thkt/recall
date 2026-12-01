@@ -187,176 +187,53 @@ fn search_that_matches_no_session_prints_no_matching_sessions_found() {
 }
 
 #[test]
-fn search_prints_unknown_for_a_session_without_a_project_and_omits_the_project_line() {
-    let out = search_authentication_in(
-        "INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime)
-                 VALUES ('s1', 'claude', '/f', '', 'slug', 1709251200000, 0.0);
-             INSERT INTO messages (session_id, role, text) VALUES ('s1', 'user', 'authentication flow');",
-        mock_loader,
-    );
-
-    assert_eq!(
-        out.markdown,
-        concat!(
-            "Found 1 sessions:\n",
-            "\n",
-            "[1] 2024-03-01 | slug | unknown [claude]\n",
-            "    ID: s1\n",
-            "    > **authentication** flow\n",
-            "    inspect: recall show s1\n",
-            "\n",
-        )
-    );
-    assert_envelope(
-        &out,
-        &serde_json::json!([{
-            "chunk": null,
-            "excerpt": "**authentication** flow",
-            "inspect": "recall show s1",
-            "project": "",
-            "session_id": "s1",
-            "slug": "slug",
-            "source": "claude",
-            "timestamp": 1709251200000_i64,
-        }]),
-        false,
-        &[],
-    );
-}
-
-#[test]
-fn search_strips_control_characters_from_the_printed_excerpt() {
-    let out = search_authentication_in(
-        "INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime)
-                 VALUES ('s1', 'claude', '/f', '/p', 'slug', 1709251200000, 0.0);
-             INSERT INTO messages (rowid, session_id, role, text)
-                 VALUES (1, 's1', 'user', 'authentication failed at login');
-             INSERT INTO qa_chunks (id, session_id, content, timestamp, src_rowid_lo, src_rowid_hi)
-                 VALUES (1, 's1', 'authentication ' || char(27) || '[31mfailed' || char(27) || '[0m at login' || char(7), 1709251200000, 1, 1);",
-        mock_loader,
-    );
-
-    assert_eq!(
-        out.markdown,
-        concat!(
-            "Found 1 sessions:\n",
-            "\n",
-            "[1] 2024-03-01 | slug | p [claude]\n",
-            "    /p\n",
-            "    ID: s1\n",
-            "    > authentication failed at login\n",
-            "    inspect: recall show s1 --chunk 1 --window 3\n",
-            "\n",
-        )
-    );
-    assert_envelope(
-        &out,
-        &serde_json::json!([{
-            "chunk": 1,
-            "excerpt": "authentication failed at login",
-            "inspect": "recall show s1 --chunk 1 --window 3",
-            "project": "/p",
-            "session_id": "s1",
-            "slug": "slug",
-            "source": "claude",
-            "timestamp": 1709251200000_i64,
-        }]),
-        false,
-        &[],
-    );
-}
-
-#[test]
-fn search_strips_control_characters_from_the_session_id_project_and_slug_it_prints() {
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = db_dir.path().join("recall.db");
-    open_or_create_db(&db_path)
-        .unwrap()
-        .execute_batch(
-            "INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime)
-                 VALUES ('s' || char(7) || '1', 'claude', '/f',
-                         '/work/' || char(27) || ']0;PROJ' || char(7) || 'app',
-                         'fix-' || char(27) || '[1mlogin' || char(27) || '[0m', 1709251200000, 0.0);
-             INSERT INTO messages (session_id, role, text)
-                 VALUES ('s' || char(7) || '1', 'user', 'authentication flow');",
-        )
-        .unwrap();
-
-    let out = run_search_with(search_command("authentication"), &Some(db_path), || {
-        Err(DegradedReason::NotInstalled)
-    })
-    .unwrap();
-
-    assert_eq!(
-        out.markdown,
-        concat!(
-            "Found 1 sessions:\n",
-            "\n",
-            "[1] 2024-03-01 | fix-login | app [claude]\n",
-            "    /work/app\n",
-            "    ID: s1\n",
-            "    > **authentication** flow\n",
-            "    inspect: recall show s1\n",
-            "\n",
-        )
-    );
-    assert_envelope(
-        &out,
-        &serde_json::json!([{
-            "chunk": null,
-            "excerpt": "**authentication** flow",
-            "inspect": "recall show s1",
-            "project": "/work/app",
-            "session_id": "s1",
-            "slug": "fix-login",
-            "source": "claude",
-            "timestamp": 1709251200000_i64,
-        }]),
-        true,
-        &[
-            "semantic search unavailable: embedding model not installed; run `recall model download` to enable semantic search",
-        ],
-    );
-}
-
-#[test]
-fn search_names_the_parent_session_of_a_subagent_log() {
-    let out = search_authentication_in(
-        "INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime)
-                 VALUES ('agent-a58c408', 'claude', '/home/me/.claude/projects/proj/abc-def-123/subagents/agent-a58c408.jsonl', '/home/me/proj', 'agent-slug', 1709251200000, 0.0);
-             INSERT INTO messages (session_id, role, text) VALUES ('agent-a58c408', 'user', 'authentication flow');",
-        mock_loader,
-    );
-
-    assert_eq!(
-        out.markdown,
-        concat!(
-            "Found 1 sessions:\n",
-            "\n",
-            "[1] 2024-03-01 | agent-slug | proj [claude]\n",
-            "    /home/me/proj\n",
-            "    ID: agent-a58c408\n",
-            "    Parent: abc-def-123\n",
-            "    > **authentication** flow\n",
-            "    inspect: recall show agent-a58c408\n",
-            "\n",
-        )
-    );
-    assert_envelope(
-        &out,
-        &serde_json::json!([{
-            "chunk": null,
-            "excerpt": "**authentication** flow",
-            "inspect": "recall show agent-a58c408",
-            "project": "/home/me/proj",
-            "session_id": "agent-a58c408",
-            "slug": "agent-slug",
-            "source": "claude",
-            "timestamp": 1709251200000_i64,
-        }]),
-        false,
-        &[],
-    );
+fn search_renders_clean_fields_and_inspect_commands_for_chunks_and_snippets() {
+    let sql = "INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp) VALUES
+             ('a' || char(7), 'claude', '/logs/par' || char(27) || '[31ment/subagents/inner/subagents/a.jsonl',
+              '/work/' || char(27) || ']0;PROJ' || char(7) || 'app', 'fix-' || char(27) || '[1mlogin', 1709251200000),
+             ('b', 'claude', '/subagents/b.jsonl', '', 'auth-talk', 1709251200000);
+         INSERT INTO messages (rowid, session_id, role, text) VALUES
+             (1, 'a' || char(7), 'user', 'authentication flow discussion'),
+             (2, 'b', 'user', 'authentication flow discussion');
+         INSERT INTO qa_chunks (id, session_id, content, src_rowid_lo, src_rowid_hi) VALUES
+             (7, 'a' || char(7), ' authentication ' || char(27) || '[31mfailed' || char(27) || '[0m' || char(10) || 'at login' || char(7) || ' ', 1, 1);";
+    let not_installed = "semantic search unavailable: embedding model not installed; run `recall model download` to enable semantic search";
+    for (missing, notes) in [(false, &[][..]), (true, &[not_installed][..])] {
+        let out = search_authentication_in(sql, || {
+            if missing {
+                Err(DegradedReason::NotInstalled)
+            } else {
+                mock_loader()
+            }
+        });
+        assert_eq!(
+            out.markdown,
+            concat!(
+                "Found 2 sessions:\n\n",
+                "[1] 2024-03-01 | fix-login | app [claude]\n    /work/app\n    ID: a\n    Parent: parent\n",
+                "    > authentication failed\n    > at login\n    inspect: recall show a --chunk 7 --window 3\n\n",
+                "[2] 2024-03-01 | auth-talk | unknown [claude]\n    ID: b\n",
+                "    > **authentication** flow di...\n    inspect: recall show b\n\n",
+            )
+        );
+        assert_envelope(
+            &out,
+            &serde_json::json!([
+                {
+                    "chunk": 7, "excerpt": " authentication failed\nat login ",
+                    "inspect": "recall show a --chunk 7 --window 3", "project": "/work/app",
+                    "session_id": "a", "slug": "fix-login", "source": "claude", "timestamp": 1709251200000_i64,
+                },
+                {
+                    "chunk": null, "excerpt": "**authentication** flow di...",
+                    "inspect": "recall show b", "project": "",
+                    "session_id": "b", "slug": "auth-talk", "source": "claude", "timestamp": 1709251200000_i64,
+                },
+            ]),
+            missing,
+            notes,
+        );
+    }
 }
 
 #[test]
@@ -488,56 +365,51 @@ fn search_whose_vector_query_fails_prints_a_text_only_note_to_a_text_reader_with
 }
 
 #[test]
-fn run_search_is_not_degraded_when_a_skipped_session_could_not_reach_the_results() {
-    let (_dir, db_path) = command_index(|conn| {
-        db::seed_session(conn, "s1");
-        conn.execute(
-            "INSERT INTO messages (session_id, role, text) VALUES ('s1', 'user', 'authentication')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime) VALUES ('weird', 'gemini', '/f', '/p', 'slug', 0, 0.0)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO messages (session_id, role, text) VALUES ('weird', 'user', 'authentication retry logic for the session refresh path in the gateway service')",
-            [],
-        )
-        .unwrap();
-    });
-
-    let out = run_search_with(
-        SearchArgs {
-            limit: 1,
-            ..search_command("authentication")
-        },
-        &Some(db_path),
-        mock_loader,
-    )
-    .unwrap();
-
-    assert_eq!(
-        out.markdown,
-        concat!(
-            "Found 1 sessions:\n",
-            "\n",
-            "[1] 1970-01-01 | slug | p [claude]\n",
-            "    /p\n",
-            "    ID: s1\n",
-            "    > **authentication**\n",
-            "    inspect: recall show s1\n",
-            "\n",
+fn a_skipped_session_degrades_search_only_if_it_could_reach_the_cutoff() {
+    let incomplete_note = "results may be incomplete: some matched sessions that could have ranked in these results were excluded because their index rows were unreadable or carry an unrecognized source; for unreadable rows, run `recall index` to rebuild";
+    for (skipped, notes) in [
+        (
+            "authentication retry logic for the session refresh path in the gateway service",
+            &[][..],
         ),
-        "\"weird\" has an unknown source and a much longer message, so even the largest recency boost leaves it below \"s1\""
-    );
-    assert_envelope(
-        &out,
-        &expected_s1("**authentication**", None, "recall show s1"),
-        false,
-        &[],
-    );
+        ("authentication", &[incomplete_note][..]),
+    ] {
+        let (_dir, db_path) = command_index(|conn| {
+            db::seed_session(conn, "s1");
+            conn.execute_batch(
+                "INSERT INTO messages (session_id, role, text) VALUES ('s1','user','authentication');
+                 INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime)
+                 VALUES ('weird','gemini','/f','/p','slug',0,0);",
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO messages (session_id, role, text) VALUES ('weird','user',?1)",
+                [skipped],
+            )
+            .unwrap();
+        });
+        let out = run_search_with(
+            SearchArgs {
+                limit: 1,
+                ..search_command("authentication")
+            },
+            &Some(db_path),
+            mock_loader,
+        )
+        .unwrap();
+        assert_eq!(
+            out.markdown,
+            concat!(
+                "Found 1 sessions:\n\n[1] 1970-01-01 | slug | p [claude]\n    /p\n    ID: s1\n",
+                "    > **authentication**\n    inspect: recall show s1\n\n",
+            )
+        );
+        assert_envelope(
+            &out,
+            &expected_s1("**authentication**", None, "recall show s1"),
+            !notes.is_empty(),
+            notes,
+        );
+    }
 }
 
 #[test]
@@ -589,46 +461,6 @@ fn search_shows_a_vector_only_match_with_its_closest_chunk_and_a_chunk_inspect_l
             "project": "/proj",
             "session_id": "0f9e8d7c-6b5a-4321-fedc-ba9876543210",
             "slug": "garden-notes",
-            "source": "claude",
-            "timestamp": 1709251200000_i64,
-        }]),
-        false,
-        &[],
-    );
-}
-
-#[test]
-fn search_shows_a_match_outside_any_chunk_as_a_snippet_with_a_full_show_inspect_line() {
-    let out = search_authentication_in(
-        "INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime)
-                 VALUES ('deadbeef-0000-1111-2222-333344445555', 'claude', '/f', '/proj', 'auth-talk', 1709251200000, 0.0);
-             INSERT INTO messages (session_id, role, text)
-                 VALUES ('deadbeef-0000-1111-2222-333344445555', 'user', 'authentication flow discussion');",
-        mock_loader,
-    );
-
-    assert_eq!(
-        out.markdown,
-        concat!(
-            "Found 1 sessions:\n",
-            "\n",
-            "[1] 2024-03-01 | auth-talk | proj [claude]\n",
-            "    /proj\n",
-            "    ID: deadbeef-0000-1111-2222-333344445555\n",
-            "    > **authentication** flow di...\n",
-            "    inspect: recall show deadbeef-0000-1111-2222-333344445555\n",
-            "\n",
-        )
-    );
-    assert_envelope(
-        &out,
-        &serde_json::json!([{
-            "chunk": null,
-            "excerpt": "**authentication** flow di...",
-            "inspect": "recall show deadbeef-0000-1111-2222-333344445555",
-            "project": "/proj",
-            "session_id": "deadbeef-0000-1111-2222-333344445555",
-            "slug": "auth-talk",
             "source": "claude",
             "timestamp": 1709251200000_i64,
         }]),

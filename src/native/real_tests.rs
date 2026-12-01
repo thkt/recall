@@ -1,47 +1,17 @@
+use super::public_tests::{check_document_windows, query_boundary, verified_model};
 use super::*;
-use crate::model::hash_file;
 use serde_json::Value;
 use std::{collections::HashMap, env, fs};
 
 #[test]
 #[ignore = "requires explicitly provided, verified public Gemma artifacts and the frozen independent vectors"]
 fn real_model_boundaries_coverage_and_frozen_query_parity() {
-    let root =
-        env::var_os("RECALL_GEMMA_TEST_ARTIFACT_DIR").expect("explicit owned artifact directory");
-    let root = Path::new(&root);
-    let spec = ModelSpec::default();
-    assert_eq!(
-        hash_file(&root.join("model.gguf")).unwrap(),
-        spec.model_sha256
-    );
-    assert_eq!(
-        hash_file(&root.join("tokenizer.json")).unwrap(),
-        spec.tokenizer_sha256
-    );
-    let gemma = Gemma::load(&root.join("model.gguf"), &root.join("tokenizer.json"), spec).unwrap();
+    let (gemma, _) = verified_model();
     let mut checks = Vec::new();
     {
         let model = gemma.model.lock().unwrap();
         for target in [511, 512, 513, 8192, 8193] {
-            let text = (target - 40..target + 1)
-                .map(|n| "a ".repeat(n))
-                .find(|s| {
-                    model
-                        .vocab()
-                        .tokenize(
-                            format!("{}{s}", gemma.spec.query_prefix).as_bytes(),
-                            true,
-                            false,
-                        )
-                        .len()
-                        == target
-                })
-                .expect("construct exact tokenizer boundary");
-            let t = gemma.query_tokens(&model, &text).unwrap();
-            assert_eq!(t.len(), target.min(MAX_TOKENS));
-            if target > MAX_TOKENS {
-                assert_eq!(t.last(), Some(&model.vocab().eos()));
-            }
+            let t = query_boundary(&gemma, &model, target);
             let v = Gemma::encode(&model, &[t], &EmbedOptions::default()).unwrap();
             assert_eq!(v[0].len(), 768);
             checks.push(serde_json::json!({"original_tokens":target,"encoded_tokens":target.min(MAX_TOKENS),"passed":true}));
@@ -50,30 +20,8 @@ fn real_model_boundaries_coverage_and_frozen_query_parity() {
             "  {} 終端確認TAIL\n",
             "日本語🙂 e\u{301} token ".repeat(2500)
         );
-        let windows = gemma.document_tokens(&model, &doc).unwrap();
-        assert!(windows.len() > 1);
-        let mut end = 0;
-        for w in &windows {
-            assert!(w.byte_range.start <= end && !w.byte_range.is_empty());
-            assert!(
-                doc.is_char_boundary(w.byte_range.start) && doc.is_char_boundary(w.byte_range.end)
-            );
-            assert!(w.tokens.len() <= MAX_TOKENS);
-            let exact = model.vocab().tokenize(
-                format!(
-                    "{}{}",
-                    gemma.spec.document_prefix,
-                    &doc[w.byte_range.clone()]
-                )
-                .as_bytes(),
-                true,
-                false,
-            );
-            assert_eq!(w.tokens, exact);
-            end = end.max(w.byte_range.end);
-        }
-        assert_eq!(end, doc.len());
-        checks.push(serde_json::json!({"long_document_UTF8_bytes":doc.len(),"windows":windows.len(),"all_bytes_covered":true,"all_retokenized_within_8192":true}));
+        let windows = check_document_windows(&gemma, &model, &doc);
+        checks.push(serde_json::json!({"long_document_UTF8_bytes":doc.len(),"windows":windows,"all_bytes_covered":true,"all_retokenized_within_8192":true}));
     }
     let input = env::var_os("RECALL_GEMMA_TEST_QUERIES").expect("frozen independent query input");
     let vectors =

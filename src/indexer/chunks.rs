@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::result::Result as StdResult;
 
 use anyhow::Result;
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, Row, Transaction, TransactionBehavior};
 use tracing::{debug, info};
 
 use super::ReuseStats;
@@ -137,29 +137,35 @@ fn stage_pending_sessions(tx: &Transaction) -> Result<Vec<PendingChunkSession>> 
     Ok(rows.collect::<StdResult<_, _>>()?)
 }
 
+pub(super) fn read_chunk_message(
+    row: &Row<'_>,
+    start: usize,
+    unknown_role: impl FnOnce(&str),
+) -> rusqlite::Result<Option<(i64, Message)>> {
+    let rowid = row.get(start)?;
+    let role_str: String = row.get(start + 1)?;
+    let text = row.get(start + 2)?;
+    let Some(role) = Role::from_db(&role_str) else {
+        unknown_role(&role_str);
+        return Ok(None);
+    };
+    Ok(Some((rowid, Message { role, text })))
+}
+
 fn read_chunk_batch(
     tx: &Transaction,
     batch: &[PendingChunkSession],
     stats: &mut ChunkStats,
 ) -> Result<HashMap<String, Vec<(i64, Message)>>> {
     let mut messages: HashMap<String, Vec<(i64, Message)>> = HashMap::new();
-    {
-        let mut stmt = tx.prepare_cached(READ_CHUNK_BATCH)?;
-        let mut rows = stmt.query(rusqlite::params![batch[0].0, batch[batch.len() - 1].0])?;
-        while let Some(row) = rows.next()? {
-            let session_id: String = row.get(0)?;
-            let rowid = row.get(1)?;
-            let role_str: String = row.get(2)?;
-            let text = row.get(3)?;
-            stats.messages_read += 1;
-            let Some(role) = Role::from_db(&role_str) else {
-                debug!(role = %role_str, session_id, "unknown role");
-                continue;
-            };
-            messages
-                .entry(session_id)
-                .or_default()
-                .push((rowid, Message { role, text }));
+    let mut stmt = tx.prepare_cached(READ_CHUNK_BATCH)?;
+    let mut rows = stmt.query(rusqlite::params![batch[0].0, batch[batch.len() - 1].0])?;
+    while let Some(row) = rows.next()? {
+        let session_id: String = row.get(0)?;
+        let message = read_chunk_message(row, 1, |role| debug!(%role, session_id, "unknown role"))?;
+        stats.messages_read += 1;
+        if let Some(message) = message {
+            messages.entry(session_id).or_default().push(message);
         }
     }
     Ok(messages)

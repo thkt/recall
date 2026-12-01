@@ -195,7 +195,6 @@ where
         (outcome, note)
     });
     let outcome = outcome?;
-    let degraded = model_note.is_some() || outcome.vec_degraded || outcome.results_incomplete;
     let mut notes: Vec<_> = model_note.into_iter().collect();
     let results = outcome.results;
 
@@ -211,6 +210,8 @@ where
         ));
     }
 
+    // The excluded-session count below is informational even when it is nonzero.
+    let degraded = !notes.is_empty();
     let automated = search::count_excluded_automated(conn, query.as_deref(), &options).unwrap_or(0);
     if automated > 0 {
         notes.push(Note::new(format!(
@@ -226,15 +227,6 @@ where
     Ok(index
         .snapshot
         .finish(CommandOutput::with_notes(markdown, data, degraded, notes)))
-}
-
-fn extract_parent_session(file_path: &str) -> Option<&str> {
-    let idx = file_path.find("/subagents/")?;
-    let prefix = &file_path[..idx];
-    prefix
-        .rsplit('/')
-        .next()
-        .filter(|parent| !parent.is_empty())
 }
 
 fn format_result(w: &mut impl Write, i: usize, r: &search::SearchResult) -> fmt::Result {
@@ -261,7 +253,10 @@ fn format_result(w: &mut impl Write, i: usize, r: &search::SearchResult) -> fmt:
     let session_id = ansi::strip_control_chars(&s.session_id);
     writeln!(w, "    ID: {session_id}")?;
     let file_path = ansi::strip_control_chars(&s.file_path);
-    if let Some(parent) = extract_parent_session(&file_path) {
+    if let Some((prefix, _)) = file_path.split_once("/subagents/")
+        && let Some(parent) = prefix.rsplit('/').next()
+        && !parent.is_empty()
+    {
         writeln!(w, "    Parent: {parent}")?;
     }
     let excerpt = ansi::strip_control_chars(&r.excerpt);

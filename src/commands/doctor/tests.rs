@@ -437,29 +437,36 @@ fn doctor_fix_of_an_index_built_for_another_model_reports_the_mismatch_once_and_
 }
 
 #[test]
-fn doctor_fix_that_cannot_write_the_index_is_degraded_and_says_why() {
+fn a_failed_repair_reports_each_error_in_order_and_preserves_the_health_of_the_checks() {
     use std::os::unix::fs::PermissionsExt;
 
-    let (_db_dir, db_path) = command_index(seed_healthy_index);
-    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).unwrap();
-
-    let out = FakeHost::healthy().diagnose(&db_path, true, no_recover);
-
-    assert_eq!(
-        render_text_notes(&out),
-        "",
-        "the report already shows its note, so a text run adds no stderr line for it"
-    );
+    let (_dir, path) = command_index(seed_healthy_index);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
     let mut expected = healthy_report();
     expected["data"]["repaired"] = json!({"orphan_embeddings": null});
     expected["degraded"] = json!(true);
     expected["notes"] =
         json!(["fix: orphan_embeddings: repair failed: attempt to write a readonly database"]);
-    assert_report(
-        &out,
-        "Health: healthy\nRepair failed orphan_embeddings: attempt to write a readonly database\n",
-        &expected,
-    );
+    let mut header =
+        "Health: healthy\nRepair failed orphan_embeddings: attempt to write a readonly database\n"
+            .to_owned();
+    let out = FakeHost::healthy().diagnose(&path, true, no_recover);
+    assert_report(&out, &header, &expected);
+    assert_eq!(render_text_notes(&out), "");
+
+    let out = FakeHost::not_installed().diagnose(&path, true, || {
+        Err(RecallError::TempFailure("download interrupted".into()))
+    });
+    expected["data"]["checks"][4]["detail"] = json!("model not installed; search runs FTS-only");
+    expected["data"]["model_recovered"] = json!(false);
+    expected["data"]["model_recovery_retryable"] = json!(true);
+    expected["notes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("fix: model: recovery failed: download interrupted"));
+    header.push_str("Model recovery failed: download interrupted\n");
+    assert_report(&out, &header, &expected);
+    assert_eq!(render_text_notes(&out), "");
 }
 
 #[test]
