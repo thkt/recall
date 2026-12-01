@@ -1,5 +1,6 @@
 mod excerpts;
 mod filters;
+mod ranges;
 mod syntax;
 
 use std::fs;

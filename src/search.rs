@@ -677,6 +677,4 @@ fn file_list_outcome(
 }
 
 #[cfg(test)]
-mod range_tests;
-#[cfg(test)]
 mod tests;
