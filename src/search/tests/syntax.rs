@@ -259,33 +259,38 @@ fn a_failed_not_filter_drops_the_vector_only_sessions_and_marks_the_vector_searc
     assert_eq!((merged, degraded), (vec![("text-hit", 1.0)], true));
 }
 
-fn hybrid_result_count_and_embed_calls(conn: &Connection, query: &str) -> (usize, usize) {
-    let embedder = MockEmbedder::new();
-    let opts = at_now();
-    let results = search_with_embedder(conn, query, &opts, Some(&embedder))
-        .unwrap()
-        .results;
-    (results.len(), embedder.calls())
-}
-
 #[test]
 fn empty_queries_skip_embedding_but_a_valid_query_without_trigrams_still_uses_vectors() {
-    let (_dir, conn) = db_with_messages(&[("vec-hit", "alpha release notes")]);
-    insert_chunk(&conn, 1, "vec-hit", "alpha release notes");
-
-    for query in ["AND", "OR", "( AND )", "", " ", "^", "NEAR(alpha beta)"] {
-        assert_eq!(
-            hybrid_result_count_and_embed_calls(&conn, query),
-            (0, 0),
-            "{query:?}"
-        );
-    }
-    for query in ["zz", "\"\"", "\"xy\""] {
-        assert_eq!(
-            hybrid_result_count_and_embed_calls(&conn, query),
-            (1, 1),
-            "{query:?}"
-        );
+    let (_dir, conn) = db_with_messages(&[
+        ("other", "completely separate gardening notes"),
+        ("vec-hit", "alpha release notes"),
+    ]);
+    insert_chunk(&conn, 1, "vec-hit", "ui");
+    for (queries, expected) in [
+        (
+            &[
+                "AND",
+                "OR",
+                "( AND )",
+                "",
+                " ",
+                "   ",
+                "^",
+                "NEAR(alpha beta)",
+            ][..],
+            &[][..],
+        ),
+        (
+            &["ui", "zz", "...", "\"\"", "\"xy\""][..],
+            &[("vec-hit", "ui", Some(1))][..],
+        ),
+    ] {
+        for &query in queries {
+            let embedder = MockEmbedder::new();
+            let out = search_with_embedder(&conn, query, &at_now(), Some(&embedder)).unwrap();
+            assert_eq!(found(&out.results), expected, "{query:?}");
+            assert_eq!(embedder.calls(), expected.len(), "{query:?}");
+        }
     }
 }
 

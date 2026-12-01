@@ -16,8 +16,6 @@ struct ErrorPayload {
     message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_step: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    candidates: Vec<String>,
     retryable: bool,
 }
 
@@ -115,7 +113,6 @@ pub(crate) fn error_envelope(err: &anyhow::Error) -> ErrorEnvelope {
             code,
             message: typed.map_or_else(|| format!("{err:#}"), ToString::to_string),
             next_step: typed.and_then(RecallError::next_step),
-            candidates: Vec::new(),
             retryable: code.retryable(),
         },
     }

@@ -5,6 +5,8 @@ mod syntax;
 
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
+use tracing::subscriber::with_default;
 
 use super::*;
 use crate::date::MS_PER_DAY;
@@ -404,8 +406,11 @@ fn hybrid_search_with_a_limit_of_one_returns_a_new_session_ranked_fourth_by_vect
     assert_ranked_prefixes(&conn, Some(&MockEmbedder::new()), "new", 4);
 }
 
-fn write_two_claude_logs(claude_dir: &Path) {
-    fs::create_dir_all(claude_dir).unwrap();
+#[test]
+fn indexed_logs_keep_their_text_and_project_matches_and_reuse_their_chunks() {
+    let (dir, mut conn) = setup_test_db();
+    let claude_dir = dir.path().join("claude");
+    fs::create_dir(&claude_dir).unwrap();
     fs::write(
             claude_dir.join("sess-alpha.jsonl"),
             concat!(
@@ -418,23 +423,9 @@ fn write_two_claude_logs(claude_dir: &Path) {
             claude_dir.join("sess-beta.jsonl"),
             r#"{"type":"user","cwd":"/home/me/beta","slug":"beta-session","message":{"role":"user","content":"explain quicksort algorithm"},"timestamp":"2026-03-02T10:00:00Z"}"#,
         ).unwrap();
-}
-
-fn index_claude_logs(conn: &mut Connection, claude_dir: &Path) {
-    index_from_dirs(
-        conn,
-        &IndexOptions::incremental(claude_dir, &claude_dir.join("no-codex-sessions")),
-        true,
-    )
-    .unwrap();
-}
-
-#[test]
-fn indexed_logs_are_found_by_their_text_and_project() {
-    let (_dir, mut conn) = setup_test_db();
-    let logs = tempfile::TempDir::new().unwrap();
-    write_two_claude_logs(logs.path());
-    index_claude_logs(&mut conn, logs.path());
+    let codex = dir.path().join("missing-codex");
+    let opts = IndexOptions::incremental(&claude_dir, &codex);
+    index_from_dirs(&mut conn, &opts, true).unwrap();
     let alpha = SearchOptions {
         project: Some("/home/me/alpha".to_owned()),
         ..Default::default()
@@ -449,19 +440,9 @@ fn indexed_logs_are_found_by_their_text_and_project() {
     assert_eq!(ids(&quicksort), ["sess-beta"]);
     assert_eq!(ids(&authentication_in_alpha), ["sess-alpha"]);
     assert_eq!(ids(&algorithm_in_alpha), NONE);
-}
-
-#[test]
-fn reindexing_unchanged_logs_keeps_one_result_with_its_chunk() {
-    let (_dir, mut conn) = setup_test_db();
-    let logs = tempfile::TempDir::new().unwrap();
-    write_two_claude_logs(logs.path());
-    index_claude_logs(&mut conn, logs.path());
     index_chunks(&mut conn).unwrap();
-    index_claude_logs(&mut conn, logs.path());
-
+    index_from_dirs(&mut conn, &opts, true).unwrap();
     let results = search(&conn, "authentication", &SearchOptions::default()).unwrap();
-
     assert_eq!(
         found(&results),
         [(
@@ -489,43 +470,6 @@ fn a_vector_match_shows_its_closest_chunk() {
             ("s2", "authentication", Some(2)),
         ]
     );
-}
-
-#[test]
-fn a_two_letter_query_is_answered_by_the_vector_leg() {
-    let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "s1", NOW_MS, "completely separate gardening notes");
-    insert_session(&conn, "s2", "claude", "/proj", NOW_MS);
-    insert_chunk(&conn, 1, "s2", "ui");
-
-    let results = hybrid_search(&conn, "ui").results;
-
-    assert_eq!(found(&results), [("s2", "ui", Some(1))]);
-}
-
-#[test]
-fn an_empty_or_blank_query_returns_nothing_even_with_embeddings() {
-    let (_dir, conn) = setup_test_db();
-    insert_session(&conn, "s1", "claude", "/proj", NOW_MS);
-    insert_chunk(&conn, 1, "s1", "some indexed content");
-    let embedder = MockEmbedder::new();
-
-    let empty = search_with_embedder(&conn, "", &at_now(), Some(&embedder)).unwrap();
-    let blank = search_with_embedder(&conn, "   ", &at_now(), Some(&embedder)).unwrap();
-
-    assert_eq!(ids(&empty.results), NONE);
-    assert_eq!(ids(&blank.results), NONE);
-}
-
-#[test]
-fn a_punctuation_only_query_is_answered_by_the_vector_leg() {
-    let (_dir, conn) = setup_test_db();
-    insert_session(&conn, "s1", "claude", "/proj", NOW_MS);
-    insert_chunk(&conn, 1, "s1", "some indexed content");
-
-    let results = hybrid_search(&conn, "...").results;
-
-    assert_eq!(ids(&results), ["s1"]);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -742,6 +686,46 @@ fn null_message_owners_only_raise_a_candidate_error_when_the_filter_keeps_them()
     let mixed = run(&opts).unwrap();
     assert_eq!(ids(&mixed.results), ["s1"]);
     assert!(!mixed.vec_degraded && mixed.results_incomplete);
+}
+
+#[test]
+fn the_first_metadata_warning_follows_keyword_rank_then_id() {
+    let (dir, conn) = setup_test_db();
+    for id in ["z", "a", "ok"] {
+        insert_user_session(&conn, id, NOW_MS, "needle");
+    }
+    conn.execute_batch(
+        "UPDATE sessions SET file_path=x'ff' WHERE session_id='a';
+                         UPDATE sessions SET timestamp=x'ff' WHERE session_id='z'",
+    )
+    .unwrap();
+    let trace = dir.path().join("warnings");
+    for (shorter, field) in [(false, "file_path"), (true, "timestamp")] {
+        if shorter {
+            conn.execute(
+                "UPDATE messages SET text='needle with several extra words' WHERE session_id='a'",
+                [],
+            )
+            .unwrap();
+        }
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(Mutex::new(fs::File::create(&trace).unwrap()))
+            .finish();
+        let out = with_default(subscriber, || {
+            search_with_embedder(&conn, "needle", &at_now(), None)
+        })
+        .unwrap();
+        assert_eq!(ids(&out.results), ["ok"]);
+        assert!(out.results_incomplete);
+        let warnings = fs::read_to_string(&trace).unwrap();
+        assert!(
+            warnings.contains("unreadable_metadata=2")
+                && warnings.contains(&format!("name: {field}")),
+            "{warnings}"
+        );
+    }
 }
 
 #[test]

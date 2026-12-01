@@ -38,34 +38,6 @@ pub(crate) fn index_from_dirs(
     index_from_dirs_observed(conn, opts, embed_capable, &Observer::default())
 }
 
-#[test]
-fn reindexing_unchanged_logs_indexes_nothing_and_leaves_stored_rows_unchanged() {
-    let (_dir, mut conn) = setup_test_db();
-    let log = OneLog::new("claude", "s.jsonl");
-    fs::write(
-            &log.file,
-            concat!(
-                r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"steady question"},"timestamp":"2026-03-01T00:00:00Z"}"#,
-                "\n",
-                r#"{"type":"assistant","cwd":"/proj","message":{"role":"assistant","content":"steady answer"},"timestamp":"2026-03-01T00:00:01Z"}"#,
-            ),
-        )
-        .unwrap();
-    let opts = log.opts();
-
-    scan_and_chunk(&mut conn, &opts, true);
-    let before = stored_session_rows(&conn, None);
-
-    let stats = scan_and_chunk(&mut conn, &opts, true);
-
-    assert_eq!(stats.indexed, 0, "an unchanged tree re-parses nothing");
-    assert_eq!(
-        stored_session_rows(&conn, None),
-        before,
-        "re-index of an unchanged tree must not grow or rewrite the DB"
-    );
-}
-
 const FRESHNESS_QUESTION: &str = concat!(
     r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"original question"}}"#,
     "\n",
@@ -239,129 +211,94 @@ const SESSION_A_LOG: &str = concat!(
     "\n",
     r#"{"type":"response_item","payload":{"role":"user","content":"original question"}}"#,
 );
-fn index_claude_log_with_parser<'c>(
-    conn: &'c mut Connection,
-    file: &Path,
-    parse: impl FnOnce(&Path, Source) -> Result<Option<ParseResult>>,
-) -> Transaction<'c> {
-    let existing = load_existing_sessions(conn).unwrap();
-    let tx = conn.transaction().unwrap();
-    let ctx = IndexContext {
-        tx: &tx,
-        existing: &existing,
-        force: false,
-        embedded_sessions: EmbeddedSessions::Reembeddable,
-    };
-    index_file_with_parser(&ctx, file, &Source::Claude, parse).unwrap();
-    tx
-}
 
 #[test]
-fn append_around_parsing_is_retried_and_unchanged_body_is_not_parsed() {
-    #[derive(Debug, Clone, Copy)]
-    enum AppendAt {
+fn changing_a_log_around_parsing_retries_then_keeps_the_stable_stored_rows() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum When {
         BeforeRead,
         AfterRead,
         BeforeCommit,
     }
-    use AppendAt::*;
-
-    let appended = format!("{FRESHNESS_QUESTION}{FRESHNESS_ANSWER}");
-    for timing in [BeforeRead, AfterRead, BeforeCommit] {
+    use When::*;
+    let original = concat!(
+        r#"{"type":"user","cwd":"/proj","message":{"content":"original question"},"timestamp":"2026-03-01T00:00:00Z"}"#,
+        "\n",
+    );
+    let appended = format!("{original}{FRESHNESS_ANSWER}");
+    let revised = original.replace("original question", "modified question");
+    assert_eq!(revised.len(), original.len());
+    let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let t1 = t0 + Duration::from_micros(500);
+    let conversation = &["original question", "appended answer"][..];
+    for (when, body, mtime, expected) in [
+        (BeforeRead, appended.as_str(), t0, conversation),
+        (AfterRead, appended.as_str(), t0, conversation),
+        (BeforeCommit, appended.as_str(), t0, conversation),
+        (AfterRead, revised.as_str(), t1, &["modified question"]),
+    ] {
         let (_db, mut conn) = setup_test_db();
         let log = OneLog::new("claude", "s.jsonl");
-        fs::write(&log.file, FRESHNESS_QUESTION).unwrap();
-        let mtime = fs::metadata(&log.file).unwrap().modified().unwrap();
-        let append = || rewrite_with_mtime(&log.file, &appended, mtime);
-        let tx = index_claude_log_with_parser(&mut conn, &log.file, |path, source| {
-            if matches!(timing, BeforeRead) {
-                append();
+        rewrite_with_mtime(&log.file, original, t0);
+        let rewrite = || rewrite_with_mtime(&log.file, body, mtime);
+        let existing = load_existing_sessions(&conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        let ctx = IndexContext {
+            tx: &tx,
+            existing: &existing,
+            force: false,
+            embedded_sessions: EmbeddedSessions::Reembeddable,
+        };
+        index_file_with_parser(&ctx, &log.file, &Source::Claude, |path, source| {
+            if when == BeforeRead {
+                rewrite();
             }
             let parsed = parse_session_including_empty(path, source);
-            if matches!(timing, AfterRead) {
-                append();
+            if when == AfterRead {
+                rewrite();
             }
             parsed
-        });
-        if matches!(timing, BeforeCommit) {
-            append();
+        })
+        .unwrap();
+        if when == BeforeCommit {
+            rewrite();
         }
         tx.commit().unwrap();
         index_chunks(&mut conn).unwrap();
-
-        let final_text = ["original question", "appended answer"];
-        let first_read = match timing {
-            BeforeRead => &final_text[..],
-            AfterRead | BeforeCommit => &final_text[..1],
-        };
+        assert_eq!(fs::metadata(&log.file).unwrap().modified().unwrap(), mtime);
         let messages = "SELECT text FROM messages ORDER BY rowid";
-        assert_eq!(collect_strings(&conn, messages), first_read, "{timing:?}");
-        let retried = scan_and_chunk(&mut conn, &log.opts(), true);
-        assert_eq!(retried.indexed, 1, "{timing:?}");
-        assert_eq!(collect_strings(&conn, messages), final_text, "{timing:?}");
-        let counts = counts_of_an_index_and_chunk_pass(&mut conn, &log.opts(), true);
-        assert_eq!(counts["files_updated"], 0, "{timing:?}");
-        assert_eq!(counts["files_unchanged"], 1, "{timing:?}");
-    }
-}
-
-const FRESHNESS_SAME_SIZE_QUESTION: &str = concat!(
-    r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"modified question"}}"#,
-    "\n",
-);
-
-#[test]
-fn same_size_rewrite_while_a_log_is_read_is_indexed_by_the_next_run() {
-    assert_eq!(
-        FRESHNESS_SAME_SIZE_QUESTION.len(),
-        FRESHNESS_QUESTION.len(),
-        "precondition: the rewrite keeps the byte length"
-    );
-    let (_db_dir, mut conn) = setup_test_db();
-    let log = OneLog::new("claude", "s.jsonl");
-    let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    rewrite_with_mtime(&log.file, FRESHNESS_QUESTION, t0);
-    index_claude_log_with_parser(&mut conn, &log.file, |path, source| {
-        let parsed = parse_session_including_empty(path, source);
-        rewrite_with_mtime(
-            path,
-            FRESHNESS_SAME_SIZE_QUESTION,
-            t0 + Duration::from_micros(500),
+        let first = if when == BeforeRead {
+            expected
+        } else {
+            &["original question"]
+        };
+        assert_eq!(collect_strings(&conn, messages), first);
+        let stored: (Option<f64>, Option<i64>) = conn
+            .query_row("SELECT mtime,file_size FROM sessions", [], |r| r.try_into())
+            .unwrap();
+        let expected_stamp = if when == BeforeCommit {
+            (
+                Some(1_700_000_000.0),
+                Some(i64::try_from(original.len()).unwrap()),
+            )
+        } else {
+            (None, None)
+        };
+        assert_eq!(stored, expected_stamp, "{when:?}");
+        assert_eq!(scan_and_chunk(&mut conn, &log.opts(), true).indexed, 1);
+        assert_eq!(collect_strings(&conn, messages), expected);
+        assert_eq!(
+            collect_strings(&conn, "SELECT content FROM qa_chunks"),
+            [expected.join("\n")]
         );
-        parsed
-    })
-    .commit()
-    .unwrap();
-    index_chunks(&mut conn).unwrap();
-    assert_eq!(
-        fs::metadata(&log.file).unwrap().modified().unwrap(),
-        t0 + Duration::from_micros(500),
-        "precondition: the file system keeps a submillisecond mtime"
-    );
-    assert_eq!(
-        collect_strings(&conn, "SELECT text FROM messages"),
-        ["original question"],
-        "precondition: the read finished before the rewrite"
-    );
-
-    assert_eq!(
-        index_from_dirs(&mut conn, &log.opts(), true)
-            .unwrap()
-            .indexed,
-        1
-    );
-    index_chunks(&mut conn).unwrap();
-    assert_eq!(
-        collect_strings(&conn, "SELECT text FROM messages"),
-        ["modified question"]
-    );
-    assert_eq!(
-        collect_strings(&conn, "SELECT content FROM qa_chunks"),
-        ["modified question"]
-    );
-    let counts = counts_of_an_index_and_chunk_pass(&mut conn, &log.opts(), true);
-    assert_eq!(counts["files_updated"], 0);
-    assert_eq!(counts["files_unchanged"], 1);
+        assert_eq!(embed_test_chunks(&mut conn), 1);
+        seed_session_file(&conn, "s", "/proj/main.rs");
+        let stable = stored_session_rows(&conn, None);
+        let counts = counts_of_an_index_and_chunk_pass(&mut conn, &log.opts(), true);
+        assert_eq!(counts["files_updated"], 0);
+        assert_eq!(counts["files_unchanged"], 1);
+        assert_eq!(stored_session_rows(&conn, None), stable);
+    }
 }
 
 #[test]
@@ -2052,45 +1989,51 @@ fn embedded_contents(conn: &Connection) -> Vec<String> {
     )
 }
 
-fn assert_a_session_indexed_after_enumeration_survives_orphan_cleanup(embed_capable: bool) {
+#[test]
+fn a_later_index_writer_keeps_its_session_and_vectors_when_an_earlier_scan_finishes() {
     use rusqlite::{Error as SqliteError, ErrorCode};
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::rc::Rc;
-
-    let (db_dir, mut conn) = setup_test_db();
-    let log = Rc::new(OneLog::new("claude", "new.jsonl"));
-    let writer = open_db(&db_dir.path().join("test.db")).unwrap();
-    let writer_does_not_wait_for_the_lock = Duration::ZERO;
-    writer
-        .busy_timeout(writer_does_not_wait_for_the_lock)
-        .unwrap();
-    let writer = RefCell::new(writer);
-    let writer_log = Rc::clone(&log);
-    let saved = Rc::new(RefCell::new(None));
-    let writer_saved = Rc::clone(&saved);
-    let index_new = Rc::new(move || -> Result<()> {
-        let mut writer = writer.borrow_mut();
-        index_from_dirs(&mut writer, &writer_log.opts(), true)?;
-        index_chunks(&mut writer)?;
-        assert_eq!(
-            embed_pending(&mut writer, &MockEmbedder::new())?.embedded,
-            1
-        );
-        *writer_saved.borrow_mut() = Some(chunk_vectors_without_ids(&writer));
-        Ok(())
-    });
-    let attempted = Rc::new(Cell::new(false));
-    let observer_attempted = Rc::clone(&attempted);
-    let observer_index = Rc::clone(&index_new);
-    let path = log.file.clone();
-    let observer = Observer::with_reporter(move |line| {
-        if line.starts_with("index: enumeration: complete") {
-            assert!(!observer_attempted.replace(true));
-            write_reuse_conversation(
-                &path,
-                &[("user", "new question"), ("assistant", "new answer")],
+    for embed_capable in [false, true] {
+        let (db_dir, mut conn) = setup_test_db();
+        let log = Rc::new(OneLog::new("claude", "new.jsonl"));
+        let writer = open_db(&db_dir.path().join("test.db")).unwrap();
+        writer.busy_timeout(Duration::ZERO).unwrap();
+        let writer = RefCell::new(writer);
+        let writer_log = Rc::clone(&log);
+        let index_new = Rc::new(move || -> Result<Vec<String>> {
+            let mut writer = writer.borrow_mut();
+            index_from_dirs(&mut writer, &writer_log.opts(), true)?;
+            index_chunks(&mut writer)?;
+            assert_eq!(
+                embed_pending(&mut writer, &MockEmbedder::new())?.embedded,
+                1
             );
-            if let Err(error) = observer_index() {
+            Ok(chunk_vectors_without_ids(&writer))
+        });
+        let outcome = Rc::new(RefCell::new(None));
+        let received = Rc::clone(&outcome);
+        let attempt = Rc::clone(&index_new);
+        let path = log.file.clone();
+        let observer = Observer::with_reporter(move |line| {
+            if line.starts_with("index: enumeration: complete") {
+                write_reuse_conversation(
+                    &path,
+                    &[("user", "new question"), ("assistant", "new answer")],
+                );
+                assert!(
+                    received.replace(Some(attempt())).is_none(),
+                    "enumeration must finish once"
+                );
+            }
+        });
+        index_from_dirs_observed(&mut conn, &log.opts(), embed_capable, &observer).unwrap();
+        let saved = match outcome
+            .take()
+            .expect("the second writer ran at enumeration")
+        {
+            Ok(saved) => saved,
+            Err(error) => {
                 assert_eq!(
                     error
                         .downcast_ref::<SqliteError>()
@@ -2098,41 +2041,17 @@ fn assert_a_session_indexed_after_enumeration_survives_orphan_cleanup(embed_capa
                     Some(ErrorCode::DatabaseBusy),
                     "only writer contention permits a retry: {error:#}"
                 );
+                index_new().unwrap()
             }
-        }
-    });
-
-    index_from_dirs_observed(&mut conn, &log.opts(), embed_capable, &observer).unwrap();
-    assert!(
-        attempted.get(),
-        "the writer ran once on this thread, which fixes one order; a second `recall index` would wait for the lock instead"
-    );
-    if saved.borrow().is_none() {
-        index_new().unwrap();
+        };
+        assert_eq!(session_ids(&conn), ["new"]);
+        assert_eq!(
+            collect_strings(&conn, "SELECT text FROM messages ORDER BY rowid"),
+            ["new question", "new answer"]
+        );
+        assert_eq!(embedded_contents(&conn), ["new question\nnew answer"]);
+        assert_eq!(chunk_vectors_without_ids(&conn), saved);
     }
-    assert_eq!(
-        collect_strings(&conn, "SELECT session_id FROM sessions"),
-        ["new"]
-    );
-    assert_eq!(
-        collect_strings(&conn, "SELECT text FROM messages ORDER BY rowid"),
-        ["new question", "new answer"]
-    );
-    assert_eq!(embedded_contents(&conn), ["new question\nnew answer"]);
-    assert_eq!(
-        chunk_vectors_without_ids(&conn),
-        *saved.borrow().as_ref().unwrap()
-    );
-}
-
-#[test]
-fn a_session_indexed_after_enumeration_survives_orphan_cleanup() {
-    assert_a_session_indexed_after_enumeration_survives_orphan_cleanup(true);
-}
-
-#[test]
-fn a_session_indexed_after_enumeration_survives_orphan_cleanup_by_a_model_absent_run() {
-    assert_a_session_indexed_after_enumeration_survives_orphan_cleanup(false);
 }
 
 fn chunk_ranges(conn: &Connection) -> Vec<String> {

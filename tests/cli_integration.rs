@@ -160,18 +160,6 @@ fn unknown_flag_exits_usage() {
 }
 
 #[test]
-fn no_subcommand_exits_usage() {
-    let dir = TempDir::new().unwrap();
-
-    assert_text(
-        &mut recall(dir.path()),
-        64,
-        "",
-        &format!("error: {NO_QUERY}\n"),
-    );
-}
-
-#[test]
 fn help_exits_success() {
     let dir = TempDir::new().unwrap();
 
@@ -567,17 +555,33 @@ fn a_closed_output_pipe_exits_zero_and_an_unwritable_stdout_exits_74() {
 }
 
 #[test]
-fn no_subcommand_json_emits_error_envelope_on_stderr() {
+fn usage_errors_keep_their_messages_and_hints_in_text_and_json() {
     let dir = TempDir::new().unwrap();
-
-    assert_text(
-        recall(dir.path()).arg("--json"),
-        64,
-        "",
-        concat!(
-            r#"{"error":{"code":"USAGE_ERROR","message":"A search query is required. Usage: recall search \"query\" or recall index","next_step":"See `recall --help`; if the index is missing, run `recall index` first.","retryable":false}}"#,
-            "\n"
-        ),
+    let check = |args: &[&str], message: &str| {
+        let json = format!(
+            concat!(
+                r#"{{"error":{{"code":"USAGE_ERROR","message":{message},"next_step":"See `recall --help`; if the index is missing, run `recall index` first.","retryable":false}}}}"#,
+                "\n"
+            ),
+            message = serde_json::to_string(message).unwrap()
+        );
+        assert_text(
+            recall(dir.path()).args(args),
+            64,
+            "",
+            &format!("error: {message}\n"),
+        );
+        assert_text(recall(dir.path()).args(args).arg("--json"), 64, "", &json);
+    };
+    check(&[], NO_QUERY);
+    index_claude_sessions(
+        dir.path(),
+        &[("ab-2", &[SESSION_LINE]), ("ab-1", &[SESSION_LINE])],
+    );
+    check(&["show", "absent"], "No session found matching 'absent'");
+    check(
+        &["show", "ab"],
+        "Multiple sessions match 'ab':\n  ab-1  ab-1\n  ab-2  ab-2\nNarrow the session ID prefix to match exactly one session",
     );
 }
 

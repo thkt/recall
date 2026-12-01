@@ -39,8 +39,7 @@ use crate::parser::{ParseResult, Role, Source, parse_session_including_empty};
 struct SessionEntry {
     session_id: String,
     source: Option<Source>,
-    mtime: Option<f64>,
-    file_size: Option<u64>,
+    stored_stamp: Option<(f64, u64)>,
     chunks_indexed: Option<i64>,
 }
 
@@ -281,8 +280,9 @@ fn index_file_with_parser(
     if let Some(entry) = previous {
         if !ctx.force
             && chunk_state::is_current(entry.chunks_indexed)
-            && entry.file_size == Some(before.size)
-            && entry.mtime.zip(before.mtime_secs()).is_some_and(|(old, new)| (old - new).abs() < 0.001)
+            && let Some((mtime, size)) = entry.stored_stamp
+            && size == before.size
+            && before.mtime_secs().is_some_and(|new| (mtime - new).abs() < 0.001)
             && !ctx.tx.prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM parse_diagnostics WHERE file_path = ? AND read_error = 1)",
             )?.query_row([fpath_str], |row| row.get::<_, bool>(0))?
@@ -572,14 +572,15 @@ fn load_existing_sessions(conn: &Connection) -> Result<HashMap<String, SessionEn
     )?;
     let rows = stmt.query_map([], |row| {
         let source: String = row.get(2)?;
-        let size: Option<i64> = row.get(4)?;
+        let size = row
+            .get::<_, Option<i64>>(4)?
+            .and_then(|n| n.try_into().ok());
         Ok((
             row.get(0)?,
             SessionEntry {
                 session_id: row.get(1)?,
                 source: Source::from_db(&source),
-                mtime: row.get(3)?,
-                file_size: size.and_then(|n| n.try_into().ok()),
+                stored_stamp: row.get::<_, Option<f64>>(3)?.zip(size),
                 chunks_indexed: row.get(5)?,
             },
         ))

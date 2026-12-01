@@ -114,14 +114,17 @@ enum DecodedSession {
 }
 
 fn decode_session(row: &rusqlite::Row) -> rusqlite::Result<Option<SessionData>> {
-    Ok(match decode_session_at(row, 0)? {
+    Ok(match decode_session_at(row, 0, row.get(0)?)? {
         DecodedSession::Known(session) => Some(session),
         DecodedSession::UnknownSource { .. } => None,
     })
 }
 
-fn decode_session_at(row: &rusqlite::Row, first_column: usize) -> rusqlite::Result<DecodedSession> {
-    let session_id: String = row.get(first_column)?;
+fn decode_session_at(
+    row: &rusqlite::Row,
+    first_column: usize,
+    session_id: String,
+) -> rusqlite::Result<DecodedSession> {
     let source_str: String = row.get(first_column + 1)?;
     let timestamp = row.get(first_column + 5)?;
     let Some(source) = Source::from_db(&source_str) else {
@@ -140,44 +143,6 @@ fn decode_session_at(row: &rusqlite::Row, first_column: usize) -> rusqlite::Resu
     }))
 }
 
-type KeywordRow = (String, f64, rusqlite::Result<Option<DecodedSession>>);
-
-fn filtered_keyword_rows(
-    conn: &Connection,
-    hits: &TextHits,
-    opts: &SearchOptions,
-    now_ms: i64,
-) -> Result<Vec<rusqlite::Result<KeywordRow>>> {
-    let filtered = FilteredSessions::from_hits(
-        "j.value AS session_id, s.session_id, s.source, s.file_path, s.project, s.slug, s.timestamp",
-        " LEFT JOIN sessions s ON s.session_id = j.value",
-        &hits.session_ids(),
-        opts,
-        now_ms,
-        Scope::Results,
-    );
-    let mut stmt = conn
-        .prepare(&filtered.sql)
-        .context("Failed to prepare search query")?;
-    let mut rows: Vec<rusqlite::Result<KeywordRow>> = stmt
-        .query_map(rusqlite::params_from_iter(filtered.params.iter()), |row| {
-            let session_id: String = row.get(0)?;
-            let rank = hits.sessions[&session_id].rank;
-            let session = match row.get::<_, Option<String>>(1)? {
-                Some(_) => decode_session_at(row, 1).map(Some),
-                None => Ok(None),
-            };
-            Ok((session_id, rank, session))
-        })
-        .context("Search query failed")?
-        .collect();
-    rows.sort_by(|a, b| match (a, b) {
-        (Ok(a), Ok(b)) => a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)),
-        _ => a.is_err().cmp(&b.is_err()),
-    });
-    Ok(rows)
-}
-
 #[derive(Default)]
 struct KeywordSessions {
     hits: TextHits,
@@ -193,7 +158,29 @@ fn find_keyword_sessions(
     now_ms: i64,
 ) -> Result<KeywordSessions> {
     let mut hits = message_sessions.matches(conn, fts_query);
-    let rows = filtered_keyword_rows(conn, &hits, opts, now_ms)?;
+    let filtered = FilteredSessions::from_hits(
+        "j.value AS session_id, s.session_id, s.source, s.file_path, s.project, s.slug, s.timestamp",
+        " LEFT JOIN sessions s ON s.session_id = j.value",
+        &hits.session_ids(),
+        opts,
+        now_ms,
+        Scope::Results,
+    );
+    let mut stmt = conn
+        .prepare(&filtered.sql)
+        .context("Failed to prepare search query")?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(&filtered.params), |row| {
+            let session_id: String = row.get(0)?;
+            let session = row
+                .get::<_, Option<String>>(1)?
+                .map(|stored_id| decode_session_at(row, 1, stored_id))
+                .transpose();
+            Ok((session_id, session))
+        })
+        .context("Search query failed")?;
+    let by_rank =
+        |a: &(String, f64), b: &(String, f64)| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0));
 
     let mut order = Vec::new();
     let mut candidates = HashMap::new();
@@ -201,8 +188,8 @@ fn find_keyword_sessions(
     let mut first_metadata_error = None;
     for r in rows {
         match r {
-            Ok((session_id, best_rank, session)) => {
-                order.push((session_id.clone(), best_rank));
+            Ok((session_id, session)) => {
+                let key = (session_id.clone(), hits.sessions[&session_id].rank);
                 let decoded = match session {
                     Ok(Some(session)) => {
                         if matches!(session, DecodedSession::UnknownSource { .. }) {
@@ -215,16 +202,23 @@ fn find_keyword_sessions(
                         None
                     }
                     Err(e) => {
-                        first_metadata_error.get_or_insert(e);
+                        if first_metadata_error
+                            .as_ref()
+                            .is_none_or(|(i, _)| by_rank(&key, &order[*i]).is_lt())
+                        {
+                            first_metadata_error = Some((order.len(), e));
+                        }
                         unreadable_metadata += 1;
                         None
                     }
                 };
+                order.push(key);
                 candidates.insert(session_id, decoded);
             }
             Err(e) => hits.record_error(e),
         }
     }
+    order.sort_by(by_rank);
     if let Some(err) = &hits.first_error {
         if order.is_empty() {
             return Err(candidate_query_error(err));
@@ -239,7 +233,7 @@ fn find_keyword_sessions(
     }
     if missing_row + unknown_source + unreadable_metadata > 0 {
         let first_error = first_metadata_error
-            .map(|e| e.to_string())
+            .map(|(_, e)| e.to_string())
             .unwrap_or_default();
         warn!(
             missing_row,
@@ -268,7 +262,7 @@ fn fetch_vector_metadata(
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(session_ids), |row| {
-        decode_session_at(row, 0)
+        decode_session_at(row, 0, row.get(0)?)
     })?;
 
     let mut unknown_source = 0;
