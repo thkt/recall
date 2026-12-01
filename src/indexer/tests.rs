@@ -15,6 +15,7 @@ use crate::embedder::{EmbedOptions, MockEmbedder, embed_pending, embed_pending_o
 use crate::embedding::EMBEDDING_DIMS;
 use crate::index_observer::{recording, stable_lines};
 use crate::parser::LineDiagnostics;
+use crate::test_support::LOG_THAT_EDITS_A_FILE;
 use crate::test_support::counts::scan_counts;
 use rusqlite::types::{Type, Value as SqlValue};
 use tempfile::TempDir;
@@ -1097,13 +1098,6 @@ fn indexing_keeps_valid_edit_and_write_paths_separate_from_message_and_chunk_tex
     );
 }
 
-const LOG_THAT_EDITS_A_FILE: &str = concat!(
-    r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"edit it"}}"#,
-    "\n",
-    r#"{"type":"assistant","cwd":"/proj","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"/proj/edited.rs","old_string":"x","new_string":"y"}}]}}"#,
-    "\n",
-);
-
 #[test]
 fn legacy_file_backfill_retries_only_unseen_or_unreadable_known_sources() {
     let (_db, mut conn) = setup_test_db();
@@ -1177,23 +1171,42 @@ fn legacy_file_backfill_retries_only_unseen_or_unreadable_known_sources() {
 
 #[cfg(unix)]
 #[test]
-fn settling_reports_the_read_error_the_file_backfill_records_in_the_same_run() {
+fn settling_uses_the_scanned_paths_and_reads_the_current_database_and_files() {
     use std::os::unix::fs::PermissionsExt;
 
-    let (_dir, mut conn) = setup_test_db();
+    let (db, mut conn) = setup_test_db();
     let log = OneLog::new("claude", "legacy.jsonl");
     fs::write(&log.file, LOG_THAT_EDITS_A_FILE).unwrap();
+    let locked = log.claude.join("locked.jsonl");
+    fs::copy(&log.file, &locked).unwrap();
     let stats = index_from_dirs(&mut conn, &log.opts(), true).unwrap();
-    conn.execute("UPDATE sessions SET files_scanned = NULL", [])
+    let moved = log.claude.join("late.jsonl");
+    fs::rename(&log.file, &moved).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let writer = open_db(&db.path().join("test.db")).unwrap();
+    writer
+        .execute_batch("UPDATE sessions SET files_scanned = NULL; DELETE FROM session_files;")
         .unwrap();
-    fs::set_permissions(&log.file, fs::Permissions::from_mode(0o000)).unwrap();
+    writer
+        .execute(
+            "INSERT INTO sessions (session_id, source, file_path) VALUES ('late', 'claude', ?1)",
+            [moved.to_str().unwrap()],
+        )
+        .unwrap();
 
-    let settled = settle(&mut conn, &stats, &Observer::default()).unwrap();
-
+    let settled = settle(&mut conn, stats, &Observer::default()).unwrap();
     assert_eq!(
         settled.parse_diagnostics,
-        [diagnostic(&log.file, Source::Claude, NO_LINE_ERRORS, true)]
+        [&log.file, &locked].map(|p| diagnostic(p, Source::Claude, NO_LINE_ERRORS, true))
     );
+    assert_eq!(
+        collect_strings(
+            &writer,
+            "SELECT session_id FROM sessions WHERE files_scanned IS NULL ORDER BY session_id"
+        ),
+        ["late", "legacy", "locked"]
+    );
+    assert_eq!(query_i64(&writer, "SELECT count(*) FROM session_files"), 0);
 }
 
 fn completed_chunk_counts(sessions: usize, empty: usize, chunks: usize) -> serde_json::Value {
@@ -2071,7 +2084,7 @@ fn codex_rollouts_keep_their_identity_and_vectors_through_compression_and_reloca
                     fs::remove_file(&twin).unwrap();
                 }
                 let scan = index_from_dirs(&mut conn, &opts, true).unwrap();
-                settle(&mut conn, &scan, &Observer::default()).unwrap();
+                settle(&mut conn, scan, &Observer::default()).unwrap();
                 assert_eq!(
                     query_i64(
                         &conn,

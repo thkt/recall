@@ -1,24 +1,10 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, Params, Row, Statement};
+use rusqlite::{Connection, OptionalExtension, Row};
 use tracing::warn;
 
 use super::{SearchResult, SessionData, TextHits};
-
-fn lookup<T>(
-    stmt: &mut Statement<'_>,
-    params: impl Params,
-    session_id: &str,
-    read: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
-) -> Option<T> {
-    stmt.query_row(params, read)
-        .optional()
-        .unwrap_or_else(|error| {
-            warn!(target: "recall::search", %error, session_id, "snippet extraction failed");
-            None
-        })
-}
 
 pub(super) fn fetch_chunks(
     conn: &Connection,
@@ -49,27 +35,30 @@ pub(super) fn fetch_chunks(
     Ok(sessions
         .into_iter()
         .map(|session| {
-            let sid = &session.session_id;
-            let text = hits.sessions.get(sid).and_then(|hit| {
-                let best = rusqlite::params![sid, hit.best_row];
-                lookup(&mut ranged, best, sid, |r| {
+            let session_id = &session.session_id;
+            let optional = |result: rusqlite::Result<_>| {
+                result.optional().unwrap_or_else(|error| {
+                    warn!(target: "recall::search", %error, session_id, "snippet extraction failed");
+                    None
+                })
+            };
+            let without_chunk_id = |r: &Row<'_>| Ok((r.get(0)?, None));
+            let text = hits.sessions.get(session_id).and_then(|hit| {
+                let best = rusqlite::params![session_id, hit.best_row];
+                optional(ranged.query_row(best, |r| {
                     let id = r.get(0)?;
                     Ok((r.get(1)?, Some(id)))
-                })
-                .or_else(|| lookup(&mut legacy, best, sid, |r| Ok((r.get(0)?, None))))
+                }))
+                .or_else(|| optional(legacy.query_row(best, without_chunk_id)))
                 .or_else(|| {
-                    lookup(
-                        &mut snippet,
-                        rusqlite::params![fts_query?, hit.first_row],
-                        sid,
-                        |r| Ok((r.get(0)?, None)),
-                    )
+                    let first = rusqlite::params![fts_query?, hit.first_row];
+                    optional(snippet.query_row(first, without_chunk_id))
                 })
             });
             let (excerpt, chunk_id) = text
                 .or_else(|| {
-                    let id = *vec_chunks.get(sid)?;
-                    lookup(&mut vector, [id], sid, |r| Ok((r.get(0)?, Some(id))))
+                    let id = *vec_chunks.get(session_id)?;
+                    optional(vector.query_row([id], |r| Ok((r.get(0)?, Some(id)))))
                 })
                 .unwrap_or_default();
             SearchResult {

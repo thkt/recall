@@ -8,7 +8,7 @@ use rusqlite::Connection;
 
 use crate::db::{collect_strings, seed_chunk_vector};
 use crate::output::render_text_notes;
-use crate::test_support::{mock_loader, printed_envelope, vec_chunk_count};
+use crate::test_support::{LOG_THAT_EDITS_A_FILE, mock_loader, printed_envelope, vec_chunk_count};
 use crate::{parser, search};
 
 use super::*;
@@ -110,49 +110,35 @@ fn append_log(path: &Path, contents: &str) {
     file.write_all(contents.as_bytes()).unwrap();
 }
 
-fn collect_i64(conn: &Connection, sql: &str) -> Vec<i64> {
-    let mut stmt = conn.prepare(sql).unwrap();
-    let rows = stmt.query_map([], |r| r.get::<_, i64>(0)).unwrap();
-    rows.map(Result::unwrap).collect()
-}
-
-fn body_snapshot(conn: &Connection) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
-    (
-        collect_i64(conn, "SELECT rowid FROM messages ORDER BY rowid"),
-        collect_i64(conn, "SELECT id FROM qa_chunks ORDER BY id"),
-        collect_i64(conn, "SELECT chunk_id FROM vec_chunks ORDER BY chunk_id"),
-    )
-}
-
 #[test]
 fn legacy_file_backfill_records_touched_files_and_parse_loss_without_changing_messages_chunks_or_embeddings()
  {
     let index = SessionIndex::empty();
     fs::create_dir(&index.claude).unwrap();
     for (name, tail) in [("a", "\ninvalid JSON\n"), ("b", "")] {
-        let file = index.write(&format!("{name}.jsonl"), &format!("session {name} probe"));
-        let assistant = json!({
-            "type": "assistant", "cwd": "/proj", "timestamp": "2026-03-01T00:00:01Z",
-            "message": {"role": "assistant", "content": [
-                {"type": "text", "text": "editing"},
-                {"type": "tool_use", "id": "t1", "name": "Edit",
-                 "input": {"file_path": format!("/proj/marker_{name}.rs"), "old_string": "x", "new_string": "y"}}
-            ]}
-        });
-        append_log(&file, &format!("\n{assistant}{tail}"));
+        let body = LOG_THAT_EDITS_A_FILE.replace("edited.rs", &format!("marker_{name}.rs"));
+        fs::write(
+            index.claude.join(format!("{name}.jsonl")),
+            format!("{body}{tail}"),
+        )
+        .unwrap();
     }
     let partial = index.claude.join("a.jsonl");
     index.run(false, mock_loader);
-    {
-        let conn = index.db();
-        conn.execute_batch("UPDATE sessions SET files_scanned = NULL; DELETE FROM session_files; DELETE FROM parse_diagnostics;").unwrap();
-        assert_eq!(
-            body_snapshot(&conn),
-            (vec![1, 2, 3, 4], vec![1, 2], vec![1, 2]),
-            "precondition: the legacy DB holds two messages, one chunk and one vector per session"
-        );
-    }
-
+    let conn = index.db();
+    conn.execute_batch("UPDATE sessions SET files_scanned = NULL; DELETE FROM session_files; DELETE FROM parse_diagnostics;").unwrap();
+    let body_ids = || -> (String, String, String) {
+        conn.query_row(
+            "SELECT (SELECT group_concat(rowid ORDER BY rowid) FROM messages),
+                    (SELECT group_concat(id ORDER BY id) FROM qa_chunks),
+                    (SELECT group_concat(chunk_id ORDER BY chunk_id) FROM vec_chunks)",
+            [],
+            |row| row.try_into(),
+        )
+        .unwrap()
+    };
+    let saved = body_ids();
+    assert_eq!(saved, ("1,2,3,4".into(), "1,2".into(), "1,2".into()));
     let outcome = index.run(false, mock_loader);
 
     let partial = partial.to_str().unwrap();
@@ -190,19 +176,13 @@ fn legacy_file_backfill_records_touched_files_and_parse_loss_without_changing_me
             )],
         })
     );
-    let conn = index.db();
+    assert_eq!(body_ids(), saved);
     assert_eq!(
-        body_snapshot(&conn),
-        (vec![1, 2, 3, 4], vec![1, 2], vec![1, 2]),
-        "backfill must not change messages / qa_chunks / vec_chunks row counts or id sets"
-    );
-    assert_eq!(
-        collect_strings(&conn, "SELECT path FROM session_files ORDER BY path"),
-        vec![
-            "/proj/marker_a.rs".to_owned(),
-            "/proj/marker_b.rs".to_owned(),
-        ],
-        "the backfill must fill session_files from the write-target tool_use paths"
+        collect_strings(
+            &conn,
+            "SELECT session_id || ' ' || path FROM session_files ORDER BY path"
+        ),
+        ["a /proj/marker_a.rs", "b /proj/marker_b.rs"]
     );
 }
 

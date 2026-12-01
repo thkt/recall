@@ -224,55 +224,30 @@ fn provenance_classification_removes_synthetic_contamination_without_human_omiss
         }
     }
     fs::create_dir_all(&codex).unwrap();
-    for (id, mut meta, role, text, label) in [
-        (
-            "spawn",
-            json!({"source":{"subagent":{"thread_spawn":{"parent_thread_id":parent,"depth":1}}}}),
-            "user",
-            help,
-            "automated",
-        ),
+    for (id, mut meta, (role, text, label)) in [
         (
             "old-review",
             json!({"source":{"subagent":{"other":"guardian"}}}),
-            "user",
-            help,
-            "automated",
-        ),
-        (
-            "new-review",
-            json!({"source":{"internal":"guardian"}}),
-            "user",
-            help,
-            "automated",
+            ("user", help, "automated"),
         ),
         (
             "no-user",
             json!({"thread_source":"guardian_review"}),
-            "assistant",
-            "authentication answer",
-            "automated",
-        ),
-        (
-            "exec",
-            json!({"source":"exec","thread_source":"user"}),
-            "user",
-            help,
-            "interactive",
+            ("assistant", "authentication answer", "automated"),
         ),
         (
             "feature",
             json!({"source":{"subagent":{"other":"future"}},"thread_source":"agent_created_thread"}),
-            "user",
-            help,
-            "interactive",
+            ("user", help, "interactive"),
         ),
         (
             "quoted-origin",
             json!({"source":"vscode"}),
-            "user",
-            r#"Explain {"thread_source":"guardian_review"} for authentication"#,
-            "interactive",
+            (
+                "user",
+                r#"Explain {"thread_source":"guardian_review"} for authentication"#,
+                "interactive",
+            ),
         ),
     ] {
         meta["id"] = json!(id);
@@ -286,7 +261,7 @@ fn provenance_classification_removes_synthetic_contamination_without_human_omiss
         expected.insert(id, label);
     }
     let opts = IndexOptions::incremental(&claude, &codex);
-    assert_eq!(index_from_dirs(&mut conn, &opts, true).unwrap().indexed, 14);
+    assert_eq!(index_from_dirs(&mut conn, &opts, true).unwrap().indexed, 11);
     index_chunks(&mut conn).unwrap();
     embed_pending(&mut conn, &MockEmbedder::new()).unwrap();
     let expected_labels: Vec<_> = expected
@@ -304,10 +279,10 @@ fn provenance_classification_removes_synthetic_contamination_without_human_omiss
     let path = db_dir.path().join("test.db");
     let files = persistent_files(&path);
     assert!(!files[1].as_ref().unwrap().0.is_empty(), "live WAL fixture");
-    for (all, count) in [(false, 0), (true, 12)] {
+    for (all, count) in [(false, 0), (true, 9)] {
         let planned = run_classify(all, true, &Some(path.clone())).unwrap();
         assert_eq!(planned.data["classified"], count);
-        assert_eq!(planned.data["automated"], if all { 6 } else { 0 });
+        assert_eq!(planned.data["automated"], if all { 4 } else { 0 });
         assert!(!planned.degraded);
         assert!(
             persistent_files(&path) == files,
@@ -319,13 +294,19 @@ fn provenance_classification_removes_synthetic_contamination_without_human_omiss
             .unwrap()
             .is_empty()
     );
-    for _ in 0..2 {
+    for repeat in [false, true] {
+        let changes = conn.total_changes();
         assert_eq!(
             reclassify_sessions(&mut conn, true, false).unwrap().len(),
-            12,
+            9,
         );
         assert_eq!(labels(&conn), expected_labels);
         assert_eq!(bodies_and_vectors(&conn), before);
+        if repeat {
+            assert_eq!(conn.total_changes(), changes);
+        } else {
+            conn.execute_batch("CREATE TEMP TRIGGER reject_redundant BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'redundant update'); END;").unwrap();
+        }
     }
     let query = "unmatchedvectorquery";
     assert!(

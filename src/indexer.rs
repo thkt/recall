@@ -491,7 +491,7 @@ pub(crate) struct Settled {
 
 pub(crate) fn settle(
     conn: &mut Connection,
-    scanned: &IndexStats,
+    scanned: IndexStats,
     observer: &Observer,
 ) -> Result<Settled> {
     let chunk_stats = index_chunks_observed(conn, observer)?;
@@ -504,14 +504,11 @@ pub(crate) fn settle(
             "linked legacy chunks to rowid ranges"
         );
     }
-    let scanned_backfilled = backfill_session_files(
-        conn,
-        scanned
-            .backfill_sources
-            .iter()
-            .map(|(path, _)| path.as_path()),
-        |done, total| backfill.progress(done, total),
-    )?;
+    let sources = scanned.backfill_sources;
+    let paths = sources.iter().map(|(path, _)| path.as_path());
+    let scanned_backfilled =
+        backfill_session_files(conn, paths, |done, total| backfill.progress(done, total))?;
+    drop(sources);
     let parse_diagnostics = load_parse_diagnostics(conn)?;
     if scanned_backfilled > 0 {
         debug!(

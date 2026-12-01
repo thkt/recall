@@ -1,8 +1,8 @@
 use super::{cache::cache_bases, digest_hex};
+use crate::runtime::create_private_file;
 use sha2::{Digest, Sha256};
 use std::{
-    env,
-    fs::{self, OpenOptions},
+    env, fs,
     io::{self, Write},
     path::{Path, PathBuf},
     process,
@@ -28,21 +28,10 @@ pub(super) fn next_nonce() -> u64 {
     NONCE.fetch_add(1, Ordering::Relaxed)
 }
 
-pub(super) fn owner_only_new_file() -> OpenOptions {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
-}
-
 pub(super) fn write_atomically(target: &Path, contents: &str) -> io::Result<()> {
     target.parent().map_or(Ok(()), fs::create_dir_all)?;
     let temp = target.with_file_name(format!(".{}.{}.tmp", process::id(), next_nonce()));
-    let mut file = owner_only_new_file().open(&temp)?;
+    let mut file = create_private_file(&temp)?;
     let result = file
         .write_all(contents.as_bytes())
         .and_then(|()| fs::rename(&temp, target));

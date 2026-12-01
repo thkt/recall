@@ -4,6 +4,8 @@ use crate::db::setup_test_db;
 use crate::embedder::MockEmbedder;
 use crate::error::error_envelope;
 use crate::test_support::seed_healthy_index;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::sync::{Mutex, PoisonError};
 #[test]
 fn checksum_format_and_the_persisted_identity_of_the_spec_fields_in_their_order_survive_digest_updates()
@@ -156,6 +158,8 @@ fn install_retries_after_checksum_and_stream_errors_without_replacing_the_previo
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
     install(&mut bytes.as_slice()).unwrap();
+    #[cfg(unix)]
+    assert_eq!(fs::metadata(&dest).unwrap().mode() & 0o077, 0);
     assert_eq!(fs::read(dest).unwrap(), bytes);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }

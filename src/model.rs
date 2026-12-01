@@ -1,6 +1,7 @@
 use crate::{
     embedding::{EMBEDDING_DIMS, Embed},
     native::{Gemma, MAX_TOKENS, gpu_available},
+    runtime::create_private_file,
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension};
@@ -429,7 +430,7 @@ pub enum ModelDownloadError {
 
 fn install_artifact(root: &Path, name: &str, expected: &str, mut reader: impl Read) -> Result<()> {
     let temp = root.join(format!(".{name}.{}.download", process::id()));
-    let mut file = record::owner_only_new_file().open(&temp)?;
+    let mut file = create_private_file(&temp)?;
     publish_artifact(&temp, &root.join(name), expected, "download", || {
         io::copy(&mut reader, &mut file)?;
         file.flush()?;

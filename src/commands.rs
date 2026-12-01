@@ -1,7 +1,7 @@
 use std::env;
 use std::fmt;
-use std::fs::{OpenOptions, create_dir_all};
-use std::io::{self, ErrorKind};
+use std::fs::create_dir_all;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,7 +14,7 @@ use crate::envelope::Note;
 use crate::error::RecallError;
 use crate::model::{self, DegradedReason, EmbedderDegraded, record_degraded};
 use crate::parser::SessionData;
-use crate::runtime::{home_dir, info as cli_info};
+use crate::runtime::{create_private_file, home_dir, info as cli_info};
 
 pub(crate) mod classify;
 pub(crate) mod doctor;
@@ -44,21 +44,9 @@ fn report_missing_index(path: &Path) {
     cli_info("run `recall index` to create the index.");
 }
 
-fn create_db_file(path: &Path) -> io::Result<()> {
-    create_dir_all(path.parent().unwrap_or(Path::new("")))?;
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path)?;
-    Ok(())
-}
-
 pub(crate) fn open_or_create_db(path: &Path) -> Result<Connection> {
-    if let Err(error) = create_db_file(path)
+    if let Err(error) = create_dir_all(path.parent().unwrap_or(Path::new("")))
+        .and_then(|()| create_private_file(path))
         && error.kind() != ErrorKind::AlreadyExists
     {
         return Err(error).context("Failed to create database file");

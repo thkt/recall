@@ -28,7 +28,7 @@ fn new_indexes_are_owner_only_and_reopening_keeps_their_permissions() {
 fn opening_an_index_whose_parent_directory_cannot_be_created_fails_naming_the_database_file() {
     let dir = tempfile::TempDir::new().unwrap();
     let blocker = dir.path().join("not_a_dir");
-    create_db_file(&blocker).unwrap();
+    fs::write(&blocker, b"existing").unwrap();
 
     let err = open_or_create_db(&blocker.join("sub").join("recall.db")).unwrap_err();
 

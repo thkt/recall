@@ -209,7 +209,8 @@ where
     observer.count("sessions_stored", stats.total_sessions);
     let skipped_roots = report_indexed_sessions(&stats);
 
-    let settled = indexer::settle(&mut conn, &stats, &observer)?;
+    let (bulk_run, preserved_embedded) = (stats.bulk_run, stats.preserved_embedded);
+    let settled = indexer::settle(&mut conn, stats, &observer)?;
     let diagnostics = report_parse_diagnostics(&settled.parse_diagnostics);
     if settled.chunks_created > 0 {
         done(&format!("Created {} chunks", settled.chunks_created));
@@ -236,7 +237,7 @@ where
             Err(reason)
         }
     };
-    if stats.bulk_run {
+    if bulk_run {
         compact_index(&conn, &observer);
     }
     pipeline.finish("complete; see counts for deferred or failed work");
@@ -246,7 +247,7 @@ where
     Ok(index_output(
         embed,
         skipped_roots,
-        stats.preserved_embedded,
+        preserved_embedded,
         diagnostics,
         observations,
     ))
