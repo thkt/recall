@@ -4,11 +4,11 @@ use serde_json::json;
 
 use super::*;
 
-pub(super) fn write_test_jsonl(lines: &[&str]) -> tempfile::NamedTempFile {
+pub(super) fn write_test_jsonl(lines: &[impl AsRef<str>]) -> tempfile::NamedTempFile {
     use std::io::Write;
     let mut tmp = tempfile::NamedTempFile::new().unwrap();
     for line in lines {
-        writeln!(tmp, "{}", line).unwrap();
+        writeln!(tmp, "{}", line.as_ref()).unwrap();
     }
     tmp.flush().unwrap();
     tmp
@@ -35,53 +35,60 @@ pub(super) fn parse_checked_session(path: &Path, source: Source) -> ParseResult 
     parsed
 }
 
-fn claude_session(lines: &[String]) -> ParseResult {
-    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let file = write_test_jsonl(&lines);
-    parse_session_including_empty(file.path(), Source::Claude)
-        .unwrap()
-        .unwrap()
-}
-
-fn user_line(content: &str) -> String {
-    json!({"type": "user", "message": {"role": "user", "content": content}}).to_string()
-}
-
 fn session_time_of_a_log_whose_only_entry_carries(timestamp: &Value) -> Option<i64> {
     let line = json!({
         "type": "user",
         "timestamp": timestamp,
         "message": {"role": "user", "content": "q"},
     });
-    claude_session(&[line.to_string()]).metadata.timestamp
+    let log = write_test_jsonl(&[line.to_string()]);
+    parse_checked_session(log.path(), Source::Claude)
+        .metadata
+        .timestamp
 }
 
 #[test]
-fn noise_tags_are_removed_from_messages_but_command_output_and_plain_text_stay() {
-    let session = claude_session(&[
-        user_line("before<command-name>/clear</command-name>after"),
-        user_line("start<local-command-caveat>Caveat: some warning</local-command-caveat>end"),
-        user_line("hello<system-reminder>internal instructions</system-reminder>world"),
-        user_line("prefix<local-command-stdout>output data</local-command-stdout>suffix"),
-        user_line("hello world"),
-        user_line("<command-name>no closing tag"),
+fn both_log_formats_keep_text_blocks_in_order_and_only_claude_collects_tool_paths() {
+    let content = json!([
+        {"type":"text","text":""},
+        {"type":"input_text","text":"before<command-name>"},
+        {"type":"tool_use","name":"Edit","input":{"file_path":"b"}},
+        {"type":"text","text":"hidden</command-name>after<local-command-caveat>noise</local-command-caveat>"},
+        {"type":"thinking","text":"private"},
+        {"type":"tool_use","name":"Write","input":{"file_path":"a"}},
+        {"type":"output_text","text":"<system-reminder>noise</system-reminder><local-command-stdout>output</local-command-stdout>"},
+        {"type":"text","text":""}
     ]);
-
-    assert_eq!(
-        session
-            .messages
-            .iter()
-            .map(|m| m.text.as_str())
-            .collect::<Vec<_>>(),
-        [
-            "beforeafter",
-            "startend",
-            "helloworld",
-            "prefix<local-command-stdout>output data</local-command-stdout>suffix",
-            "hello world",
-            "<command-name>no closing tag",
-        ]
-    );
+    let tools = json!([
+        {"type":"tool_use","name":"Edit","input":{"file_path":"b"}},
+        {"type":"tool_use","name":"NotebookEdit","input":{"notebook_path":"c"}},
+        {"type":"tool_use","name":"Edit","input":{"file_path":null,"notebook_path":"invalid"}}
+    ]);
+    let crossed = "hello <system-reminder><command-name>hidden</system-reminder>tail</command-name><command-name>no closing tag";
+    let remaining = "hello <system-reminder><command-name>no closing tag";
+    let body = "beforeafter\n<local-command-stdout>output</local-command-stdout>\n";
+    for (source, files) in [(Source::Claude, &["b", "a", "c"][..]), (Source::Codex, &[])] {
+        let entry = |role, content: &Value| {
+            match source {
+                Source::Claude => json!({"type":role,"message":{"content":content}}),
+                Source::Codex => {
+                    json!({"type":"response_item","payload":{"role":role,"content":content}})
+                }
+            }
+            .to_string()
+        };
+        let log = write_test_jsonl(&[
+            entry("user", &content),
+            entry("assistant", &tools),
+            entry("assistant", &json!(crossed)),
+        ]);
+        let parsed = parse_checked_session(log.path(), source);
+        assert_eq!(
+            turns(&parsed),
+            [(Role::User, body), (Role::Assistant, remaining)]
+        );
+        assert_eq!(parsed.scanned_files, files);
+    }
 }
 
 #[test]

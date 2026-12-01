@@ -70,20 +70,6 @@ fn a_session_without_turns_is_kept_with_no_messages() {
 }
 
 #[test]
-fn files_touched_by_tools_are_listed_once_in_first_seen_order() {
-    let tmp = write_jsonl(&[
-        r#"{"type":"user","message":{"role":"user","content":"edit the file twice"},"timestamp":"2026-03-01T00:00:00Z"}"#,
-        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"/proj/same.rs","old_string":"a","new_string":"b"}},{"type":"tool_use","id":"t2","name":"Write","input":{"file_path":"/proj/other.rs","content":"c"}}]},"timestamp":"2026-03-01T00:00:01Z"}"#,
-        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t3","name":"Edit","input":{"file_path":"/proj/same.rs","old_string":"b","new_string":"d"}}]},"timestamp":"2026-03-01T00:00:02Z"}"#,
-    ]);
-
-    assert_eq!(
-        parse_checked_session(tmp.path(), Source::Claude).scanned_files,
-        ["/proj/same.rs", "/proj/other.rs"]
-    );
-}
-
-#[test]
 fn only_turns_check_identity_and_only_nonmeta_turns_contribute_sidechain_evidence() {
     let path = Path::new("session.jsonl");
     for (entry, expected) in [

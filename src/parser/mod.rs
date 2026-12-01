@@ -194,31 +194,26 @@ pub(crate) fn parse_classification(
     }))
 }
 
-const TEXT_BLOCK_TYPES: &[&str] = &["text", "input_text", "output_text"];
-
 const PATH_TOOL_NAMES: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
 
 const MAX_SCANNED_PATH_LEN: usize = 4096;
 
-pub(super) fn extract_tool_use_path(block: &Value) -> Option<&str> {
-    if block.get("type").and_then(|v| v.as_str()) != Some("tool_use") {
-        return None;
-    }
-    let name = block.get("name").and_then(|v| v.as_str())?;
+fn tool_path(block: &Value) -> Option<&str> {
+    let name = block["name"].as_str()?;
     if !PATH_TOOL_NAMES.contains(&name) {
         return None;
     }
-    let input = block.get("input")?;
+    let input = &block["input"];
     input
         .get("file_path")
         .or_else(|| input.get("notebook_path"))
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .filter(|path| {
             !path.is_empty() && !path.contains(['\n', '\r']) && path.len() <= MAX_SCANNED_PATH_LEN
         })
 }
 
-pub fn strip_noise_tags(mut result: String) -> String {
+fn strip_noise_tags(mut result: String) -> String {
     const NOISE_TAGS: &[(&str, &str)] = &[
         ("<command-name>", "</command-name>"),
         ("<local-command-caveat>", "</local-command-caveat>"),
@@ -237,28 +232,32 @@ pub fn strip_noise_tags(mut result: String) -> String {
     result
 }
 
-pub(super) fn extract_text(content: Option<&Value>) -> String {
-    let Some(content) = content else {
-        return String::new();
-    };
+fn extract_text(content: &Value, mut files: Option<&mut Vec<String>>) -> String {
     let raw = match content {
         Value::String(s) => s.clone(),
         Value::Array(blocks) => {
-            let mut result = String::new();
+            let mut text = String::new();
             for block in blocks {
-                let Some(block_type) = block.get("type").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                if TEXT_BLOCK_TYPES.contains(&block_type)
-                    && let Some(text) = block.get("text").and_then(|v| v.as_str())
-                {
-                    if !result.is_empty() {
-                        result.push('\n');
+                match block["type"].as_str() {
+                    Some("text" | "input_text" | "output_text")
+                        if let Some(part) = block["text"].as_str() =>
+                    {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(part);
                     }
-                    result.push_str(text);
+                    Some("tool_use")
+                        if let Some(files) = files.as_deref_mut()
+                            && let Some(path) = tool_path(block)
+                            && !files.iter().any(|p| p == path) =>
+                    {
+                        files.push(path.to_owned());
+                    }
+                    _ => {}
                 }
             }
-            result
+            text
         }
         _ => return String::new(),
     };

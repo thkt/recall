@@ -4,13 +4,9 @@ use super::*;
 use crate::db::setup_test_db;
 
 #[test]
-fn fts_quote_simple() {
-    assert_eq!(fts_quote("hello"), "\"hello\"");
-}
-
-#[test]
-fn fts_quote_with_quotes() {
-    assert_eq!(fts_quote("he\"llo"), "\"he\"\"llo\"");
+fn fts_quote_wraps_the_term_and_doubles_literal_quotes() {
+    assert_eq!(fts_quote("hello"), r#""hello""#);
+    assert_eq!(fts_quote(r#"he"llo"#), r#""he""llo""#);
 }
 
 #[test]
@@ -128,6 +124,10 @@ fn plain_query_normalization_produces_the_expression_sent_to_sqlite() {
     let conn = setup_fts_db();
     for (query, expected) in [
         ("NEAR(a b) hello", r#""hello""#),
+        (r#"not"alpha""#, r#""not" AND "alpha""#),
+        (r#"NEAR("x ) y" secret) hello"#, r#""hello""#),
+        ("neAr/3 alpha beta", r#""alpha" AND "beta""#),
+        ("neAr(out (inside) after) end", r#""after" AND "end""#),
         ("NEAR/3(a b c) hello", r#""hello""#),
         (r#"NEAR("x ) y" z) hello"#, r#""hello""#),
         ("foo OR NEAR(bar baz)", r#""foo""#),
@@ -164,20 +164,17 @@ fn plain_query_normalization_produces_the_expression_sent_to_sqlite() {
 #[test]
 fn empty_input_no_searchable_terms_and_no_trigram_have_distinct_results() {
     let conn = setup_fts_db();
-    for query in ["", "  "] {
-        assert_eq!(
-            prepare_match_query(&conn, query),
-            Err(SanitizeError::EmptyInput)
-        );
-    }
-    for query in ["^", "NOT", "AND OR NOT", "NEAR(a b hello"] {
-        assert_eq!(
-            prepare_match_query(&conn, query),
-            Err(SanitizeError::NoSearchableTerms)
-        );
-    }
-    for query in ["zz", "\"\"", "\"xy\""] {
-        assert_eq!(prepare_match_query(&conn, query), Ok(None));
+    for (inputs, expected) in [
+        (&["", "  "][..], Err(SanitizeError::EmptyInput)),
+        (
+            &["^", "NOT", "AND OR NOT", "NEAR(a b hello"],
+            Err(SanitizeError::NoSearchableTerms),
+        ),
+        (&["zz", r#""""#, r#""xy""#], Ok(None)),
+    ] {
+        for query in inputs {
+            assert_eq!(prepare_match_query(&conn, query), expected, "{query:?}");
+        }
     }
 }
 
@@ -302,9 +299,8 @@ fn a_trigram_anchor_suppresses_only_unquoted_short_hiragana_lookups() {
             r#""のーと" AND "設定を" AND "テスト" AND "abc" AND "ワークフロー""#,
         ),
     ] {
-        let pieces: Vec<_> = scan_tokens(query, |_| false)
-            .into_iter()
-            .flatten()
+        let pieces: Vec<_> = scan_pieces(query, |_| false)
+            .map(|(_, piece)| piece)
             .collect();
         assert_eq!(
             expand_short_terms(&conn, &pieces).unwrap().as_deref(),

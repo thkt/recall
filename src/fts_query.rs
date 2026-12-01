@@ -1,5 +1,5 @@
 use crate::error::RecallError;
-use std::borrow::Cow;
+use std::{borrow::Cow, iter};
 
 mod operator;
 use operator::prepare_operator_query;
@@ -14,16 +14,15 @@ enum Piece<'a> {
     Word(&'a str),
 }
 
-fn scan_tokens(query: &str, stands_alone: fn(char) -> bool) -> Vec<Vec<Piece<'_>>> {
-    let mut tokens: Vec<Vec<Piece<'_>>> = Vec::new();
-    let mut rest = query;
-    loop {
+fn scan_pieces(
+    mut rest: &str,
+    stands_alone: fn(char) -> bool,
+) -> impl Iterator<Item = (bool, Piece<'_>)> + Clone {
+    iter::from_fn(move || {
         let trimmed = rest.trim_start();
         let attached = trimmed.len() == rest.len();
         rest = trimmed;
-        let Some(c) = rest.chars().next() else {
-            break;
-        };
+        let c = rest.chars().next()?;
         let piece = if let Some(after_quote) = rest.strip_prefix('"') {
             let end = after_quote.find('"').unwrap_or(after_quote.len());
             rest = after_quote.get(end + 1..).unwrap_or("");
@@ -39,12 +38,8 @@ fn scan_tokens(query: &str, stands_alone: fn(char) -> bool) -> Vec<Vec<Piece<'_>
             rest = &rest[end..];
             Piece::Word(word)
         };
-        match tokens.last_mut() {
-            Some(token) if attached => token.push(piece),
-            _ => tokens.push(vec![piece]),
-        }
-    }
-    tokens
+        Some((attached, piece))
+    })
 }
 
 fn count_in_words(token: &[Piece<'_>], paren: char) -> usize {
@@ -55,31 +50,6 @@ fn count_in_words(token: &[Piece<'_>], paren: char) -> usize {
             Piece::Phrase(_) => 0,
         })
         .sum()
-}
-
-fn strip_near_groups(query: &str) -> Vec<Vec<Piece<'_>>> {
-    let mut tokens = Vec::new();
-    let mut paren_depth: usize = 0;
-    for token in scan_tokens(query, |_| false) {
-        let opens_near = match token.first() {
-            Some(Piece::Word(w)) => {
-                let upper = w.to_ascii_uppercase();
-                upper.starts_with("NEAR(") || upper.starts_with("NEAR/")
-            }
-            _ => false,
-        };
-        if opens_near {
-            paren_depth += count_in_words(&token, '(');
-            paren_depth = paren_depth.saturating_sub(count_in_words(&token, ')'));
-            continue;
-        }
-        if paren_depth > 0 {
-            paren_depth = paren_depth.saturating_sub(count_in_words(&token, ')'));
-            continue;
-        }
-        tokens.push(token);
-    }
-    tokens
 }
 
 const FTS5_OPERATORS: &[&str] = &["AND", "OR", "NOT"];
@@ -116,8 +86,28 @@ fn plain_terms(query: &str) -> Result<Vec<Piece<'_>>, SanitizeError> {
     if query.trim().is_empty() {
         return Err(SanitizeError::EmptyInput);
     }
-    let mut groups = strip_near_groups(query);
-    for group in &mut groups {
+    let mut groups: Vec<Vec<Piece<'_>>> = Vec::new();
+    for (attached, piece) in scan_pieces(query, |_| false) {
+        match groups.last_mut() {
+            Some(group) if attached => group.push(piece),
+            _ => groups.push(vec![piece]),
+        }
+    }
+    let mut near_depth: usize = 0;
+    groups.retain_mut(|group| {
+        let near = match group.first() {
+            Some(Piece::Word(word)) => word.get(..5).is_some_and(|prefix| {
+                prefix.eq_ignore_ascii_case("NEAR(") || prefix.eq_ignore_ascii_case("NEAR/")
+            }),
+            _ => false,
+        };
+        if near {
+            near_depth += count_in_words(group, '(');
+        }
+        if near || near_depth > 0 {
+            near_depth = near_depth.saturating_sub(count_in_words(group, ')'));
+            return false;
+        }
         if let [Piece::Word(word)] = group.as_slice() {
             let text = word
                 .trim_start_matches(['^', '+', '-'])
@@ -136,8 +126,8 @@ fn plain_terms(query: &str) -> Result<Vec<Piece<'_>>, SanitizeError> {
             }
         }
         group.retain(|piece| !matches!(piece, Piece::Word("")));
-    }
-    groups.retain(|g| !g.is_empty());
+        !group.is_empty()
+    });
 
     let operator = |group: &[Piece<'_>]| matches!(group, [Piece::Word(w)] if is_fts5_operator(w));
     let mut terms = Vec::new();

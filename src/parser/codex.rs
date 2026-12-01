@@ -54,7 +54,7 @@ fn codex_automated(payload: &Value) -> bool {
 
 pub(super) enum CodexEntry<'a> {
     Metadata(Option<&'a str>),
-    Message(Role, Option<&'a Value>),
+    Message(Role, &'a Value),
 }
 
 pub(super) struct CodexLog {
@@ -102,7 +102,7 @@ impl CodexLog {
             "response_item" => {
                 let role = Role::from_db(payload.get("role")?.as_str()?)?;
                 self.origin.has_records = true;
-                Some(CodexEntry::Message(role, payload.get("content")))
+                Some(CodexEntry::Message(role, &payload["content"]))
             }
             _ => None,
         }
@@ -136,7 +136,7 @@ pub fn parse_codex_session(path: &Path) -> Result<Option<ParseResult>> {
                 None
             }
             CodexEntry::Message(role, content) => {
-                let text = extract_text(content);
+                let text = extract_text(content, None);
                 if text.is_empty() || CODEX_SKIP_MARKERS.iter().any(|m| text.starts_with(m)) {
                     None
                 } else {

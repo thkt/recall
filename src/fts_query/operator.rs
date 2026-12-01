@@ -1,7 +1,7 @@
 use std::iter::Peekable;
 
 use super::{
-    FTS5_OPERATORS, KeywordQuery, MIN_TRIGRAM_TERM_CHARS, Piece, fts_quote, join_group, scan_tokens,
+    FTS5_OPERATORS, KeywordQuery, MIN_TRIGRAM_TERM_CHARS, Piece, fts_quote, join_group, scan_pieces,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -180,16 +180,15 @@ impl Node<'_> {
 pub fn prepare_operator_query(
     query: &str,
 ) -> Result<Option<KeywordQuery<'static>>, QuerySyntaxError> {
-    let pieces = scan_tokens(query, |c| matches!(c, '(' | ')'));
+    let pieces = scan_pieces(query, |c| matches!(c, '(' | ')')).map(|(_, piece)| piece);
     if !pieces
-        .iter()
-        .flatten()
-        .any(|piece| matches!(piece, Piece::Word(word) if FTS5_OPERATORS.contains(word)))
+        .clone()
+        .any(|piece| matches!(piece, Piece::Word(word) if FTS5_OPERATORS.contains(&word)))
     {
         return Ok(None);
     }
     let mut depth = 0usize;
-    let tokens = pieces.into_iter().flatten().filter_map(move |piece| {
+    let tokens = pieces.filter_map(move |piece| {
         let token = match piece {
             Piece::Word("(") => {
                 depth += 1;

@@ -125,13 +125,11 @@ fn resolve_file_stamp(fpath: &Path) -> Option<FileStamp> {
 }
 
 fn delete_session_messages(tx: &Transaction, session_id: &str) -> Result<()> {
-    let stored = tx
+    let stored: Option<(Option<i64>, Option<i64>)> = tx
         .prepare_cached(
             "SELECT message_rowid_lo, message_rowid_hi FROM sessions WHERE session_id = ?1",
         )?
-        .query_row([session_id], |r| {
-            Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
-        })
+        .query_row([session_id], |r| r.try_into())
         .optional()?;
     match stored {
         None => {}
@@ -162,11 +160,9 @@ fn clear_session_content(tx: &Transaction, session_id: &str, reuse_chunks: bool)
 }
 
 fn session_row_names_log(tx: &Transaction, session_id: &str, log: &str) -> Result<bool> {
-    tx.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id = ?1 AND file_path = ?2)",
-    )?
-    .query_row([session_id, log], |r| r.get(0))
-    .map_err(Into::into)
+    tx.prepare_cached("SELECT 1 FROM sessions WHERE session_id = ?1 AND file_path = ?2")?
+        .exists([session_id, log])
+        .map_err(Into::into)
 }
 
 fn delete_session(tx: &Transaction, session_id: &str, owner_log: &str) -> Result<()> {

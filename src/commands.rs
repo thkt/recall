@@ -14,6 +14,7 @@ use crate::embedding::Embed;
 use crate::envelope::Note;
 use crate::error::RecallError;
 use crate::model::{self, DegradedReason, EmbedderDegraded, record_degraded};
+use crate::parser::SessionData;
 use crate::runtime::{home_dir, info as cli_info};
 
 pub(crate) mod classify;
@@ -30,6 +31,13 @@ pub(crate) fn build_markdown(build: impl FnOnce(&mut String) -> fmt::Result) -> 
     let mut buf = String::new();
     build(&mut buf).expect("writing to a String cannot fail");
     buf
+}
+
+fn session_json(session: &SessionData) -> serde_json::Value {
+    serde_json::json!({
+        "session_id": session.session_id, "project": session.project, "slug": session.slug,
+        "source": session.source.as_str(), "timestamp": session.timestamp,
+    })
 }
 
 fn report_missing_index(path: &Path) {

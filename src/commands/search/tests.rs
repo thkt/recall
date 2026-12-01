@@ -110,117 +110,62 @@ fn an_index_without_vectors_reports_text_matches_and_the_model_load_reason() {
 }
 
 #[test]
-fn search_lists_tied_matches_in_session_id_order_with_date_slug_project_id_excerpt_and_inspect() {
-    let out = search_authentication_in(
-        "INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime) VALUES
-                 ('b2c3d4e5-f6a7-8901-2345-67890abcdef1', 'claude', '/home/me/.claude/projects/other/b2c3d4e5-f6a7-8901-2345-67890abcdef1.jsonl', '/home/me/other', 'add-login-tests', 1709251200000, 0.0),
-                 ('a1b2c3d4-e5f6-7890-1234-567890abcdef', 'claude', '/home/me/.claude/projects/project/a1b2c3d4-e5f6-7890-1234-567890abcdef.jsonl', '/home/me/project', 'fix-login', 1709251200000, 0.0);
-             INSERT INTO messages (rowid, session_id, role, text) VALUES
-                 (1, 'b2c3d4e5-f6a7-8901-2345-67890abcdef1', 'user', 'how to implement authentication'),
-                 (2, 'a1b2c3d4-e5f6-7890-1234-567890abcdef', 'user', 'how to implement authentication');
-             INSERT INTO qa_chunks (id, session_id, content, timestamp, src_rowid_lo, src_rowid_hi) VALUES
-                 (7, 'b2c3d4e5-f6a7-8901-2345-67890abcdef1', 'Q: how to implement authentication' || char(10) || 'A: start with the login test', 1709251200000, 1, 1),
-                 (42, 'a1b2c3d4-e5f6-7890-1234-567890abcdef', 'Q: how to implement authentication' || char(10) || 'A: use short-lived JWT access tokens, rotate the refresh token on every use, keep it in an httpOnly cookie, and check the signature and the expiry of the access token on every request before the handler runs, then log each refresh with the client id so that a reused refresh token revokes every token issued from the same login', 1709251200000, 2, 2);",
-        mock_loader,
-    );
-
-    assert_eq!(
-        out.markdown,
+fn tied_search_rows_keep_their_order_fields_excerpts_and_inspect_commands() {
+    let id = "a1b2c3d4-e5f6-7890-1234-567890abcdef";
+    let raw_id = format!("{id}\x1b]open");
+    let long = "A: use short-lived JWT access tokens, rotate the refresh token on every use, keep it in an httpOnly cookie, and check the signature and the expiry of the access token on every request before the handler runs, then log each refresh with the client id so that a reused refresh token revokes every token issued from the same login";
+    let (_dir, path) = command_index(|conn| {
+        conn.execute_batch(
+            "INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp) VALUES
+              ('c', 'claude', '/subagents/c.jsonl', '', 'auth-talk', 1709251200000),
+              ('b' || char(7), 'codex', '/logs/par' || char(27) || '[31ment/subagents/inner/subagents/b.jsonl',
+               '/work/' || char(27) || ']0;PROJ' || char(7) || 'app', 'fix-' || char(27) || '[1mlogin', 1709251200000);
+             INSERT INTO qa_chunks (id, session_id, content, src_rowid_lo, src_rowid_hi) VALUES
+              (7, 'b' || char(7), ' authentication ' || char(27) || '[31mfailed' || char(27) || '[0m' || char(10) || 'at login' || char(7) || ' ', 2, 2);",
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp)
+             VALUES (?1, 'claude', '/logs/a.jsonl', '/home/me/other', 'add-login-tests', 1709251200000)", [&raw_id],
+        ).unwrap();
+        for session in ["c", "b\x07", &raw_id] {
+            conn.execute("INSERT INTO messages (session_id, role, text) VALUES (?1, 'user', 'authentication flow discussion')", [session]).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO qa_chunks (id, session_id, content, src_rowid_lo, src_rowid_hi) VALUES (42, ?1, ?2, 3, 3)",
+            [&raw_id, &format!("Q: authentication\n{long}")],
+        ).unwrap();
+    });
+    let markdown = format!(
         concat!(
-            "Found 2 sessions:\n",
-            "\n",
-            "[1] 2024-03-01 | fix-login | project [claude]\n",
-            "    /home/me/project\n",
-            "    ID: a1b2c3d4-e5f6-7890-1234-567890abcdef\n",
-            "    > Q: how to implement authentication\n",
-            "    > A: use short-lived JWT access tokens, rotate the refresh token on every use, keep it in an httpOnly cookie, and check the signature and the expiry of the access token on every request before the handler runs, then log each refresh with the client id so that a reused refresh token revokes every token issued from the same login\n",
-            "    inspect: recall show a1b2c3d4-e5f6-7890-1234-567890abcdef --chunk 42 --window 3\n",
-            "\n",
-            "[2] 2024-03-01 | add-login-tests | other [claude]\n",
-            "    /home/me/other\n",
-            "    ID: b2c3d4e5-f6a7-8901-2345-67890abcdef1\n",
-            "    > Q: how to implement authentication\n",
-            "    > A: start with the login test\n",
-            "    inspect: recall show b2c3d4e5-f6a7-8901-2345-67890abcdef1 --chunk 7 --window 3\n",
-            "\n",
-        )
+            "Found 3 sessions:\n\n[1] 2024-03-01 | add-login-tests | other [claude]\n    /home/me/other\n    ID: {id}\n",
+            "    > Q: authentication\n    > {long}\n    inspect: recall show {id} --chunk 42 --window 3\n\n",
+            "[2] 2024-03-01 | fix-login | app [codex]\n    /work/app\n    ID: b\n    Parent: parent\n",
+            "    > authentication failed\n    > at login\n    inspect: recall show b --chunk 7 --window 3\n\n",
+            "[3] 2024-03-01 | auth-talk | unknown [claude]\n    ID: c\n",
+            "    > **authentication** flow di...\n    inspect: recall show c\n\n",
+        ),
+        id = id,
+        long = long
     );
-    assert_envelope(
-        &out,
-        &serde_json::json!([
-            {
-                "chunk": 42,
-                "excerpt": "Q: how to implement authentication\nA: use short-lived JWT access tokens, rotate the refresh token on every use, keep it in an httpOnly cookie, and check the signature and the expiry of the access token on every request before the handler runs, then log each refresh with the client id so that a reused refresh token revokes every token issued from the same login",
-                "inspect": "recall show a1b2c3d4-e5f6-7890-1234-567890abcdef --chunk 42 --window 3",
-                "project": "/home/me/project",
-                "session_id": "a1b2c3d4-e5f6-7890-1234-567890abcdef",
-                "slug": "fix-login",
-                "source": "claude",
-                "timestamp": 1709251200000_i64,
-            },
-            {
-                "chunk": 7,
-                "excerpt": "Q: how to implement authentication\nA: start with the login test",
-                "inspect": "recall show b2c3d4e5-f6a7-8901-2345-67890abcdef1 --chunk 7 --window 3",
-                "project": "/home/me/other",
-                "session_id": "b2c3d4e5-f6a7-8901-2345-67890abcdef1",
-                "slug": "add-login-tests",
-                "source": "claude",
-                "timestamp": 1709251200000_i64,
-            },
-        ]),
-        false,
-        &[],
-    );
-}
-
-#[test]
-fn search_renders_clean_fields_and_inspect_commands_for_chunks_and_snippets() {
-    let sql = "INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp) VALUES
-             ('a' || char(7), 'claude', '/logs/par' || char(27) || '[31ment/subagents/inner/subagents/a.jsonl',
-              '/work/' || char(27) || ']0;PROJ' || char(7) || 'app', 'fix-' || char(27) || '[1mlogin', 1709251200000),
-             ('b', 'claude', '/subagents/b.jsonl', '', 'auth-talk', 1709251200000);
-         INSERT INTO messages (rowid, session_id, role, text) VALUES
-             (1, 'a' || char(7), 'user', 'authentication flow discussion'),
-             (2, 'b', 'user', 'authentication flow discussion');
-         INSERT INTO qa_chunks (id, session_id, content, src_rowid_lo, src_rowid_hi) VALUES
-             (7, 'a' || char(7), ' authentication ' || char(27) || '[31mfailed' || char(27) || '[0m' || char(10) || 'at login' || char(7) || ' ', 1, 1);";
-    let not_installed = "semantic search unavailable: embedding model not installed; run `recall model download` to enable semantic search";
-    for (missing, notes) in [(false, &[][..]), (true, &[not_installed][..])] {
-        let out = search_authentication_in(sql, || {
-            if missing {
-                Err(DegradedReason::NotInstalled)
-            } else {
-                mock_loader()
-            }
-        });
-        assert_eq!(
-            out.markdown,
-            concat!(
-                "Found 2 sessions:\n\n",
-                "[1] 2024-03-01 | fix-login | app [claude]\n    /work/app\n    ID: a\n    Parent: parent\n",
-                "    > authentication failed\n    > at login\n    inspect: recall show a --chunk 7 --window 3\n\n",
-                "[2] 2024-03-01 | auth-talk | unknown [claude]\n    ID: b\n",
-                "    > **authentication** flow di...\n    inspect: recall show b\n\n",
-            )
-        );
-        assert_envelope(
-            &out,
-            &serde_json::json!([
-                {
-                    "chunk": 7, "excerpt": " authentication failed\nat login ",
-                    "inspect": "recall show a --chunk 7 --window 3", "project": "/work/app",
-                    "session_id": "a", "slug": "fix-login", "source": "claude", "timestamp": 1709251200000_i64,
-                },
-                {
-                    "chunk": null, "excerpt": "**authentication** flow di...",
-                    "inspect": "recall show b", "project": "",
-                    "session_id": "b", "slug": "auth-talk", "source": "claude", "timestamp": 1709251200000_i64,
-                },
-            ]),
-            missing,
-            notes,
-        );
+    let rows = serde_json::json!([
+        { "session_id":id, "project":"/home/me/other", "slug":"add-login-tests", "source":"claude",
+          "timestamp":1709251200000_i64, "chunk":42, "excerpt":format!("Q: authentication\n{long}"),
+          "inspect":format!("recall show {id}") },
+        { "session_id":"b", "project":"/work/app", "slug":"fix-login", "source":"codex",
+          "timestamp":1709251200000_i64, "chunk":7, "excerpt":" authentication failed\nat login ",
+          "inspect":"recall show b --chunk 7 --window 3" },
+        { "session_id":"c", "project":"", "slug":"auth-talk", "source":"claude",
+          "timestamp":1709251200000_i64, "chunk":null, "excerpt":"**authentication** flow di...", "inspect":"recall show c" },
+    ]);
+    let path = Some(path);
+    let missing = "semantic search unavailable: embedding model not installed; run `recall model download` to enable semantic search";
+    for (loaded, notes) in [
+        (mock_loader(), &[][..]),
+        (Err(DegradedReason::NotInstalled), &[missing][..]),
+    ] {
+        let out = run_search_with(search_command("authentication"), &path, || loaded).unwrap();
+        assert_eq!(out.markdown, markdown);
+        assert_envelope(&out, &rows, !notes.is_empty(), notes);
     }
 }
 

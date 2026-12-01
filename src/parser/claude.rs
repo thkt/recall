@@ -4,9 +4,8 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::{
-    Message, ParseResult, Role, SessionData, SessionOrigin, Source, extract_text,
-    extract_tool_use_path, is_uuid, parse_iso_timestamp, parse_jsonl_entries, session_id_from_path,
-    update_earliest,
+    Message, ParseResult, Role, SessionData, SessionOrigin, Source, extract_text, is_uuid,
+    parse_iso_timestamp, parse_jsonl_entries, session_id_from_path, update_earliest,
 };
 
 fn subagent_parent(path: &Path) -> Option<&str> {
@@ -94,19 +93,7 @@ pub fn parse_claude_session(path: &Path) -> Result<Option<ParseResult>> {
         let ClaudeEntry::Turn(role) = record else {
             return None;
         };
-        let content = entry
-            .get("message")
-            .and_then(|message| message.get("content"));
-        if let Some(Value::Array(blocks)) = content {
-            for block in blocks {
-                if let Some(path) = extract_tool_use_path(block)
-                    && !scanned_files.iter().any(|p| p == path)
-                {
-                    scanned_files.push(path.to_owned());
-                }
-            }
-        }
-        let text = extract_text(content);
+        let text = extract_text(&entry["message"]["content"], Some(&mut scanned_files));
         (!text.is_empty()).then_some(Message { role, text })
     })?;
 

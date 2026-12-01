@@ -1,5 +1,5 @@
 use std::cell::LazyCell;
-use std::fmt::{self, Write};
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
@@ -9,7 +9,7 @@ use anyhow::Result;
 use clap::Args;
 
 use crate::commands::{
-    ReadIndex, build_markdown, identity_mismatch_note, resolve_db_path,
+    ReadIndex, build_markdown, identity_mismatch_note, resolve_db_path, session_json,
     try_load_embedder_cached_with,
 };
 use crate::date::format_timestamp;
@@ -220,63 +220,65 @@ where
     }
 
     let markdown = render_results(&results);
-    let data = serde_json::json!({
-        "results": results.iter().map(result_to_json).collect::<Vec<_>>(),
-    });
+    let mut data = serde_json::json!({});
+    data["results"] = results
+        .into_iter()
+        .map(|r| {
+            let mut row = session_json(&r.session);
+            row["excerpt"] = r.excerpt.into();
+            row["chunk"] = r.chunk_id.into();
+            row["inspect"] = inspect_hint(&r.session.session_id, r.chunk_id).into();
+            row
+        })
+        .collect();
 
     Ok(index
         .snapshot
         .finish(CommandOutput::with_notes(markdown, data, degraded, notes)))
 }
 
-fn format_result(w: &mut impl Write, i: usize, r: &search::SearchResult) -> fmt::Result {
-    let s = &r.session;
-    let date = format_timestamp(s.timestamp);
-    let slug = ansi::strip_control_chars(&s.slug);
-    let project = ansi::strip_control_chars(&s.project);
-    let proj_name = Path::new(project.as_ref())
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("unknown");
-    writeln!(
-        w,
-        "[{}] {} | {} | {} [{}]",
-        i + 1,
-        date,
-        slug,
-        proj_name,
-        s.source
-    )?;
-    if !project.is_empty() {
-        writeln!(w, "    {project}")?;
-    }
-    let session_id = ansi::strip_control_chars(&s.session_id);
-    writeln!(w, "    ID: {session_id}")?;
-    let file_path = ansi::strip_control_chars(&s.file_path);
-    if let Some((prefix, _)) = file_path.split_once("/subagents/")
-        && let Some(parent) = prefix.rsplit('/').next()
-        && !parent.is_empty()
-    {
-        writeln!(w, "    Parent: {parent}")?;
-    }
-    let excerpt = ansi::strip_control_chars(&r.excerpt);
-    for line in excerpt.trim().lines() {
-        writeln!(w, "    > {line}")?;
-    }
-    writeln!(w, "    inspect: {}", inspect_hint(&session_id, r.chunk_id))?;
-    writeln!(w)?;
-    Ok(())
-}
-
 fn render_results(results: &[search::SearchResult]) -> String {
     if results.is_empty() {
         return "No matching sessions found.".to_owned();
     }
-
-    build_markdown(|buf| {
-        writeln!(buf, "Found {} sessions:\n", results.len())?;
+    build_markdown(|w| {
+        writeln!(w, "Found {} sessions:\n", results.len())?;
         for (i, r) in results.iter().enumerate() {
-            format_result(buf, i, r)?;
+            let s = &r.session;
+            let date = format_timestamp(s.timestamp);
+            let slug = ansi::strip_control_chars(&s.slug);
+            let project = ansi::strip_control_chars(&s.project);
+            let proj_name = Path::new(project.as_ref())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown");
+            writeln!(
+                w,
+                "[{}] {} | {} | {} [{}]",
+                i + 1,
+                date,
+                slug,
+                proj_name,
+                s.source
+            )?;
+            if !project.is_empty() {
+                writeln!(w, "    {project}")?;
+            }
+            let session_id = ansi::strip_control_chars(&s.session_id);
+            writeln!(w, "    ID: {session_id}")?;
+            let file_path = ansi::strip_control_chars(&s.file_path);
+            if let Some((prefix, _)) = file_path.split_once("/subagents/")
+                && let Some(parent) = prefix.rsplit('/').next()
+                && !parent.is_empty()
+            {
+                writeln!(w, "    Parent: {parent}")?;
+            }
+            let excerpt = ansi::strip_control_chars(&r.excerpt);
+            for line in excerpt.trim().lines() {
+                writeln!(w, "    > {line}")?;
+            }
+            writeln!(w, "    inspect: {}", inspect_hint(&session_id, r.chunk_id))?;
+            writeln!(w)?;
         }
         Ok(())
     })
@@ -287,20 +289,6 @@ pub(crate) fn inspect_hint(session_id: &str, chunk_id: Option<i64>) -> String {
         Some(id) => format!("recall show {session_id} --chunk {id} --window 3"),
         None => format!("recall show {session_id}"),
     }
-}
-
-fn result_to_json(r: &search::SearchResult) -> serde_json::Value {
-    let s = &r.session;
-    serde_json::json!({
-        "session_id": s.session_id,
-        "project": s.project,
-        "slug": s.slug,
-        "source": s.source.to_string(),
-        "timestamp": s.timestamp,
-        "excerpt": r.excerpt,
-        "chunk": r.chunk_id,
-        "inspect": inspect_hint(&s.session_id, r.chunk_id),
-    })
 }
 
 #[cfg(test)]

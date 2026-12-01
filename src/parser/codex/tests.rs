@@ -9,37 +9,6 @@ const USER_TURN: &str = r#"{"timestamp":"2026-01-18T01:40:00Z","type":"response_
 const UUID_NAME: &str = "rollout-2026-01-18T01-37-09-019bccd1-564a-73b3-b3b0-f6b12671ed24.jsonl";
 
 #[test]
-fn user_and_assistant_turns_become_messages() {
-    let tmp = write_jsonl(&[
-        r#"{"timestamp":"2026-01-17T16:39:33Z","type":"session_meta","payload":{"id":"abc-123","cwd":"/home/me/codex-proj"}}"#,
-        r#"{"timestamp":"2026-01-17T16:40:00Z","type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"hello from codex"}]}}"#,
-        r#"{"timestamp":"2026-01-17T16:40:01Z","type":"response_item","payload":{"role":"assistant","content":[{"type":"output_text","text":"hi back"}]}}"#,
-    ]);
-
-    assert_eq!(
-        turns(&parse_checked_session(tmp.path(), Source::Codex)),
-        [
-            (Role::User, "hello from codex"),
-            (Role::Assistant, "hi back")
-        ]
-    );
-}
-
-#[test]
-fn developer_turns_and_injected_instructions_are_not_messages() {
-    let tmp = write_jsonl(&[
-        r#"{"type":"response_item","payload":{"role":"developer","content":[{"type":"input_text","text":"system stuff"}]}}"#,
-        r#"{"type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"<user_instructions>system instructions</user_instructions>"}]}}"#,
-        r#"{"type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"actual question"}]}}"#,
-    ]);
-
-    assert_eq!(
-        turns(&parse_checked_session(tmp.path(), Source::Codex)),
-        [(Role::User, "actual question")]
-    );
-}
-
-#[test]
 fn session_meta_sets_the_session_id_and_project() {
     let dir = tempfile::tempdir().unwrap();
     for (filename, slug) in [
@@ -204,6 +173,7 @@ fn only_response_items_carry_messages_and_only_session_metadata_sets_the_project
         r#"{"type":"response_item","role":"user","payload":{"role":"developer","content":"ignored developer"}}"#,
         r#"{"type":"response_item","payload":{"role":17,"content":"ignored malformed role"}}"#,
         r#"{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\nCurrent working directory: /ignored\n</environment_context>"}]}"#,
+        r#"{"type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"<user_instructions>system instructions</user_instructions>"}]}}"#,
         &user.to_string(),
         r#"{"role":"assistant","content":"a record without a type"}"#,
         r#"{"type":"response_item","payload":{"role":"assistant","content":"answer"}}"#,

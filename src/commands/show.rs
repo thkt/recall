@@ -1,6 +1,6 @@
 use crate::{
     ansi,
-    commands::{ReadIndex, resolve_db_path},
+    commands::{ReadIndex, resolve_db_path, session_json},
     date::format_timestamp,
     envelope::CommandOutput,
     error::RecallError,
@@ -34,13 +34,7 @@ fn render(session: &SessionData, content: Content, verbose: bool) -> Result<Comm
         ansi::strip_control_chars(&session.project),
         session.source
     );
-    let mut data = serde_json::json!({
-        "session_id": session.session_id,
-        "slug": session.slug,
-        "project": session.project,
-        "source": session.source.to_string(),
-        "timestamp": session.timestamp,
-    });
+    let mut data = session_json(session);
     let (chunk, radius) = match &content {
         Content::Legacy { chunk, .. } => (Some(*chunk), None),
         Content::Messages { window, .. } => (
