@@ -140,6 +140,8 @@ query_matches!(
         ("split", "Rustで機械の学習を試す"),
         ("lint", "textlintで日本語ドキュメントを校正する"),
         ("workflow", "GitHub ワークフロー を直した"),
+        ("adjacent", "漢字、abc"),
+        ("intervening-text", "漢字、 and later abc"),
         ("decoy", "のりもの が好き"),
     ],
     "型" => ["safe", "types"],
@@ -157,6 +159,7 @@ query_matches!(
     "textlint日本語ドキュメント校正" => ["lint"],
     "textlint 日本語 ドキュメント 校正" => ["lint"],
     "GitHub のワークフロー" => ["workflow"],
+    "漢字、abc" => ["adjacent"],
 );
 
 #[test]
@@ -367,54 +370,36 @@ fn a_two_character_japanese_query_finds_the_session() {
     assert_eq!(found(&results), [("s1", "**型安全**についての議論", None)]);
 }
 
-fn seed_fifteen_words_starting_with(conn: &Connection, session_id: &str, prefix: &str) {
-    insert_session(conn, session_id, "claude", "/proj", NOW_MS);
-    let words: Vec<String> = [
-        "案", "版", "中", "後", "前", "用", "例", "集", "表", "記", "号", "点", "字", "形", "面",
-    ]
-    .iter()
-    .map(|tail| format!("{prefix}{tail}"))
-    .collect();
-    insert_message(conn, session_id, "user", &words.join(" "));
-}
-
 #[test]
-fn a_short_kanji_and_hiragana_query_finds_the_session_when_many_words_start_with_its_parts() {
-    let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "s1", NOW_MS, "これを校正する手順をまとめた");
-    seed_fifteen_words_starting_with(&conn, "kousei", "校正");
-    seed_fifteen_words_starting_with(&conn, "suru", "する");
-    let trigrams_per_prefix_with_s1 = 15 + 1;
-    let split_query_combinations = trigrams_per_prefix_with_s1 * trigrams_per_prefix_with_s1;
-
-    let results = search(&conn, "校正する", &at_now()).unwrap();
-
-    assert_eq!(
-        ids(&results),
-        ["s1"],
-        "split into 校正 する the query expands to {split_query_combinations} combinations and overflows MAX_TRIGRAM_COMBINATIONS in src/fts_query.rs; at a cap of {split_query_combinations} or more this test passes without the gate, and a_query_whose_short_parts_match_too_many_words_is_searched_by_its_long_part_alone fails"
-    );
-}
-
-#[test]
-fn a_query_whose_short_parts_match_too_many_words_is_searched_by_its_long_part_alone() {
-    let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "both", NOW_MS, "Rustで校正と設定の手順");
-    insert_user_session(&conn, "rust-only", NOW_MS, "Rustのメモをまとめた");
-    seed_fifteen_words_starting_with(&conn, "kousei", "校正");
-    seed_fifteen_words_starting_with(&conn, "settei", "設定");
-    let trigrams_per_prefix_with_both = 15 + 1;
-    let split_query_combinations = trigrams_per_prefix_with_both * trigrams_per_prefix_with_both;
-
-    let results = search(&conn, "Rust 校正 設定", &at_now()).unwrap();
-
-    let mut matched = ids(&results);
-    matched.sort_unstable();
-    assert_eq!(
-        matched,
-        ["both", "rust-only"],
-        "Rust 校正 設定 expands to {split_query_combinations} combinations and overflows MAX_TRIGRAM_COMBINATIONS in src/fts_query.rs, so only Rust is searched"
-    );
+fn short_script_runs_use_the_original_query_and_over_budget_expansions_keep_the_long_term() {
+    let (_dir, conn) = db_with_messages(&[
+        ("phrase", "これを校正する手順をまとめた"),
+        ("both", "Rustで校正と設定の手順"),
+        ("rust-only", "Rustのメモをまとめた"),
+        ("sound-mark", "それはうーんと悩ましい問題だ"),
+        (
+            "decoy",
+            "うみ うた うし うま うち ーる ーと ーな ーき ーす んご んぶ んか んぼ んじ",
+        ),
+    ]);
+    // Each prefix has at least 15 candidate trigrams. Two prefixes exceed the budget of 100.
+    for prefix in ["校正", "する", "設定"] {
+        let words: Vec<_> = "案版中後前用例集表記号点字形面"
+            .chars()
+            .map(|c| format!("{prefix}{c}"))
+            .collect();
+        insert_user_session(&conn, prefix, NOW_MS, &words.join(" "));
+    }
+    for (query, expected) in [
+        ("校正する", &["phrase"][..]),
+        ("Rust 校正 設定", &["both", "rust-only"]),
+        ("うーん", &["sound-mark"]),
+    ] {
+        let results = search(&conn, query, &at_now()).unwrap();
+        let mut matched = ids(&results);
+        matched.sort_unstable();
+        assert_eq!(matched, expected, "{query}");
+    }
 }
 
 #[test]
@@ -438,32 +423,5 @@ fn a_two_letter_query_that_starts_26_equally_frequent_words_searches_the_first_2
             "abm", "abn", "abo", "abp", "abq", "abr", "abs", "abt", "abu", "abv", "abw", "abx",
             "aby",
         ]
-    );
-}
-
-#[test]
-fn a_hiragana_word_with_a_prolonged_sound_mark_finds_the_session() {
-    let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "s1", NOW_MS, "それはうーんと悩ましい問題だ");
-    insert_user_session(
-        &conn,
-        "decoy",
-        NOW_MS,
-        "うみ うた うし うま うち ーる ーと ーな ーき ーす んご んぶ んか んぼ んじ",
-    );
-
-    let trigrams_starting_with_u = 5 + 1;
-    let trigrams_starting_with_prolonged_mark = 5 + 1;
-    let trigrams_starting_with_n_as_nji_ends_the_decoy = 4 + 1;
-    let split_form_combinations = trigrams_starting_with_u
-        * trigrams_starting_with_prolonged_mark
-        * trigrams_starting_with_n_as_nji_ends_the_decoy;
-
-    let results = search(&conn, "うーん", &at_now()).unwrap();
-
-    assert_eq!(
-        ids(&results),
-        ["s1"],
-        "ー is Katakana, so the split form has three one-character runs and expands to {split_form_combinations} combinations; under that cap it finds nothing, at or over it it also finds the decoy, so without the gate this fails either way"
     );
 }

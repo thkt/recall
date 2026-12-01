@@ -209,27 +209,21 @@ fn classify_script(c: char) -> Script {
 fn segment_script_boundaries(query: &str) -> String {
     let mut out = String::with_capacity(query.len() + 8);
     let mut in_quotes = false;
-    let mut prev: Option<Script> = None;
+    let mut previous = Script::Other;
     for c in query.chars() {
         if c == '"' {
             in_quotes.toggle();
-            out.push(c);
-            prev = None;
-            continue;
         }
-        if in_quotes {
-            out.push(c);
-            continue;
-        }
-        let cur = classify_script(c);
-        if cur != Script::Other
-            && let Some(p) = prev
-            && p != cur
-        {
+        let current = if in_quotes {
+            Script::Other
+        } else {
+            classify_script(c)
+        };
+        if previous != Script::Other && current != Script::Other && previous != current {
             out.push(' ');
         }
         out.push(c);
-        prev = (cur != Script::Other).then_some(cur);
+        previous = current;
     }
     out
 }

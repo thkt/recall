@@ -13,6 +13,18 @@ fn fts_quote_with_quotes() {
     assert_eq!(fts_quote("he\"llo"), "\"he\"\"llo\"");
 }
 
+#[test]
+fn script_boundaries_resume_after_quotes_and_reset_at_other_characters() {
+    for (query, expected) in [
+        ("字aあア", "字 a あ ア"),
+        ("字、a あ🍵ア", "字、a あ🍵ア"),
+        (r#"字"aあ"ア字"#, r#"字"aあ"ア 字"#),
+        (r#"字"aあア"#, r#"字"aあア"#),
+    ] {
+        assert_eq!(segment_script_boundaries(query), expected);
+    }
+}
+
 fn setup_fts_db() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
