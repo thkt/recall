@@ -1,36 +1,31 @@
 use super::*;
 
 #[test]
-fn a_first_turn_that_opens_with_a_tool_wrapper_tag_is_automated_even_after_leading_whitespace() {
-    for turn in [
-        "\n            <command-message>clear</command-message>",
-        "<user_action>\n  <context>review</context>",
-        "<local-command-stdout>Goodbye!</local-command-stdout>",
-        "<bash-input>git push</bash-input>",
+fn stored_markers_classify_only_the_first_turn_prefix_and_origin_always_wins() {
+    use SessionType::{Automated, Interactive};
+    for (turn, without_origin) in [
+        (
+            "\n            <command-message>clear</command-message>",
+            Automated,
+        ),
+        ("<user_action>\n  <context>review</context>", Automated),
+        (
+            "<local-command-stdout>Goodbye!</local-command-stdout>",
+            Automated,
+        ),
+        ("<local-command-caveat>read me", Automated),
+        ("<bash-input>git push</bash-input>", Automated),
+        ("[Request interrupted by user]", Automated),
+        (
+            "This session is being continued from a previous conversation that ran out of context.",
+            Automated,
+        ),
+        ("how do I implement authentication?", Interactive),
+        ("", Interactive),
+        ("   \n  ", Interactive),
     ] {
-        assert_eq!(
-            classify_session(turn, false),
-            SessionType::Automated,
-            "turn: {turn:?}"
-        );
-    }
-}
-
-#[test]
-fn a_first_turn_that_opens_with_the_continuation_notice_is_automated() {
-    let turn =
-        "This session is being continued from a previous conversation that ran out of context.";
-    assert_eq!(classify_session(turn, false), SessionType::Automated);
-}
-
-#[test]
-fn a_plain_question_or_a_blank_first_turn_is_interactive() {
-    for turn in ["how do I implement authentication?", "", "   \n  "] {
-        assert_eq!(
-            classify_session(turn, false),
-            SessionType::Interactive,
-            "turn: {turn:?}"
-        );
+        assert_eq!(classify_session(turn, false), without_origin, "{turn:?}");
+        assert_eq!(classify_session(turn, true), Automated, "{turn:?}");
     }
 }
 

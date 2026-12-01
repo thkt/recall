@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::ExitCode;
@@ -154,19 +154,16 @@ fn a_missing_messages_table_adds_rebuild_guidance_only_for_dry_run() {
     let (_root, mut conn, _other) = fixture();
     conn.execute_batch("DROP TABLE messages").unwrap();
 
-    let dry_run = reclassify_sessions(&mut conn, true, true)
-        .err()
-        .expect("the snapshot query must fail");
-    let apply = reclassify_sessions(&mut conn, true, false)
-        .err()
-        .expect("the snapshot query must fail");
-
-    let dry_run = dry_run.to_string();
-    assert!(dry_run.contains("classify --dry-run"), "{dry_run}");
-    assert!(dry_run.contains("recall rebuild"), "{dry_run}");
-    let apply = apply.to_string();
-    assert!(apply.contains("no such table"), "{apply}");
-    assert!(!apply.contains("recall rebuild"), "{apply}");
+    for dry_run in [false, true] {
+        let error = reclassify_sessions(&mut conn, true, dry_run)
+            .err()
+            .expect("the snapshot query must fail")
+            .to_string();
+        assert!(error.contains("no such table"), "{error}");
+        for guidance in ["classify --dry-run", "recall rebuild"] {
+            assert_eq!(error.contains(guidance), dry_run, "{error}");
+        }
+    }
 }
 
 #[test]
@@ -220,47 +217,46 @@ fn source_changes_during_read_and_before_apply_discard_old_candidates() {
             if mutation == "recover" {
                 fs::remove_file(&log).unwrap();
             }
-            let mut changed = false;
+            let changed = Cell::new(false);
             let retries = Cell::new(0);
-            let mutate = || match mutation {
-                "append" => {
-                    use std::io::Write;
-                    writeln!(
-                        fs::OpenOptions::new().append(true).open(&log).unwrap(),
-                        "\n{{\"type\":\"user\",\"sessionId\":\"another-session\"}}"
-                    )
-                    .unwrap();
+            let mutate_once = || {
+                if changed.replace(true) {
+                    return;
                 }
-                "replace" | "recover" => {
-                    let replacement = root.path().join("replacement");
-                    fs::write(
-                        &replacement,
-                        "{\"type\":\"user\",\"message\":{\"content\":\"now interactive\"}}\n",
-                    )
-                    .unwrap();
-                    fs::rename(replacement, &log).unwrap();
+                match mutation {
+                    "append" => {
+                        use std::io::Write;
+                        writeln!(
+                            fs::OpenOptions::new().append(true).open(&log).unwrap(),
+                            "\n{{\"type\":\"user\",\"sessionId\":\"another-session\"}}"
+                        )
+                        .unwrap();
+                    }
+                    "replace" | "recover" => {
+                        let replacement = root.path().join("replacement");
+                        fs::write(
+                            &replacement,
+                            "{\"type\":\"user\",\"message\":{\"content\":\"now interactive\"}}\n",
+                        )
+                        .unwrap();
+                        fs::rename(replacement, &log).unwrap();
+                    }
+                    "delete" => fs::remove_file(&log).unwrap(),
+                    "permissions" => {
+                        let mut permissions = fs::metadata(&log).unwrap().permissions();
+                        permissions.set_readonly(true);
+                        fs::set_permissions(&log, permissions).unwrap();
+                    }
+                    _ => unreachable!(),
                 }
-                "delete" => fs::remove_file(&log).unwrap(),
-                "permissions" => {
-                    let mut permissions = fs::metadata(&log).unwrap().permissions();
-                    permissions.set_readonly(true);
-                    fs::set_permissions(&log, permissions).unwrap();
-                }
-                _ => unreachable!(),
             };
-            let mutate_once = RefCell::new(|| {
-                if !changed {
-                    mutate();
-                    changed = true;
-                }
-            });
             let outcomes = reclassify_sessions_observed(
                 &mut conn,
                 true,
                 false,
                 |file, path, source, id| {
                     if boundary == "before_read" {
-                        (mutate_once.borrow_mut())();
+                        mutate_once();
                     }
                     let origin = read_classification_origin(file, path, source, id);
                     if boundary == "before_read"
@@ -271,13 +267,13 @@ fn source_changes_during_read_and_before_apply_discard_old_candidates() {
                         assert_eq!(origin, Ok(true));
                     }
                     if boundary == "after_read" {
-                        (mutate_once.borrow_mut())();
+                        mutate_once();
                     }
                     origin
                 },
                 |phase| {
                     if boundary == "before_apply" && matches!(phase, ClassifyPhase::Prepared) {
-                        (mutate_once.borrow_mut())();
+                        mutate_once();
                     }
                     if matches!(phase, ClassifyPhase::Retry) {
                         retries.set(retries.get() + 1);

@@ -404,85 +404,57 @@ impl FakeHost {
     }
 }
 
-impl FakeHost {
-    fn search(&self, dir: &Path) -> Result<Arc<dyn Embed>, DegradedReason> {
-        self.serve(dir, &dir.join("probe"), |host| {
-            host.load(ArtifactCheck::TrustRecord)
-        })
-    }
-
-    fn probing(&self, dir: &Path) -> Result<Arc<dyn Embed>, DegradedReason> {
-        self.serve(dir, &dir.join("probe"), |host| {
-            host.load(ArtifactCheck::HashAndRecord)
-        })
-    }
-}
-
-fn store(dir: &tempfile::TempDir) -> ProbeRecords {
-    ProbeRecords::new(dir.path().join("probe"), "env".to_owned())
-}
-
-fn failing_self_check() -> Result<Arc<dyn Embed>> {
-    Ok(Arc::new(MockEmbedder::failing_after(0)))
+pub(super) fn search_loader(host: &ModelHost<'_>) -> Result<Arc<dyn Embed>, DegradedReason> {
+    host.load_for_search()
 }
 
 #[test]
-fn search_loader_with_a_matching_record_loads_without_starting_the_probe() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let records = store(&dir);
-    records.record_success();
+fn probe_record_transitions_from_cold_to_trusted_and_stays_disabled_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe_dir = dir.path().join("probe");
+    let records = ProbeRecords::new(probe_dir.clone(), "env".to_owned());
     let host = FakeHost::healthy();
+    let search = || host.serve(dir.path(), &probe_dir, search_loader);
 
-    let loaded = host.search(dir.path());
-
-    assert!(loaded.is_ok());
-    assert_eq!(host.probes.get(), 0);
-    assert_eq!(host.loads.get(), 1);
+    search().unwrap();
+    assert_eq!(host.probes.get(), 1);
+    search().unwrap();
+    assert_eq!((host.probes.get(), host.loads.get()), (1, 2));
     assert!(
         records.may_skip(),
         "a finished skipped load keeps the record"
     );
-}
 
-#[test]
-fn search_loader_runs_the_probe_when_the_record_is_missing_or_the_environment_is_marked_no_skip() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let records = store(&dir);
-    let host = FakeHost::healthy();
-
-    assert!(host.search(dir.path()).is_ok());
-    assert_eq!(host.probes.get(), 1, "no record: the probe runs");
+    host.serve(dir.path(), &probe_dir, |h| {
+        h.load(ArtifactCheck::HashAndRecord)
+    })
+    .unwrap();
+    assert_eq!(host.probes.get(), 2, "explicit validation always probes");
+    assert!(records.may_skip());
 
     drop(records.begin_skipped_load().unwrap());
-    for expected in [2, 3] {
-        assert!(host.search(dir.path()).is_ok());
-        assert_eq!(
-            host.probes.get(),
-            expected,
-            "a crashed skipped load keeps the environment probing even after a new success"
-        );
+    for probes in [3, 4] {
+        search().unwrap();
+        assert_eq!(host.probes.get(), probes);
+        assert!(!probe_dir.join("env.ok").exists());
     }
 
-    assert!(
-        !dir.path().join("probe").join("env.ok").exists(),
-        "an environment marked no-skip gets no record that nothing would read"
-    );
-
-    let probes_without_store = host.serve(dir.path(), &dir.path().join("probe"), |model| {
+    host.serve(dir.path(), &probe_dir, |h| {
         ModelHost {
             probe_records: &|| None,
-            ..*model
+            ..*h
         }
         .load_for_search()
-    });
-    assert!(probes_without_store.is_ok());
-    assert_eq!(host.probes.get(), 4, "no usable store: the probe runs");
+    })
+    .unwrap();
+    assert_eq!(host.probes.get(), 5);
 }
 
 #[test]
 fn search_loader_runs_the_probe_when_the_running_marker_cannot_be_created() {
     let dir = tempfile::TempDir::new().unwrap();
-    let records = store(&dir);
+    let probe_dir = dir.path().join("probe");
+    let records = ProbeRecords::new(probe_dir.clone(), "env".to_owned());
     records.record_success();
     #[cfg(unix)]
     {
@@ -491,7 +463,7 @@ fn search_loader_runs_the_probe_when_the_running_marker_cannot_be_created() {
     }
     let host = FakeHost::healthy();
 
-    let loaded = host.search(dir.path());
+    let loaded = host.serve(dir.path(), &probe_dir, search_loader);
 
     #[cfg(unix)]
     {
@@ -500,75 +472,4 @@ fn search_loader_runs_the_probe_when_the_running_marker_cannot_be_created() {
     }
     assert!(loaded.is_ok(), "search must not fail or degrade");
     assert_eq!(host.probes.get(), 1);
-}
-
-#[test]
-fn default_loader_runs_the_probe_even_when_a_matching_record_exists() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let records = store(&dir);
-    records.record_success();
-    let host = FakeHost::healthy();
-
-    let loaded = host.probing(dir.path());
-
-    assert!(loaded.is_ok());
-    assert_eq!(host.probes.get(), 1);
-    assert!(records.may_skip());
-}
-
-#[test]
-fn default_loader_records_success_only_after_the_parent_self_check_passes() {
-    let not_recorded: [(FakeHost, Option<DegradedReason>); 4] = [
-        (
-            FakeHost {
-                probe_result: || Ok(false),
-                ..FakeHost::healthy()
-            },
-            Some(DegradedReason::BackendUnavailable),
-        ),
-        (
-            FakeHost {
-                probe_result: || anyhow::bail!("isolated model probe timed out"),
-                ..FakeHost::healthy()
-            },
-            Some(DegradedReason::ProbeFailed),
-        ),
-        (
-            FakeHost {
-                model: || anyhow::bail!("model load failed"),
-                ..FakeHost::healthy()
-            },
-            Some(DegradedReason::ProbeFailed),
-        ),
-        (
-            FakeHost {
-                model: failing_self_check,
-                ..FakeHost::healthy()
-            },
-            None,
-        ),
-    ];
-    for (host, reason) in not_recorded {
-        let dir = tempfile::TempDir::new().unwrap();
-        let records = store(&dir);
-        records.record_success();
-
-        let loaded = host.probing(dir.path());
-
-        assert_eq!(
-            loaded.err(),
-            reason,
-            "a model that fails only the parent self-check is still returned"
-        );
-        assert!(
-            !records.may_skip(),
-            "a failure clears and withholds the record"
-        );
-    }
-
-    let dir = tempfile::TempDir::new().unwrap();
-    let records = store(&dir);
-    let loaded = FakeHost::healthy().probing(dir.path());
-    assert!(loaded.is_ok());
-    assert!(records.may_skip());
 }

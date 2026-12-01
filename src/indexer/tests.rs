@@ -2563,95 +2563,67 @@ fn session_ids(conn: &Connection) -> Vec<String> {
 }
 
 #[test]
-fn missing_archived_root_keeps_its_sessions_and_still_removes_sessions_deleted_elsewhere() {
+fn archive_loss_and_recovery_reconcile_only_confirmed_missing_sessions_and_diagnostics() {
     let (_db, mut conn) = setup_test_db();
     let roots = CodexRoots::new();
-    fs::write(roots.day.join(rollout_name(1)), rollout_body(1, "live")).unwrap();
-    fs::write(
-        roots.archived.join(rollout_name(2)),
-        rollout_body(2, "archived"),
-    )
-    .unwrap();
-    let deleted = roots.day.join(rollout_name(3));
-    fs::write(&deleted, rollout_body(3, "deleted")).unwrap();
-    assert_eq!(
-        index_from_dirs(&mut conn, &roots.opts(), true)
-            .unwrap()
-            .total_sessions,
-        3
-    );
+    let ids = [1, 2, 3].map(|n| format!("01900000-0000-7000-8000-0000000000{n:02}"));
+    for (n, dir, topic) in [
+        (1, &roots.day, "live"),
+        (2, &roots.archived, "archived"),
+        (3, &roots.day, "deleted"),
+    ] {
+        fs::write(dir.join(rollout_name(n)), rollout_body(n, topic)).unwrap();
+    }
+    let unreadable = [
+        roots.archived.join(format!("{}.zst", rollout_name(4))),
+        roots.day.join(format!("{}.zst", rollout_name(5))),
+    ];
+    let mut truncated = zstd::encode_all(rollout_body(4, "broken").as_bytes(), 0).unwrap();
+    truncated.truncate(truncated.len() / 2);
+    for path in &unreadable {
+        fs::write(path, &truncated).unwrap();
+    }
+    let diagnostics = unreadable
+        .each_ref()
+        .map(|path| diagnostic(path, Source::Codex, NO_LINE_ERRORS, true));
+    let mut scan = |sessions: &[String], reports: &[FileParseDiagnostics]| {
+        let stats = scan_and_chunk(&mut conn, &roots.opts(), true);
+        assert_eq!(stats.total_sessions, sessions.len());
+        assert_eq!(session_ids(&conn), sessions);
+        assert_reported_diagnostics(stats.unresolved_files, &conn, reports);
+        stats
+    };
+    assert!(scan(&ids, &diagnostics).skipped_roots.is_empty());
 
     fs::remove_dir_all(&roots.archived).unwrap();
-    fs::remove_file(&deleted).unwrap();
+    fs::remove_file(roots.day.join(rollout_name(3))).unwrap();
+    fs::remove_file(&unreadable[1]).unwrap();
     let incomplete = roots.sessions.join("deep");
     fs::create_dir_all(incomplete.join("a/b/c/d/e/f/g/h/i")).unwrap();
-    let partial = index_from_dirs(&mut conn, &roots.opts(), true).unwrap();
-    assert_eq!(partial.total_sessions, 3);
+    let partial = scan(&ids, &diagnostics);
     assert_eq!(
         skipped_roots(&partial),
         [(Source::Codex, SkippedReason::IncompleteEnumeration, 2)]
     );
+
     fs::remove_dir_all(incomplete).unwrap();
-
-    let stats = index_from_dirs(&mut conn, &roots.opts(), true).unwrap();
-
+    let missing = scan(&ids[..2], &diagnostics[..1]);
     assert_eq!(
-        session_ids(&conn),
-        [
-            "01900000-0000-7000-8000-000000000001",
-            "01900000-0000-7000-8000-000000000002"
-        ]
-    );
-    assert_eq!(
-        skipped_roots(&stats),
+        skipped_roots(&missing),
         [(Source::Codex, SkippedReason::SomeRootsMissing, 1)]
     );
-    assert_eq!(stats.skipped_roots[0].reason.as_str(), "missing_root");
+    let note = &missing.skipped_roots[0];
+    assert_eq!(note.reason.as_str(), "missing_root");
     assert_eq!(
-        stats.skipped_roots[0].note(),
-        "a codex root is unavailable — preserved 1 existing session(s) under it and reconciled the rest; re-run `recall index` once the root is back so a full scan can reconcile them",
-        "the other Codex root was cleaned, so the note must not claim nothing was deleted"
+        note.note(),
+        "a codex root is unavailable — preserved 1 existing session(s) under it and reconciled the rest; re-run `recall index` once the root is back so a full scan can reconcile them"
     );
 
     fs::create_dir(&roots.archived).unwrap();
-    let reconciled = index_from_dirs(&mut conn, &roots.opts(), true).unwrap();
-    assert!(reconciled.skipped_roots.is_empty());
+    assert!(scan(&ids[..1], &[]).skipped_roots.is_empty());
     fs::remove_dir(&roots.archived).unwrap();
     fs::remove_file(roots.day.join(rollout_name(1))).unwrap();
-    let empty = index_from_dirs(&mut conn, &roots.opts(), true).unwrap();
-    assert!(empty.skipped_roots.is_empty());
-    assert!(session_ids(&conn).is_empty());
-}
-
-#[cfg(unix)]
-#[test]
-fn missing_archived_root_keeps_its_parse_diagnostics_and_still_clears_those_deleted_elsewhere() {
-    let (_db, mut conn) = setup_test_db();
-    let roots = CodexRoots::new();
-    let mut undecodable = zstd::encode_all(rollout_body(2, "broken").as_bytes(), 0).unwrap();
-    undecodable.truncate(undecodable.len() / 2);
-    let archived = roots.archived.join(format!("{}.zst", rollout_name(2)));
-    let deleted = roots.day.join(format!("{}.zst", rollout_name(3)));
-    fs::write(&archived, &undecodable).unwrap();
-    fs::write(&deleted, &undecodable).unwrap();
-    let first = scan_and_chunk(&mut conn, &roots.opts(), true);
-    assert_reported_diagnostics(
-        first.unresolved_files,
-        &conn,
-        &[
-            diagnostic(&archived, Source::Codex, NO_LINE_ERRORS, true),
-            diagnostic(&deleted, Source::Codex, NO_LINE_ERRORS, true),
-        ],
-    );
-
-    fs::remove_dir_all(&roots.archived).unwrap();
-    fs::remove_file(&deleted).unwrap();
-    let second = scan_and_chunk(&mut conn, &roots.opts(), true);
-    assert_reported_diagnostics(
-        second.unresolved_files,
-        &conn,
-        &[diagnostic(&archived, Source::Codex, NO_LINE_ERRORS, true)],
-    );
+    assert!(scan(&[], &[]).skipped_roots.is_empty());
 }
 
 #[test]
