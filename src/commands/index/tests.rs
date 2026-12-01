@@ -5,7 +5,7 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
-use crate::db::{collect_strings, open_db};
+use crate::db::{collect_strings, open_db, seed_chunk_vector};
 use crate::envelope::render_json_success;
 use crate::output::render_text_notes;
 use crate::test_support::{mock_loader, vec_chunk_count};
@@ -97,12 +97,15 @@ fn index_without_embedding_flags_uses_default_options_and_reports_the_saved_chun
 fn rebuild_with_the_model_embeds_the_session_again_and_keeps_it_searchable() {
     let index = SessionIndex::new();
     index.embed_first();
+    index.add_orphan();
     let rebuilt = index.run(true, mock_loader);
     assert_eq!(
         printed_json_without_stage_timings(&rebuilt),
         one_embedded_report(ONE_SESSION_EMBEDDED)
     );
-    assert_eq!(vec_chunk_count(&index.db()), 1);
+    let vectors = index.stored_vectors();
+    assert_eq!(vectors.len(), 1);
+    assert_ne!(vectors[0].0, ORPHAN_ID);
     assert_eq!(index.hits("quokka"), 1);
 }
 
@@ -151,12 +154,6 @@ fn body_snapshot(conn: &Connection) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
     )
 }
 
-fn reset_to_legacy_state(conn: &Connection) {
-    conn.execute("UPDATE sessions SET files_scanned = NULL", [])
-        .unwrap();
-    conn.execute("DELETE FROM session_files", []).unwrap();
-}
-
 #[test]
 fn legacy_file_backfill_records_touched_files_and_parse_loss_without_changing_messages_chunks_or_embeddings()
  {
@@ -180,8 +177,7 @@ fn legacy_file_backfill_records_touched_files_and_parse_loss_without_changing_me
     index.run(false, mock_loader);
     {
         let conn = index.db();
-        reset_to_legacy_state(&conn);
-        conn.execute("DELETE FROM parse_diagnostics", []).unwrap();
+        conn.execute_batch("UPDATE sessions SET files_scanned = NULL; DELETE FROM session_files; DELETE FROM parse_diagnostics;").unwrap();
         assert_eq!(
             body_snapshot(&conn),
             (vec![1, 2, 3, 4], vec![1, 2], vec![1, 2]),
@@ -242,47 +238,7 @@ fn legacy_file_backfill_records_touched_files_and_parse_loss_without_changing_me
     );
 }
 
-#[test]
-fn index_logs_session_counts_for_chunk_creation_and_legacy_backfills() {
-    use std::sync::Mutex;
-    use tracing::subscriber::set_default;
-
-    let index = SessionIndex::empty();
-    write_backfill_session(&index.claude, "a.jsonl", "session a probe", "/proj/a.rs");
-    write_backfill_session(&index.claude, "b.jsonl", "session b probe", "/proj/b.rs");
-    let log = index.root.path().join("log");
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter("recall::indexer=debug")
-        .with_writer(Mutex::new(fs::File::create(&log).unwrap()))
-        .with_ansi(false)
-        .without_time()
-        .finish();
-
-    let _guard = set_default(subscriber);
-    index.run(false, mock_loader);
-    {
-        let conn = index.db();
-        reset_to_legacy_state(&conn);
-        conn.execute(
-            "UPDATE qa_chunks SET src_rowid_lo = NULL, src_rowid_hi = NULL",
-            [],
-        )
-        .unwrap();
-    }
-    index.run(false, mock_loader);
-
-    let log = fs::read_to_string(&log).unwrap();
-    assert_eq!(
-        log.lines()
-            .filter(|line| line.contains("Chunking complete") || line.contains("legacy"))
-            .collect::<Vec<_>>(),
-        [
-            "DEBUG recall::indexer::chunks: Chunking complete sessions=2 batches=1 scans=1 messages=4",
-            "DEBUG recall::indexer: linked legacy chunks to rowid ranges sessions=2",
-            "DEBUG recall::indexer: recorded scanned files for legacy sessions sessions=2",
-        ]
-    );
-}
+const ORPHAN_ID: i64 = 9_999_999;
 
 struct SessionIndex {
     root: tempfile::TempDir,
@@ -334,6 +290,23 @@ impl SessionIndex {
         assert_eq!(vec_chunk_count(&self.db()), 1);
     }
 
+    fn add_orphan(&self) {
+        let orphan = embedder::MockEmbedder::deterministic_vector("orphan");
+        seed_chunk_vector(&self.db(), ORPHAN_ID, 0, &orphan);
+    }
+
+    fn stored_vectors(&self) -> Vec<(i64, i64, Vec<u8>)> {
+        self.db()
+            .prepare(
+                "SELECT chunk_id, sub_idx, embedding FROM vec_chunks ORDER BY chunk_id, sub_idx",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
     fn write(&self, name: &str, question: &str) {
         let body = serde_json::json!({"type":"user","cwd":"/proj",
             "message":{"role":"user","content":question},"timestamp":"2026-03-01T00:00:00Z"});
@@ -355,7 +328,6 @@ fn assert_degraded_index(
     outcome: &IndexOutcome,
     counts: &[(&str, u64)],
     preserved: u64,
-    skipped_roots: &serde_json::Value,
     notes: &[&str],
 ) {
     assert_eq!(
@@ -364,149 +336,88 @@ fn assert_degraded_index(
             "data": {
                 "embedded": 0, "failed_count": 0,
                 "observations": { "counts": index_counts(counts) },
-                "parse_diagnostics": [], "preserved_embedded": preserved, "skipped_roots": skipped_roots,
+                "parse_diagnostics": [], "preserved_embedded": preserved, "skipped_roots": [],
             },
             "degraded": true, "notes": notes,
         })
     );
 }
 
-const ONE_EMBEDDED_SESSION_DEFERRED: &[(&str, u64)] = &[
-    ("files_deferred", 1),
-    ("files_discovered", 1),
-    ("sessions_stored", 1),
-];
-
 #[test]
-fn index_without_the_model_stores_the_session_for_text_search_and_reports_its_chunk_unattempted() {
-    let index = SessionIndex::new();
-    assert_degraded_index(
-        &index.run(false, missing_model),
-        ONE_SESSION_PARSED_AND_CHUNKED,
-        0,
-        &serde_json::json!([]),
-        &[MODEL_NOT_INSTALLED_NOTE],
-    );
-    assert_eq!(index.hits("quokka"), 1);
-}
-
-#[test]
-fn index_without_the_model_keeps_the_embeddings_of_a_changed_session_and_reports_them_preserved() {
+fn an_unavailable_model_preserves_saved_vectors_and_indexes_new_text() {
     let index = SessionIndex::new();
     index.embed_first();
-    index.write(
-        "s1.jsonl",
-        "quokka rebuild probe, edited after it was embedded",
-    );
-    assert_degraded_index(
-        &index.run(false, missing_model),
-        ONE_EMBEDDED_SESSION_DEFERRED,
-        1,
-        &serde_json::json!([]),
-        &[MODEL_NOT_INSTALLED_NOTE, ONE_SESSION_PRESERVED_NOTE],
-    );
-    assert_eq!(vec_chunk_count(&index.db()), 1);
-}
-
-#[test]
-fn rebuild_whose_model_fails_its_probe_keeps_the_stored_embeddings() {
-    let index = SessionIndex::new();
-    index.embed_first();
-    let outcome = index.run(true, || {
+    let saved = index.stored_vectors();
+    let assert_preserved = |outcome: IndexOutcome, reason: &str| {
+        assert_degraded_index(
+            &outcome,
+            &[
+                ("files_deferred", 1),
+                ("files_discovered", 1),
+                ("sessions_stored", 1),
+            ],
+            1,
+            &[reason, ONE_SESSION_PRESERVED_NOTE],
+        );
+        assert_eq!(
+            collect_strings(
+                &index.db(),
+                "SELECT text FROM messages WHERE session_id = 's1' ORDER BY rowid"
+            ),
+            ["quokka rebuild probe"]
+        );
+        assert_eq!((index.hits("quokka"), index.hits("otter")), (1, 0));
+    };
+    let failed_probe = index.run(true, || {
         Ok(Arc::new(embedder::MockEmbedder::failing_after(0)))
     });
-    assert_degraded_index(
-        &outcome,
-        ONE_EMBEDDED_SESSION_DEFERRED,
-        1,
-        &serde_json::json!([]),
-        &[
-            "note: embedding model unavailable; results from text search only.",
-            ONE_SESSION_PRESERVED_NOTE,
-        ],
+    assert_preserved(
+        failed_probe,
+        "note: embedding model unavailable; results from text search only.",
     );
-    assert_eq!(vec_chunk_count(&index.db()), 1);
-}
+    assert_eq!(index.stored_vectors(), saved);
+    index.add_orphan();
+    let with_orphan = index.stored_vectors();
+    index.write("s1.jsonl", "otter edit waiting for a model");
+    assert_preserved(index.run(false, missing_model), MODEL_NOT_INSTALLED_NOTE);
+    assert_eq!(index.stored_vectors(), with_orphan);
 
-fn assert_rebuild_removes_orphan(model: fn() -> Result<Arc<dyn Embed>, DegradedReason>) {
-    let index = SessionIndex::new();
-    index.embed_first();
-    const ORPHAN_ID: i64 = 9_999_999;
-    let orphan = embedder::MockEmbedder::deterministic_vector("orphan");
-    index
-        .db()
-        .execute(
-            "INSERT INTO vec_chunks (embedding, chunk_id, sub_idx) VALUES (vec_int8(?1), ?2, 0)",
-            rusqlite::params![embedder::quantize_int8(&orphan), ORPHAN_ID],
-        )
-        .unwrap();
-    index.run(true, model);
-    let conn = index.db();
-    let remaining: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM vec_chunks WHERE chunk_id = ?1",
-            [ORPHAN_ID],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(remaining, 0);
-    assert_eq!(vec_chunk_count(&conn), 1);
-}
-
-#[test]
-fn model_present_rebuild_heals_orphan_vec_rows() {
-    assert_rebuild_removes_orphan(mock_loader);
-}
-
-#[test]
-fn model_absent_rebuild_heals_orphan_and_preserves_embeddings() {
-    assert_rebuild_removes_orphan(missing_model);
-}
-
-#[test]
-fn rebuild_without_the_model_keeps_the_embedded_session_and_indexes_a_new_one_for_text_search() {
-    let index = SessionIndex::new();
-    index.embed_first();
     index.write("s2.jsonl", "platypus newcomer");
-    assert_degraded_index(
-        &index.run(true, missing_model),
+    let counts = [
+        ONE_SESSION_PARSED_AND_CHUNKED,
         &[
-            ("chunks_created_committed", 1),
-            ("chunks_pending_snapshot", 1),
-            ("chunks_remaining_snapshot", 1),
-            ("chunks_unattempted", 1),
             ("files_deferred", 1),
             ("files_discovered", 2),
-            ("files_updated", 1),
-            ("files_updated_committed", 1),
-            ("sessions_chunk_pending", 1),
-            ("sessions_chunked_committed", 1),
             ("sessions_stored", 2),
         ],
+    ]
+    .concat();
+    assert_degraded_index(
+        &index.run(true, missing_model),
+        &counts,
         1,
-        &serde_json::json!([]),
         &[MODEL_NOT_INSTALLED_NOTE, ONE_SESSION_PRESERVED_NOTE],
     );
-    assert_eq!(vec_chunk_count(&index.db()), 1);
-    assert_eq!(index.hits("platypus"), 1);
+    assert_eq!(index.stored_vectors(), saved);
+    assert_eq!((index.hits("quokka"), index.hits("platypus")), (1, 1));
 }
 
 #[test]
-fn model_absent_rebuild_reindexes_cached_session_without_embeddings() {
+fn index_and_rebuild_without_a_model_replace_unembedded_text() {
     let index = SessionIndex::new();
-    index.write("s1.jsonl", "alphaword original");
-    index.run(false, missing_model);
-    assert_eq!(vec_chunk_count(&index.db()), 0);
+    let assert_replaced = |force, present, absent| {
+        assert_degraded_index(
+            &index.run(force, missing_model),
+            ONE_SESSION_PARSED_AND_CHUNKED,
+            0,
+            &[MODEL_NOT_INSTALLED_NOTE],
+        );
+        assert!(index.stored_vectors().is_empty());
+        assert_eq!((index.hits(present), index.hits(absent)), (1, 0));
+    };
+    assert_replaced(false, "quokka", "betaword");
     index.write("s1.jsonl", "betaword replaced");
-    assert_degraded_index(
-        &index.run(true, missing_model),
-        ONE_SESSION_PARSED_AND_CHUNKED,
-        0,
-        &serde_json::json!([]),
-        &[MODEL_NOT_INSTALLED_NOTE],
-    );
-    assert_eq!(index.hits("betaword"), 1);
-    assert_eq!(index.hits("alphaword"), 0);
+    assert_replaced(true, "betaword", "quokka");
 }
 
 #[test]

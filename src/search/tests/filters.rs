@@ -140,73 +140,40 @@ fn combined_filters_apply_to_keyword_vector_and_file_results() {
 }
 
 #[test]
-fn a_percent_sign_in_the_project_filter_is_matched_literally() {
+fn project_prefix_and_file_path_match_literally_within_the_text_hits() {
     let (_dir, conn) = setup_test_db();
-    insert_session(&conn, "s1", "claude", "/home/me/proj-a", 1709251200000);
-    insert_message(&conn, "s1", "user", "wildcard test content");
-    insert_session(&conn, "s2", "claude", "/other/path", 1709251200000);
-    insert_message(&conn, "s2", "user", "wildcard test content");
-
-    let results = search(
-        &conn,
-        "wildcard",
-        &SearchOptions {
-            project: Some("%".to_owned()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    assert_eq!(ids(&results), NONE);
-}
-
-#[test]
-fn a_query_with_file_returns_only_sessions_matching_both() {
-    let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "s1", 1709251200000, "authentication token rotation");
-    seed_session_file(&conn, "s1", "/proj/auth.rs");
-    insert_user_session(&conn, "s2", 1709251200000, "unrelated weather notes");
-    seed_session_file(&conn, "s2", "/proj/auth.rs");
-    insert_user_session(&conn, "s3", 1709251200000, "authentication token rotation");
-    seed_session_file(&conn, "s3", "/proj/unrelated.rs");
-
-    let results = search(
-        &conn,
-        "authentication",
-        &SearchOptions {
-            file: Some("/proj/auth.rs".to_owned()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    assert_eq!(ids(&results), ["s1"]);
-}
-
-#[test]
-fn file_matches_a_path_suffix_and_treats_underscore_literally() {
-    let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "hit", 1709251200000, "authentication token rotation");
-    seed_session_file(&conn, "hit", "/home/me/proj/src/a_b.rs");
-    insert_user_session(
-        &conn,
-        "decoy",
-        1709251200000,
-        "authentication token rotation",
-    );
-    seed_session_file(&conn, "decoy", "/home/me/proj/src/aXb.rs");
-
-    let results = search(
-        &conn,
-        "authentication",
-        &SearchOptions {
-            file: Some("a_b.rs".to_owned()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    assert_eq!(ids(&results), ["hit"]);
+    for (id, project, path, text) in [
+        ("hit", "%project", "/src/a_b.rs", "authentication"),
+        ("no-text", "%project", "/src/a_b.rs", "weather"),
+        ("exact", "/other", "a_b.rs", "authentication"),
+        ("wildcard", "/other", "/src/aXb.rs", "authentication"),
+        ("partial", "/other", "/src/data_b.rs", "authentication"),
+        ("backslash", "/other", r"/src/a\b.rs", "authentication"),
+        ("plain", "/other", "/src/ab.rs", "authentication"),
+        ("percent", "/other", "/src/a%b.rs", "authentication"),
+    ] {
+        insert_session(&conn, id, "claude", project, NOW_MS);
+        insert_message(&conn, id, "user", text);
+        seed_session_file(&conn, id, path);
+    }
+    for (project, file, expected) in [
+        (Some("%"), None, &["hit"][..]),
+        (None, Some("/src/a_b.rs"), &["hit"]),
+        (None, Some("a_b.rs"), &["exact", "hit"]),
+        (None, Some("A_B.RS"), &["hit"]),
+        (None, Some(r"a\b.rs"), &["backslash"]),
+        (None, Some("a%b.rs"), &["percent"]),
+    ] {
+        let opts = SearchOptions {
+            project: project.map(str::to_owned),
+            file: file.map(str::to_owned),
+            ..at_now()
+        };
+        let results = search(&conn, "authentication", &opts).unwrap();
+        let mut actual = ids(&results);
+        actual.sort_unstable();
+        assert_eq!(actual, expected, "project={project:?} file={file:?}");
+    }
 }
 
 #[test]

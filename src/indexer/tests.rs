@@ -14,6 +14,7 @@ use crate::embedder::{EmbedOptions, MockEmbedder, embed_pending, embed_pending_o
 use crate::index_observer::{recording, stable_lines};
 use crate::parser::LineDiagnostics;
 use crate::test_support::counts::scan_counts;
+use rusqlite::types::Type;
 use tempfile::TempDir;
 
 impl<'a> IndexOptions<'a> {
@@ -147,77 +148,63 @@ fn counts_of_an_index_and_chunk_pass(
 
 const MESSAGES_BY_SESSION: &str =
     "SELECT json_array(session_id, text) FROM messages ORDER BY session_id, rowid";
-const RANGE_MATCHES_ROWIDS: &str = "SELECT json_array(s.session_id, \
-     s.message_rowid_lo = min(m.rowid) AND s.message_rowid_hi = max(m.rowid)) FROM sessions s \
-     JOIN messages m ON m.session_id = s.session_id GROUP BY s.session_id ORDER BY s.session_id";
 
 #[test]
-fn a_changed_log_loses_only_its_own_messages_inside_the_rowid_range_its_session_stores() {
-    let (_db_dir, mut conn) = setup_test_db();
-    let log = OneLog::new("claude", "s.jsonl");
-    let other = log.file.with_file_name("t.jsonl");
-    let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    rewrite_with_mtime(&log.file, FRESHNESS_QUESTION, t0);
-    rewrite_with_mtime(
-        &other,
-        r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"other question"}}"#,
-        t0,
-    );
-    scan_and_chunk(&mut conn, &log.opts(), true);
-    conn.execute_batch(
-        "UPDATE sessions SET message_rowid_lo = (SELECT min(rowid) FROM messages),
-             message_rowid_hi = (SELECT max(rowid) FROM messages) WHERE session_id = 's'",
-    )
-    .unwrap();
+fn reindex_deletes_owned_messages_in_a_complete_range_or_all_if_incomplete() {
+    for (lo, hi, keep_outside) in [
+        (Some(0), Some(3), true),
+        (Some(0), None, false),
+        (None, Some(3), false),
+        (None, None, false),
+    ] {
+        let (_db, mut conn) = setup_test_db();
+        let log = OneLog::new("claude", "s.jsonl");
+        fs::write(&log.file, FRESHNESS_QUESTION).unwrap();
+        write_reuse_conversation(&log.claude.join("t.jsonl"), &[("user", "other question")]);
+        scan_and_chunk(&mut conn, &log.opts(), true);
+        conn.execute_batch(
+            "INSERT INTO messages(rowid, session_id, role, text) VALUES
+             (-1, 's', 'user', 'outside low'), (0, 's', 'user', 'lower bound'),
+             (3, 's', 'user', 'upper bound'), (4, 's', 'user', 'outside high')",
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE sessions SET message_rowid_lo = ?1, message_rowid_hi = ?2 WHERE session_id = 's'",
+            rusqlite::params![lo, hi],
+        )
+        .unwrap();
+        fs::write(&log.file, format!("{FRESHNESS_QUESTION}{FRESHNESS_ANSWER}")).unwrap();
+        assert_eq!(
+            index_from_dirs(&mut conn, &log.opts(), true)
+                .unwrap()
+                .indexed,
+            1
+        );
 
-    rewrite_with_mtime(
-        &log.file,
-        &format!("{FRESHNESS_QUESTION}{FRESHNESS_ANSWER}"),
-        t0 + Duration::from_secs(10),
-    );
-    assert_eq!(
-        index_from_dirs(&mut conn, &log.opts(), true)
-            .unwrap()
-            .indexed,
-        1
-    );
-
-    assert_eq!(
-        collect_strings(&conn, MESSAGES_BY_SESSION),
-        [
+        let mut expected = Vec::new();
+        if keep_outside {
+            expected.extend([r#"["s","outside low"]"#, r#"["s","outside high"]"#]);
+        }
+        expected.extend([
             r#"["s","original question"]"#,
             r#"["s","appended answer"]"#,
-            r#"["t","other question"]"#
-        ]
-    );
-    assert_eq!(
-        collect_strings(&conn, RANGE_MATCHES_ROWIDS),
-        [r#"["s",1]"#, r#"["t",1]"#]
-    );
-}
-
-#[test]
-fn a_changed_log_whose_session_row_has_no_rowid_range_still_loses_its_old_messages() {
-    let (_db_dir, mut conn) = setup_test_db();
-    let log = OneLog::new("claude", "s.jsonl");
-    let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    rewrite_with_mtime(&log.file, FRESHNESS_QUESTION, t0);
-    index_from_dirs(&mut conn, &log.opts(), true).unwrap();
-    conn.execute_batch("UPDATE sessions SET message_rowid_lo = NULL, message_rowid_hi = NULL")
-        .unwrap();
-
-    rewrite_with_mtime(
-        &log.file,
-        &format!("{FRESHNESS_QUESTION}{FRESHNESS_ANSWER}"),
-        t0 + Duration::from_secs(10),
-    );
-    index_from_dirs(&mut conn, &log.opts(), true).unwrap();
-
-    assert_eq!(
-        collect_strings(&conn, MESSAGES_BY_SESSION),
-        [r#"["s","original question"]"#, r#"["s","appended answer"]"#]
-    );
-    assert_eq!(collect_strings(&conn, RANGE_MATCHES_ROWIDS), [r#"["s",1]"#]);
+            r#"["t","other question"]"#,
+        ]);
+        assert_eq!(
+            collect_strings(&conn, MESSAGES_BY_SESSION),
+            expected,
+            "{lo:?}..{hi:?}"
+        );
+        let current_ranges = collect_strings(
+            &conn,
+            "SELECT json_array(s.session_id, s.message_rowid_lo = min(m.rowid)
+                                             AND s.message_rowid_hi = max(m.rowid))
+             FROM sessions s JOIN messages m ON m.session_id = s.session_id
+             WHERE m.text NOT IN ('outside low', 'outside high')
+             GROUP BY s.session_id ORDER BY s.session_id",
+        );
+        assert_eq!(current_ranges, [r#"["s",1]"#, r#"["t",1]"#]);
+    }
 }
 
 #[test]
@@ -1230,22 +1217,16 @@ fn unreadable_text_is_an_error_even_when_the_stored_role_would_be_skipped() {
         [],
     )
     .unwrap();
-    assert!(matches!(
-        index_chunks(&mut conn)
-            .err()
-            .as_ref()
-            .and_then(anyhow::Error::downcast_ref),
-        Some(rusqlite::Error::InvalidColumnType(3, ..))
-    ));
+    let rejected_blob_text = |error: Option<anyhow::Error>| {
+        matches!(
+            error.as_ref().and_then(anyhow::Error::downcast_ref),
+            Some(rusqlite::Error::InvalidColumnType(_, name, Type::Blob)) if name == "text"
+        )
+    };
+    assert!(rejected_blob_text(index_chunks(&mut conn).err()));
     assert!(collect_strings(&conn, "SELECT content FROM qa_chunks").is_empty());
     seed_legacy_chunk(&conn, 1, "question");
-    assert!(matches!(
-        backfill_rowid_ranges(&mut conn)
-            .err()
-            .as_ref()
-            .and_then(anyhow::Error::downcast_ref),
-        Some(rusqlite::Error::InvalidColumnType(2, ..))
-    ));
+    assert!(rejected_blob_text(backfill_rowid_ranges(&mut conn).err()));
     assert_eq!(
         query_i64(&conn, "SELECT src_rowid_lo IS NULL FROM qa_chunks"),
         1

@@ -6,56 +6,24 @@ use super::*;
 use crate::parser::tests::{parse_checked_session, turns, write_test_jsonl as write_jsonl};
 
 #[test]
-fn string_content_becomes_a_message() {
-    let tmp = write_jsonl(&[
-        r#"{"type":"user","cwd":"/home/me/proj","message":{"role":"user","content":"hello world"},"timestamp":"2026-03-01T00:00:00Z"}"#,
-    ]);
-
-    assert_eq!(
-        turns(&parse_checked_session(tmp.path(), Source::Claude)),
-        [(Role::User, "hello world")]
-    );
-}
-
-#[test]
-fn only_the_text_blocks_of_an_answer_become_message_text() {
-    let tmp = write_jsonl(&[
-        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"answer"},{"type":"tool_use","id":"t1","name":"Bash","input":{}},{"type":"thinking","thinking":"hmm"}]},"timestamp":"2026-03-01T00:00:00Z"}"#,
-    ]);
-
-    assert_eq!(
-        turns(&parse_checked_session(tmp.path(), Source::Claude)),
-        [(Role::Assistant, "answer")]
-    );
-}
-
-#[test]
-fn records_that_are_not_turns_and_meta_turns_are_skipped() {
+fn a_session_keeps_nonmeta_turns_and_the_first_visible_header() {
     let tmp = write_jsonl(&[
         r#"{"type":"file-history-snapshot","messageId":"abc","snapshot":{}}"#,
         r#"{"type":"progress","data":{"type":"hook_progress"}}"#,
-        r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"<local-command-caveat>Caveat: ...</local-command-caveat>"},"timestamp":"2026-03-01T00:00:00Z"}"#,
-        r#"{"type":"user","message":{"role":"user","content":"real message"},"timestamp":"2026-03-01T00:00:00Z"}"#,
+        r#"{"type":"user","isMeta":true,"cwd":"/ignore","slug":"ignored","timestamp":"2020-01-01T00:00:00Z","message":{"role":"user","content":"private meta"}}"#,
+        r#"{"type":"assistant","timestamp":"2026-03-02T00:00:00Z","message":{"role":"assistant","content":[{"type":"text","text":"answer"},{"type":"tool_use","id":"t1","name":"Bash","input":{}},{"type":"thinking","thinking":"hmm"}]}}"#,
+        r#"{"type":"user","cwd":"/home/me/project","slug":"my-session","timestamp":"2026-03-01T12:00:00Z","message":{"role":"user","content":"hello world"}}"#,
+        r#"{"type":"progress","cwd":"/later","slug":"later"}"#,
     ]);
-
+    let parsed = parse_checked_session(tmp.path(), Source::Claude);
     assert_eq!(
-        turns(&parse_checked_session(tmp.path(), Source::Claude)),
-        [(Role::User, "real message")]
+        turns(&parsed),
+        [(Role::Assistant, "answer"), (Role::User, "hello world")]
     );
-}
-
-#[test]
-fn session_metadata_comes_from_the_records() {
-    let tmp = write_jsonl(&[
-        r#"{"type":"user","cwd":"/home/me/project","slug":"my-session","message":{"role":"user","content":"hello"},"timestamp":"2026-03-01T12:00:00Z"}"#,
-    ]);
-
-    let metadata = parse_checked_session(tmp.path(), Source::Claude).metadata;
-
-    assert_eq!(metadata.source, Source::Claude);
-    assert_eq!(metadata.project, "/home/me/project");
-    assert_eq!(metadata.slug, "my-session");
-    assert_eq!(metadata.timestamp, Some(1_772_366_400_000));
+    assert_eq!(parsed.metadata.source, Source::Claude);
+    assert_eq!(parsed.metadata.project, "/home/me/project");
+    assert_eq!(parsed.metadata.slug, "my-session");
+    assert_eq!(parsed.metadata.timestamp, Some(1_772_366_400_000));
 }
 
 #[test]
@@ -116,123 +84,107 @@ fn files_touched_by_tools_are_listed_once_in_first_seen_order() {
 }
 
 #[test]
-fn claude_sidechains_and_subagent_layouts_require_exact_flags_and_paths() {
-    let parent = "01234567-89ab-cdef-0123-456789abcdef";
-    for (relative, entry, expected) in [
+fn only_turns_check_identity_and_only_nonmeta_turns_contribute_sidechain_evidence() {
+    let path = Path::new("session.jsonl");
+    for (entry, expected) in [
         (
-            "session.jsonl",
-            json!({"type": "user", "isSidechain": true, "message": {"content": "help"}}),
-            true,
+            json!({"type":"user","isSidechain":true,"message":{"content":"help"}}),
+            (true, true, false),
         ),
         (
-            "session.jsonl",
-            json!({"type": "assistant", "isSidechain": true, "message": {"content": []}}),
-            true,
+            json!({"type":"assistant","isSidechain":true,"message":{"content":[]}}),
+            (true, true, false),
         ),
         (
-            &format!("{parent}/subagents/agent-a.jsonl"),
-            json!({"type": "user", "sessionId": parent, "message": {"content": "help"}}),
-            true,
+            json!({"type":"user","isSidechain":"true","message":{"content":"help"}}),
+            (true, false, false),
         ),
         (
-            "session.jsonl",
-            json!({"type": "user", "isSidechain": "true", "message": {"content": "help"}}),
-            false,
+            json!({"type":"summary","isSidechain":true}),
+            (false, false, false),
         ),
         (
-            "session.jsonl",
-            json!({"type": "summary", "isSidechain": true}),
-            false,
+            json!({"type":"user","agentId":"agent-a","message":{"content":"Explain {\"isSidechain\":true}"}}),
+            (true, false, false),
         ),
         (
-            "session.jsonl",
-            json!({"type": "user", "agentId": "agent-a", "message": {"content": "Explain {\"isSidechain\":true}"}}),
-            false,
+            json!({"role":"user","sessionId":"unrelated","isSidechain":true,"content":"human question"}),
+            (false, false, false),
         ),
         (
-            "session.jsonl",
-            json!({"role": "user", "sessionId": "unrelated", "isSidechain": true, "content": "human question"}),
-            false,
+            json!({"type":"user","isMeta":true,"sessionId":"session","isSidechain":true}),
+            (false, false, false),
         ),
         (
-            &format!("{parent}/subagents/agent-a.jsonl"),
-            json!({"type": "user", "sessionId": "other", "message": {"content": "help"}}),
-            false,
-        ),
-        ("subagents/agent-a.jsonl", json!({"type": "user"}), false),
-        (
-            "project/subagents/agent-a.jsonl",
-            json!({"type": "user"}),
-            false,
-        ),
-        ("agent-a.jsonl", json!({"type": "user"}), false),
-        (
-            &format!("{parent}/subagents/session.jsonl"),
-            json!({"type": "user"}),
-            false,
-        ),
-        (
-            &format!("{parent}/subagents/agent-.jsonl"),
-            json!({"type": "user"}),
-            false,
+            json!({"type":"user","isMeta":true,"sessionId":"other","isSidechain":true}),
+            (false, false, true),
         ),
     ] {
-        let path = Path::new(relative);
-        let id = session_id_from_path(path).unwrap();
-        let mut log = ClaudeOrigin::new(path, &id);
+        let mut log = ClaudeOrigin::new(path, "session");
         log.observe(&entry);
-        assert_eq!(log.origin.automated(), expected, "{relative}: {entry}");
+        let origin = log.origin;
+        assert_eq!(
+            (
+                origin.has_records,
+                origin.automated(),
+                origin.identity_conflict
+            ),
+            expected,
+            "{entry}"
+        );
     }
 }
 
-const AGENT_TURN: &str = r#"{"type":"user","sessionId":"11111111-1111-4111-8111-111111111111","agentId":"example","isSidechain":true,"message":{"content":"Review this sample module."}}"#;
-const AGENT_ANSWER: &str = r#"{"sessionId":"11111111-1111-4111-8111-111111111111","agentId":"example","isSidechain":true,"type":"assistant","message":{"content":"The sample looks correct."}}"#;
-
 #[test]
-fn an_agent_log_is_automated_only_under_its_parent_subagents_directory() {
+fn an_agent_log_requires_the_subagents_layout_and_accepts_only_its_own_or_its_parent_id() {
     let root = tempfile::tempdir().unwrap();
-    let alone = root.path().join("agent-example.jsonl");
-    let nested = root
-        .path()
-        .join("11111111-1111-4111-8111-111111111111/subagents/agent-example.jsonl");
-    fs::create_dir_all(nested.parent().unwrap()).unwrap();
-    fs::write(&alone, AGENT_TURN).unwrap();
-    fs::write(&nested, format!("{AGENT_TURN}\n{AGENT_ANSWER}\n")).unwrap();
-
-    let alone = parse_checked_session(&alone, Source::Claude);
-    let nested = parse_checked_session(&nested, Source::Claude);
-
-    assert_eq!(
-        (alone.origin.automated(), alone.origin.identity_conflict),
-        (false, true)
-    );
-    assert_eq!(alone.metadata.session_id, "agent-example");
-    assert_eq!(alone.messages.len(), 1);
-    assert_eq!(
-        (nested.origin.automated(), nested.origin.identity_conflict),
-        (true, false)
-    );
-    assert_eq!(nested.metadata.session_id, "agent-example");
-    assert_eq!(nested.messages.len(), 2);
-}
-
-#[test]
-fn an_agent_record_in_a_file_that_is_not_its_own_subagents_log_is_not_automated() {
-    let root = tempfile::tempdir().unwrap();
-    let valid = json!({"type":"user","sessionId":"11111111-1111-4111-8111-111111111111","agentId":"example","isSidechain":true,"message":{"content":"Review this sample module."}});
-    for relative in [
-        "agent-other.jsonl",
-        "agent-.jsonl",
-        "session.jsonl",
-        "agent-example.txt",
-        "22222222-2222-4222-8222-222222222222/subagents/agent-example.jsonl",
+    let parent = "11111111-1111-4111-8111-111111111111";
+    let turn = json!({"type":"user","sessionId":parent,"agentId":"example","isSidechain":true,"message":{"content":"Review this sample module."}}).to_string();
+    let answer = json!({"type":"assistant","sessionId":parent,"agentId":"example","isSidechain":true,"message":{"content":"The sample looks correct."}});
+    let both = format!("{turn}\n{answer}\n");
+    for (relative, subagent, parent_matches) in [
+        (
+            &format!("{parent}/subagents/agent-example.jsonl")[..],
+            true,
+            true,
+        ),
+        (
+            "22222222-2222-4222-8222-222222222222/subagents/agent-example.jsonl",
+            true,
+            false,
+        ),
+        ("subagents/agent-a.jsonl", false, false),
+        ("project/subagents/agent-a.jsonl", false, false),
+        (&format!("{parent}/subagents/session.jsonl"), false, false),
+        (&format!("{parent}/subagents/agent-.jsonl"), false, false),
+        (
+            &format!("{parent}/subagents/agent-example.txt"),
+            false,
+            false,
+        ),
+        ("agent-example.jsonl", false, false),
+        ("agent-other.jsonl", false, false),
+        ("agent-.jsonl", false, false),
+        ("session.jsonl", false, false),
+        ("agent-example.txt", false, false),
     ] {
         let path = root.path().join(relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, valid.to_string()).unwrap();
-        let parsed = parse_checked_session(&path, Source::Claude);
-        assert!(!parsed.origin.automated(), "{relative}");
-        assert!(parsed.origin.identity_conflict, "{relative}");
+        let id = path.file_stem().unwrap().to_str().unwrap();
+        let own_id = json!({"type":"user","sessionId":id}).to_string();
+        for (body, automated, conflict, turns) in [
+            (r#"{"type":"user"}"#, subagent, false, 0),
+            (&own_id, subagent, false, 0),
+            (&turn, parent_matches, !parent_matches, 1),
+            (&both, parent_matches, !parent_matches, 2),
+        ] {
+            fs::write(&path, body).unwrap();
+            let parsed = parse_checked_session(&path, Source::Claude);
+            assert_eq!(parsed.metadata.session_id, id, "{relative}");
+            assert_eq!(parsed.messages.len(), turns, "{relative}");
+            assert_eq!(parsed.origin.automated(), automated, "{relative}");
+            assert_eq!(parsed.origin.identity_conflict, conflict, "{relative}");
+        }
     }
 }
 

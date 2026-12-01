@@ -10,26 +10,19 @@ use super::{
 };
 
 fn subagent_parent(path: &Path) -> Option<&str> {
-    if path.extension()? != "jsonl"
-        || path
-            .file_stem()?
-            .to_str()?
-            .strip_prefix("agent-")?
-            .is_empty()
-    {
-        return None;
-    }
+    let agent = path.file_stem()?.to_str()?.strip_prefix("agent-")?;
     let dir = path.parent()?;
-    if dir.file_name()? != "subagents" {
-        return None;
-    }
     let parent = dir.parent()?.file_name()?.to_str()?;
-    is_uuid(parent).then_some(parent)
+    (path.extension()? == "jsonl"
+        && !agent.is_empty()
+        && dir.file_name()? == "subagents"
+        && is_uuid(parent))
+    .then_some(parent)
 }
 
-pub(super) struct ClaudeEntry {
-    role: Option<Role>,
-    is_meta: bool,
+pub(super) enum ClaudeEntry {
+    Header,
+    Turn(Role),
 }
 
 pub(super) struct ClaudeOrigin<'a> {
@@ -51,23 +44,24 @@ impl<'a> ClaudeOrigin<'a> {
         }
     }
 
-    pub(super) fn observe(&mut self, entry: &Value) -> ClaudeEntry {
-        let role = entry
-            .get("type")
-            .and_then(Value::as_str)
-            .and_then(Role::from_db);
-        let is_meta = entry.get("isMeta").and_then(Value::as_bool) == Some(true);
-        if role.is_some() {
-            if !is_meta {
-                self.origin.has_records = true;
-                self.origin.automation_observed |=
-                    entry.get("isSidechain").and_then(Value::as_bool) == Some(true);
-            }
-            if let Some(id) = entry.get("sessionId").and_then(Value::as_str) {
-                self.origin.identity_conflict |= id != self.session_id && Some(id) != self.parent;
-            }
+    pub(super) fn observe(&mut self, entry: &Value) -> Option<ClaudeEntry> {
+        let role = entry["type"].as_str().and_then(Role::from_db);
+        if role.is_some()
+            && let Some(id) = entry["sessionId"].as_str()
+        {
+            self.origin.identity_conflict |= id != self.session_id && Some(id) != self.parent;
         }
-        ClaudeEntry { role, is_meta }
+        if entry["isMeta"] == true {
+            return None;
+        }
+        Some(match role {
+            Some(role) => {
+                self.origin.has_records = true;
+                self.origin.automation_observed |= entry["isSidechain"] == true;
+                ClaudeEntry::Turn(role)
+            }
+            None => ClaudeEntry::Header,
+        })
     }
 }
 
@@ -83,10 +77,7 @@ pub fn parse_claude_session(path: &Path) -> Result<Option<ParseResult>> {
     let mut scanned_files = Vec::new();
 
     let (messages, diagnostics) = parse_jsonl_entries(path, |entry| {
-        let header = log.observe(entry);
-        if header.is_meta {
-            return None;
-        }
+        let record = log.observe(entry)?;
         if project.is_empty()
             && let Some(cwd) = entry.get("cwd").and_then(Value::as_str)
         {
@@ -100,7 +91,9 @@ pub fn parse_claude_session(path: &Path) -> Result<Option<ParseResult>> {
         if let Some(ts) = entry.get("timestamp").and_then(parse_iso_timestamp) {
             update_earliest(&mut earliest_ts, ts);
         }
-        let role = header.role?;
+        let ClaudeEntry::Turn(role) = record else {
+            return None;
+        };
         let content = entry
             .get("message")
             .and_then(|message| message.get("content"));
@@ -116,6 +109,7 @@ pub fn parse_claude_session(path: &Path) -> Result<Option<ParseResult>> {
         let text = extract_text(content);
         (!text.is_empty()).then_some(Message { role, text })
     })?;
+
     let origin = log.origin;
 
     if slug.is_empty() {
@@ -126,7 +120,7 @@ pub fn parse_claude_session(path: &Path) -> Result<Option<ParseResult>> {
         metadata: SessionData {
             session_id,
             source: Source::Claude,
-            file_path: path.to_string_lossy().to_string(),
+            file_path: path.to_string_lossy().into_owned(),
             project,
             slug,
             timestamp: earliest_ts,

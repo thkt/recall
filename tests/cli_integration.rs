@@ -1606,6 +1606,51 @@ fn assert_in_order(stderr: &str, first: &str, second: &str) {
 }
 
 #[test]
+fn index_logs_session_counts_for_chunk_creation_and_legacy_backfills() {
+    let dir = TempDir::new().unwrap();
+    let assistant = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"editing"},{"type":"tool_use","name":"Edit","input":{"file_path":"/proj/a.rs"}}]}}"#;
+    let claude = write_session(dir.path(), &format!("{SESSION_LINE}\n{assistant}"));
+    fs::copy(claude.join("s1.jsonl"), claude.join("s2.jsonl")).unwrap();
+    let index_logs = || {
+        let (code, _, stderr) = outcome(
+            recall(dir.path())
+                .arg("index")
+                .env("RECALL_CLAUDE_DIR", &claude)
+                .env("RUST_LOG", "recall::indexer=debug")
+                .env("NO_COLOR", "1"),
+        );
+        assert_eq!(code, Some(0), "{stderr}");
+        stderr
+            .lines()
+            .filter_map(|line| {
+                line.find("DEBUG recall::indexer")
+                    .map(|start| &line[start..])
+            })
+            .filter(|event| event.contains("Chunking complete") || event.contains("legacy"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let mut events = index_logs();
+    rusqlite::Connection::open(dir.path().join("recall.db"))
+        .unwrap()
+        .execute_batch(
+            "UPDATE sessions SET files_scanned = NULL;
+         DELETE FROM session_files;
+         UPDATE qa_chunks SET src_rowid_lo = NULL, src_rowid_hi = NULL;",
+        )
+        .unwrap();
+    events.extend(index_logs());
+    assert_eq!(
+        events,
+        [
+            "DEBUG recall::indexer::chunks: Chunking complete sessions=2 batches=1 scans=1 messages=4",
+            "DEBUG recall::indexer: linked legacy chunks to rowid ranges sessions=2",
+            "DEBUG recall::indexer: recorded scanned files for legacy sessions sessions=2",
+        ]
+    );
+}
+
+#[test]
 fn index_stderr_summarizes_new_and_unchanged_runs_in_order() {
     let dir = TempDir::new().unwrap();
     let claude_dir = write_session(dir.path(), SESSION_LINE);
