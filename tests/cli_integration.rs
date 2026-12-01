@@ -1,4 +1,6 @@
 use std::fs;
+#[cfg(unix)]
+use std::mem::DropGuard;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -266,13 +268,7 @@ fn indexing_over_an_old_embedding_table_with_rows_refuses_and_keeps_them() {
 }
 
 fn seed_indexed_session(dir: &Path) {
-    let claude_dir = dir.join("claude");
-    fs::create_dir_all(&claude_dir).unwrap();
-    fs::write(
-        claude_dir.join("s1.jsonl"),
-        r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"hello world recall"},"timestamp":"2026-03-01T00:00:00Z"}"#,
-    )
-    .unwrap();
+    let claude_dir = write_session(dir, SESSION_LINE);
     assert_eq!(
         exit_code(
             recall(dir)
@@ -366,36 +362,34 @@ macro_rules! model_not_installed {
 const MODEL_NOT_INSTALLED_STDERR: &str = concat!(model_not_installed!(), "\n");
 const MODEL_NOT_INSTALLED_INDEX_NOTE: &str = model_not_installed!();
 
-fn index_json_outcome_without_stage_timings(
+#[track_caller]
+fn assert_index_json_without_the_model(
     cmd: &mut Command,
-) -> (Option<i32>, serde_json::Value, String) {
-    let (code, mut envelope, stderr) = json_outcome(cmd);
+    counts: &[(&str, u64)],
+    diagnostics: &[serde_json::Value],
+    notes: &[String],
+) -> String {
+    let (code, mut envelope, stderr) = json_outcome(cmd.arg("--json"));
+    assert_eq!(code, Some(0), "{cmd:?}: {stderr}");
     let seconds = envelope["data"]["observations"]
         .as_object_mut()
-        .and_then(|observations| observations.remove("seconds"))
-        .unwrap_or_else(|| panic!("an index envelope carries its stage seconds: {envelope}"));
+        .unwrap()
+        .remove("seconds")
+        .unwrap();
     assert!(seconds["total"].is_number(), "{seconds}");
-    (code, envelope, stderr)
-}
-
-fn index_envelope_without_the_model(
-    counts: &[(&str, u64)],
-    parse_diagnostics: &serde_json::Value,
-    notes: &[String],
-) -> serde_json::Value {
     let notes = [&[MODEL_NOT_INSTALLED_INDEX_NOTE.to_owned()], notes].concat();
-    serde_json::json!({
-        "data": {
-            "embedded": 0,
-            "failed_count": 0,
-            "observations": {"counts": index_counts(counts)},
-            "parse_diagnostics": parse_diagnostics,
-            "preserved_embedded": 0,
-            "skipped_roots": [],
-        },
-        "degraded": true,
-        "notes": notes,
-    })
+    assert_eq!(
+        envelope,
+        serde_json::json!({
+            "data": {
+                "embedded": 0, "failed_count": 0, "observations": {"counts": index_counts(counts)},
+                "parse_diagnostics": diagnostics, "preserved_embedded": 0, "skipped_roots": [],
+            },
+            "degraded": true, "notes": notes,
+        }),
+        "{cmd:?}"
+    );
+    stderr
 }
 
 const MODEL_NOT_INSTALLED_NOTE: &str = "semantic search unavailable: embedding model not installed; run `recall model download` to enable semantic search";
@@ -553,16 +547,8 @@ fn search_of_an_index_without_sessions_says_to_run_recall_index_in_text_and_json
 fn index_json_without_sessions_reports_nothing_to_embed_the_missing_model_and_its_stage_lines() {
     let dir = TempDir::new().unwrap();
 
-    let (code, envelope, stderr) =
-        index_json_outcome_without_stage_timings(recall(dir.path()).args(["index", "--json"]));
-
-    assert_eq!(
-        (code, envelope),
-        (
-            Some(0),
-            index_envelope_without_the_model(&[], &serde_json::json!([]), &[])
-        )
-    );
+    let stderr =
+        assert_index_json_without_the_model(recall(dir.path()).arg("index"), &[], &[], &[]);
     let mut lines = stderr.lines();
     assert_eq!(
         lines.next(),
@@ -584,22 +570,13 @@ fn rebuild_json_reparses_an_unchanged_session_and_reports_it_unembedded() {
     let dir = TempDir::new().unwrap();
     seed_indexed_session(dir.path());
 
-    let (code, envelope, _) = index_json_outcome_without_stage_timings(
+    assert_index_json_without_the_model(
         recall(dir.path())
             .env("RECALL_CLAUDE_DIR", dir.path().join("claude"))
-            .args(["rebuild", "--json"]),
-    );
-
-    assert_eq!(
-        (code, envelope),
-        (
-            Some(0),
-            index_envelope_without_the_model(
-                ONE_SESSION_PARSED_AND_CHUNKED,
-                &serde_json::json!([]),
-                &[]
-            )
-        )
+            .arg("rebuild"),
+        ONE_SESSION_PARSED_AND_CHUNKED,
+        &[],
+        &[],
     );
 }
 
@@ -999,7 +976,6 @@ fn leave_uncheckpointed_wal(dir: &Path) {
 
 #[cfg(unix)]
 fn with_read_only(dir: &Path, check: impl FnOnce()) {
-    use std::mem::DropGuard;
     use std::os::unix::fs::PermissionsExt;
 
     fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
@@ -1255,23 +1231,29 @@ fn index_reports_parse_loss_on_json_and_human_surfaces_until_source_repair() {
             .args(args);
         cmd
     };
-    let skipped_lines = format!(
-        "{}: skipped 1 invalid JSON line(s) and 1 invalid UTF-8 line(s); repair the source file, then rerun `recall index` (use `recall rebuild` if size and mtime are unchanged)",
-        path.display()
-    );
-    let incomplete_tail = format!(
-        "{}: 1 incomplete final line(s), possibly still being written; wait for the next append, then rerun `recall index`; if the writer has stopped, repair the source file",
-        path.display()
-    );
-    let diagnostics = serde_json::json!([{
-        "file_path": path.to_str().unwrap(),
-        "incomplete_tail_lines": 1,
-        "invalid_json_lines": 1,
-        "invalid_utf8_lines": 1,
-        "read_error": false,
-        "source": "claude",
-    }]);
-    let notes = [skipped_lines.clone(), incomplete_tail.clone()];
+    let path_label = path.display();
+    let notes = [
+        format!(
+            "{path_label}: skipped 1 invalid JSON line(s) and 1 invalid UTF-8 line(s); repair the source file, then rerun `recall index` (use `recall rebuild` if size and mtime are unchanged)"
+        ),
+        format!(
+            "{path_label}: 1 incomplete final line(s), possibly still being written; wait for the next append, then rerun `recall index`; if the writer has stopped, repair the source file"
+        ),
+    ];
+    let diagnostics = [serde_json::json!({
+        "file_path": path, "incomplete_tail_lines": 1, "invalid_json_lines": 1,
+        "invalid_utf8_lines": 1, "read_error": false, "source": "claude",
+    })];
+    let check_warnings = |stderr: &str| {
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|l| l.starts_with("warning: "))
+                .collect::<Vec<_>>(),
+            notes.each_ref().map(|note| format!("warning: {note}"))
+        );
+        assert!(!stderr.contains("secret-"), "{stderr}");
+    };
     let parsed_with_the_excluded_codex_log_read_as_empty = [
         ONE_SESSION_PARSED_AND_CHUNKED,
         &[("files_discovered", 2), ("files_empty", 1)],
@@ -1288,12 +1270,13 @@ fn index_reports_parse_loss_on_json_and_human_surfaces_until_source_repair() {
     ];
 
     let first_text = index_stderr(&dir.path().join("text-run"), &claude);
+    check_warnings(&first_text);
     assert_in_order(
         &first_text,
         "\nindex: legacy_backfill: committed",
-        &skipped_lines,
+        &notes[0],
     );
-    assert_in_order(&first_text, &skipped_lines, "\nCreated 1 chunks\n");
+    assert_in_order(&first_text, &notes[1], "\nCreated 1 chunks\n");
 
     for (command, counts) in [
         (
@@ -1306,15 +1289,12 @@ fn index_reports_parse_loss_on_json_and_human_surfaces_until_source_repair() {
             parsed_with_the_excluded_codex_log_read_as_empty.as_slice(),
         ),
     ] {
-        let (code, report, stderr) =
-            index_json_outcome_without_stage_timings(&mut run(&[command, "--json"]));
-        assert_eq!(code, Some(0), "{command}: {stderr}");
-        assert_eq!(
-            report,
-            index_envelope_without_the_model(counts, &diagnostics, &notes),
-            "{command}"
-        );
-        assert!(!stderr.contains("secret-"), "{command}: {stderr}");
+        check_warnings(&assert_index_json_without_the_model(
+            &mut run(&[command]),
+            counts,
+            &diagnostics,
+            &notes,
+        ));
     }
     let (code, stdout, stderr) = outcome(&mut run(&["index"]));
     assert_eq!((code, stdout), (Some(0), String::new()));
@@ -1322,15 +1302,7 @@ fn index_reports_parse_loss_on_json_and_human_surfaces_until_source_repair() {
         stderr.contains("\n1 sessions stored; 1 file(s) with unresolved parsing diagnostics\n"),
         "{stderr}"
     );
-    assert!(
-        stderr.contains(&format!("\nwarning: {skipped_lines}\n")),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!("\nwarning: {incomplete_tail}\n")),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("secret-"), "{stderr}");
+    check_warnings(&stderr);
 
     fs::write(
         &path,
@@ -1341,30 +1313,26 @@ fn index_reports_parse_loss_on_json_and_human_surfaces_until_source_repair() {
         .concat(),
     )
     .unwrap();
-    let (code, repaired, _) =
-        index_json_outcome_without_stage_timings(&mut run(&["index", "--json"]));
-
-    assert_eq!(
-        (code, repaired),
-        (
-            Some(0),
-            index_envelope_without_the_model(
-                &[
-                    ("chunks_pending_snapshot", 1),
-                    ("chunks_reconciled_created_committed", 1),
-                    ("chunks_remaining_snapshot", 1),
-                    ("chunks_removed_committed", 1),
-                    ("chunks_unattempted", 1),
-                    ("files_discovered", 2),
-                    ("files_empty", 1),
-                    ("files_updated", 1),
-                    ("files_updated_committed", 1),
-                    ("sessions_stored", 1),
-                ],
-                &serde_json::json!([]),
-                &[]
-            )
-        )
+    let repaired = assert_index_json_without_the_model(
+        &mut run(&["index"]),
+        &[
+            ("chunks_pending_snapshot", 1),
+            ("chunks_reconciled_created_committed", 1),
+            ("chunks_remaining_snapshot", 1),
+            ("chunks_removed_committed", 1),
+            ("chunks_unattempted", 1),
+            ("files_discovered", 2),
+            ("files_empty", 1),
+            ("files_updated", 1),
+            ("files_updated_committed", 1),
+            ("sessions_stored", 1),
+        ],
+        &[],
+        &[],
+    );
+    assert!(
+        !repaired.contains("warning: ") && !repaired.contains("secret-"),
+        "{repaired}"
     );
     assert_json(
         &mut run(&["show", "partial", "--json"]),
@@ -1390,61 +1358,54 @@ fn index_reports_parse_loss_on_json_and_human_surfaces_until_source_repair() {
 #[cfg(unix)]
 #[test]
 fn index_reports_real_file_read_failure_then_recovers() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::{os::unix::fs::PermissionsExt, slice};
 
     let dir = TempDir::new().unwrap();
-    let claude = dir.path().join("claude");
-    fs::create_dir(&claude).unwrap();
-    let path = claude.join("unreadable.jsonl");
-    fs::write(
-        &path,
-        "{\"type\":\"user\",\"message\":{\"content\":\"readable-again\"}}\n",
-    )
-    .unwrap();
-    let run = || {
+    let claude = write_session(dir.path(), SESSION_LINE);
+    let path = claude.join("s1.jsonl");
+    let run = |verb: &str| {
         let mut cmd = recall(dir.path());
-        cmd.env("RECALL_CLAUDE_DIR", &claude)
-            .args(["index", "--json"]);
+        cmd.env("RECALL_CLAUDE_DIR", &claude).arg(verb);
         cmd
     };
-
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
-    let (code, unreadable, _) = index_json_outcome_without_stage_timings(&mut run());
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    let (recovered_code, recovered, _) = index_json_outcome_without_stage_timings(&mut run());
-
-    assert_eq!(
-        (code, unreadable),
-        (
-            Some(0),
-            index_envelope_without_the_model(
-                &[("files_discovered", 1), ("files_failed", 1)],
-                &serde_json::json!([{
-                    "file_path": path.to_str().unwrap(),
-                    "incomplete_tail_lines": 0,
-                    "invalid_json_lines": 0,
-                    "invalid_utf8_lines": 0,
-                    "read_error": true,
-                    "source": "claude",
-                }]),
-                &[format!(
-                    "{}: 1 file could not be read; check file access and UTF-8 path encoding, then rerun `recall index`; existing indexed data was retained",
-                    path.display()
-                )]
-            )
-        )
+    let deny_read = || {
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        let restore = DropGuard::new(&path, |p| fs::set_permissions(p, permissions).unwrap());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        restore
+    };
+    let restore = deny_read();
+    let note = format!(
+        "{}: 1 file could not be read; check file access and UTF-8 path encoding, then rerun `recall index`; existing indexed data was retained",
+        path.display()
+    );
+    let report = assert_index_json_without_the_model(
+        &mut run("index"),
+        &[("files_discovered", 1), ("files_failed", 1)],
+        &[
+            serde_json::json!({"file_path": path, "incomplete_tail_lines": 0, "invalid_json_lines": 0,
+            "invalid_utf8_lines": 0, "read_error": true, "source": "claude"}),
+        ],
+        slice::from_ref(&note),
     );
     assert_eq!(
-        (recovered_code, recovered),
-        (
-            Some(0),
-            index_envelope_without_the_model(
-                ONE_SESSION_PARSED_AND_CHUNKED,
-                &serde_json::json!([]),
-                &[]
-            )
-        )
+        report
+            .lines()
+            .filter(|l| l.starts_with("warning: "))
+            .collect::<Vec<_>>(),
+        [format!("warning: {note}")]
     );
+    drop(restore);
+    assert_index_json_without_the_model(
+        &mut run("index"),
+        ONE_SESSION_PARSED_AND_CHUNKED,
+        &[],
+        &[],
+    );
+
+    let _restore = deny_read();
+    assert_eq!(exit_code(&mut run("rebuild")), 0);
+    assert_text(recall(dir.path()).args(["show", "s1"]), 0, SHOW_S1, "");
 }
 
 const SESSION_LINE: &str = r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"hello world recall"},"timestamp":"2026-03-01T00:00:00Z"}"#;

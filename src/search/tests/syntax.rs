@@ -195,25 +195,6 @@ fn syntax_errors_from_the_parser_and_sqlite_abort_hybrid_search() {
     }
 }
 
-#[test]
-fn a_match_whose_session_id_is_an_integer_is_an_unreadable_row_instead_of_a_failed_search() {
-    let (_dir, conn) = db_with_messages(&[]);
-    conn.execute(
-        "INSERT INTO messages (session_id, role, text) VALUES (42, 'user', 'alpha notes')",
-        [],
-    )
-    .unwrap();
-    let opts = SearchOptions {
-        include_automated: true,
-        ..Default::default()
-    };
-
-    let outcome = search_with_embedder(&conn, "alpha", &opts, None).unwrap();
-
-    assert_eq!(outcome.results.len(), 0);
-    assert!(outcome.results_incomplete);
-}
-
 fn hybrid_matched_sessions(conn: &Connection, query: &str) -> Vec<String> {
     let embedder = MockEmbedder::new();
     let opts = at_now();

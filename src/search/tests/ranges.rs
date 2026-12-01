@@ -337,101 +337,52 @@ fn a_search_reads_the_ranges_and_every_match_from_the_index_as_it_was_when_it_be
     assert_eq!(after, 1, "the write the embedder made is committed");
 }
 
-const NOT_UTF8_TEXT_SESSION_IDS: [&str; 4] = ["42", "4.5", "x'0102'", "CAST(x'ff' AS TEXT)"];
-
-fn add_message_with_stored_session_id(conn: &Connection, literal: &str, text: &str) {
-    conn.execute(
-        &format!("INSERT INTO messages (session_id, role, text) VALUES ({literal}, 'user', ?1)"),
-        [text],
-    )
-    .unwrap();
-}
-
-fn seed_automated_and_valid(conn: &Connection) {
-    insert_session(conn, "valid", "claude", "/proj", NOW_MS);
-    insert_message(conn, "valid", "user", "authentication notes");
-    insert_session(conn, "automated", "claude", "/proj", NOW_MS);
-    insert_message(conn, "automated", "user", "authentication automated run");
-    set_session_type(conn, "automated", "automated");
-}
-
 #[test]
-fn a_match_whose_session_id_is_not_utf8_text_marks_the_results_incomplete_with_or_without_the_automated_filter()
- {
-    for literal in NOT_UTF8_TEXT_SESSION_IDS {
+fn malformed_message_owners_skip_positive_hits_and_leave_vector_only_not_results_intact() {
+    for literal in ["42", "4.5", "x'0102'", "CAST(x'ff' AS TEXT)"] {
         let (_dir, conn) = setup_test_db();
-        seed_automated_and_valid(&conn);
-        add_message_with_stored_session_id(&conn, literal, "authentication stray");
+        conn.execute_batch(&format!(
+            "INSERT INTO messages (session_id, role, text) VALUES ({literal}, 'user', 'authentication beta stray')"
+        )).unwrap();
         let included = SearchOptions {
             include_automated: true,
             ..at_now()
         };
-        let observe = |conn: &Connection| {
-            (
-                run(conn, "authentication", &at_now(), false),
-                run(conn, "authentication", &included, false),
-                count_excluded_automated(conn, Some("authentication"), &at_now())
-                    .map_err(|e| e.to_string()),
-            )
-        };
-
-        let without_ranges = observe(&conn);
-        record_message_ranges(&conn);
-        let with_ranges = observe(&conn);
-
-        assert_eq!(sorted_ids(&without_ranges.0), ["valid"], "{literal}");
-        assert!(without_ranges.0.2, "{literal} under the default filters");
+        let only_bad = (Vec::new(), false, true);
         assert_eq!(
-            sorted_ids(&without_ranges.1),
-            ["automated", "valid"],
+            search_with_embedder(&conn, "stray", &included, None)
+                .map(seen)
+                .map_err(|e| e.to_string()),
+            Ok(only_bad.clone()),
             "{literal}"
         );
-        assert!(without_ranges.1.2, "{literal} with --include-automated");
-        assert_eq!(
-            without_ranges.2,
-            Ok(1),
-            "the automated count leaves out the {literal} row"
-        );
-        assert_eq!(with_ranges, without_ranges, "{literal}");
-    }
-}
 
-#[test]
-fn a_search_whose_only_match_has_a_session_id_that_is_not_utf8_text_succeeds_and_marks_the_results_incomplete()
- {
-    for literal in NOT_UTF8_TEXT_SESSION_IDS {
-        let (_dir, conn) = setup_test_db();
-        insert_session(&conn, "valid", "claude", "/proj", NOW_MS);
-        insert_message(&conn, "valid", "user", "unrelated notes");
-        add_message_with_stored_session_id(&conn, literal, "authentication stray");
-
-        let outcome = search_with_embedder(&conn, "authentication", &at_now(), None);
-
-        assert_eq!(
-            outcome.map(seen).map_err(|e| e.to_string()),
-            Ok((Vec::new(), false, true)),
-            "{literal}"
-        );
-    }
-}
-
-#[test]
-fn a_not_operand_matching_a_row_whose_session_id_is_not_utf8_text_keeps_the_vector_only_session() {
-    for literal in NOT_UTF8_TEXT_SESSION_IDS {
-        let (_dir, conn) = setup_test_db();
-        insert_session(&conn, "text-hit", "claude", "/proj", NOW_MS);
-        insert_message(&conn, "text-hit", "user", "alpha notes");
-        insert_session(&conn, "vector", "claude", "/proj", NOW_MS);
-        insert_message(&conn, "vector", "user", "weather topic");
+        insert_user_session(&conn, "valid", NOW_MS, "authentication alpha");
+        insert_user_session(&conn, "automated", NOW_MS, "authentication automated run");
+        set_session_type(&conn, "automated", "automated");
+        insert_user_session(&conn, "vector", NOW_MS, "weather topic");
         insert_chunk(&conn, 1, "vector", "alpha");
-        add_message_with_stored_session_id(&conn, literal, "beta stray");
-
-        let seen = run(&conn, "alpha NOT beta", &at_now(), true);
-
-        assert_eq!(sorted_ids(&seen), ["text-hit", "vector"], "{literal}");
-        assert!(
-            !seen.1,
-            "the NOT filter on {literal} must not degrade the search"
-        );
+        let observe = || {
+            let filtered = run(&conn, "authentication", &at_now(), false);
+            let all = run(&conn, "authentication", &included, false);
+            assert_eq!(sorted_ids(&filtered), ["valid"], "{literal}");
+            assert_eq!(sorted_ids(&all), ["automated", "valid"], "{literal}");
+            assert!(filtered.2 && all.2, "{literal}");
+            assert_eq!(run(&conn, "stray", &at_now(), false), only_bad, "{literal}");
+            assert_eq!(
+                count_excluded_automated(&conn, Some("authentication"), &at_now()).unwrap(),
+                1
+            );
+            let negated = run(&conn, "alpha NOT beta", &at_now(), true);
+            assert_eq!(sorted_ids(&negated), ["valid", "vector"], "{literal}");
+            assert!(
+                !negated.1,
+                "a malformed NOT owner must not degrade vector search"
+            );
+            (filtered, all, negated)
+        };
+        let legacy = observe();
+        record_message_ranges(&conn);
+        assert_eq!(observe(), legacy, "{literal}");
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use anyhow::Result;
 use rusqlite::Connection;
@@ -71,32 +71,26 @@ pub(super) struct RangeOwners {
 
 impl RangeOwners {
     fn from_ranges(ranges: Vec<(String, i64, i64)>) -> Self {
-        let mut events: Vec<(i128, bool, usize)> = Vec::new();
+        let mut events = Vec::new();
         let mut session_ids = Vec::with_capacity(ranges.len());
         for (i, (session_id, lo, hi)) in ranges.into_iter().enumerate() {
             session_ids.push(session_id);
             if lo <= hi {
-                events.push((i128::from(lo), true, i));
-                events.push((i128::from(hi) + 1, false, i));
+                events.push((i128::from(lo), 1_isize, i));
+                events.push((i128::from(hi) + 1, -1, i));
             }
         }
         events.sort_unstable_by_key(|&(at, _, _)| at);
         let mut segments = Vec::new();
-        let mut open = BTreeSet::new();
+        let mut active = 0;
+        let mut owner_xor = 0;
         for boundary in events.chunk_by(|a, b| a.0 == b.0) {
-            for &(_, opens, i) in boundary {
-                if opens {
-                    open.insert(i);
-                } else {
-                    open.remove(&i);
-                }
+            for &(_, delta, index) in boundary {
+                active += delta;
+                // Each index toggles on entry and exit. When one remains, its XOR is the index.
+                owner_xor ^= index;
             }
-            let owner = if open.len() == 1 {
-                open.first().copied()
-            } else {
-                None
-            };
-            segments.push((boundary[0].0, owner));
+            segments.push((boundary[0].0, (active == 1).then_some(owner_xor)));
         }
         Self {
             segments,

@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::Args;
 use rusqlite::Connection;
+use serde_json::{Value, json};
 
 use crate::commands::{
     open_or_create_db, resolve_db_path, search_degraded_note,
@@ -16,7 +17,7 @@ use crate::embedding::Embed;
 use crate::envelope::{CommandOutput, Note};
 use crate::model::{self, DegradedReason, ModelHost, degrade_with_warn};
 use crate::runtime::{done, home_dir, info as cli_info, warning};
-use crate::{embedder, index_observer, indexer};
+use crate::{ansi, embedder, index_observer, indexer};
 
 #[derive(Debug, Args)]
 pub(crate) struct EmbedFlags {
@@ -69,12 +70,63 @@ pub(crate) fn index_embedder(host: &ModelHost<'_>) -> Result<Arc<dyn Embed>, Deg
     try_load_embedder_cached_with_reporter(|| host.load_probing(), |_: &str| {})
 }
 
+#[derive(Default)]
+struct IndexWarnings {
+    rows: Vec<Value>,
+    notes: Vec<Note>,
+}
+
+impl IndexWarnings {
+    fn warn(&mut self, text: String) {
+        warning(&text);
+        self.notes.push(Note::shown(text));
+    }
+}
+
+fn report_parse_diagnostics(diagnostics: &[indexer::FileParseDiagnostics]) -> IndexWarnings {
+    let mut report = IndexWarnings::default();
+    for diagnostic in diagnostics {
+        let lines = diagnostic.lines;
+        let path: String = ansi::strip_control_chars(&diagnostic.file_path.to_string_lossy())
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(240)
+            .collect();
+        if lines.invalid_json_lines + lines.invalid_utf8_lines > 0 {
+            report.warn(format!(
+                "{path}: skipped {} invalid JSON line(s) and {} invalid UTF-8 line(s); repair the source file, then rerun `recall index` (use `recall rebuild` if size and mtime are unchanged)",
+                lines.invalid_json_lines, lines.invalid_utf8_lines,
+            ));
+        }
+        if lines.incomplete_tail_lines > 0 {
+            report.warn(format!(
+                "{path}: {} incomplete final line(s), possibly still being written; wait for the next append, then rerun `recall index`; if the writer has stopped, repair the source file",
+                lines.incomplete_tail_lines,
+            ));
+        }
+        if diagnostic.read_error {
+            report.warn(format!(
+                "{path}: 1 file could not be read; check file access and UTF-8 path encoding, then rerun `recall index`; existing indexed data was retained",
+            ));
+        }
+        report.rows.push(json!({
+            "file_path": path,
+            "source": diagnostic.source.as_str(),
+            "invalid_json_lines": lines.invalid_json_lines,
+            "invalid_utf8_lines": lines.invalid_utf8_lines,
+            "incomplete_tail_lines": lines.incomplete_tail_lines,
+            "read_error": diagnostic.read_error,
+        }));
+    }
+    report
+}
+
 fn index_output(
     embed: Result<embedder::EmbedResult, DegradedReason>,
-    skipped_roots: &[indexer::SkippedRoot],
+    skipped_roots: IndexWarnings,
     preserved_embedded: usize,
-    diagnostics: &[indexer::FileParseDiagnostics],
-    observations: serde_json::Value,
+    diagnostics: IndexWarnings,
+    observations: Value,
 ) -> CommandOutput {
     let mut notes = Vec::new();
     let (embedded, failed_count) = match embed {
@@ -95,7 +147,7 @@ fn index_output(
             (result.embedded, result.failed_count)
         }
     };
-    notes.extend(skipped_roots.iter().map(|root| Note::shown(root.note())));
+    notes.extend(skipped_roots.notes);
     if preserved_embedded > 0 {
         let note = format!(
             "preserved embeddings for {preserved_embedded} session(s) the model could not rebuild this run — semantic search for them stays intact; re-run `recall index` once the model can embed again to refresh any that changed"
@@ -103,43 +155,15 @@ fn index_output(
         cli_info(&note);
         notes.push(Note::shown(note));
     }
-    notes.extend(
-        diagnostics
-            .iter()
-            .flat_map(indexer::FileParseDiagnostics::notes)
-            .map(Note::shown),
-    );
+    notes.extend(diagnostics.notes);
     let degraded = !notes.is_empty();
-    let skipped_roots: Vec<_> = skipped_roots
-        .iter()
-        .map(|s| {
-            serde_json::json!({
-                "source": s.source.as_str(),
-                "preserved_sessions": s.preserved_sessions,
-                "reason": s.reason.as_str(),
-            })
-        })
-        .collect();
-    let parse_diagnostics: Vec<_> = diagnostics
-        .iter()
-        .map(|diagnostic| {
-            serde_json::json!({
-                "file_path": diagnostic.display_path(),
-                "source": diagnostic.source.as_str(),
-                "invalid_json_lines": diagnostic.lines.invalid_json_lines,
-                "invalid_utf8_lines": diagnostic.lines.invalid_utf8_lines,
-                "incomplete_tail_lines": diagnostic.lines.incomplete_tail_lines,
-                "read_error": diagnostic.read_error,
-            })
-        })
-        .collect();
-    let mut data = serde_json::json!({
-        "parse_diagnostics": parse_diagnostics,
+    let mut data = json!({
         "embedded": embedded,
         "failed_count": failed_count,
-        "skipped_roots": skipped_roots,
         "preserved_embedded": preserved_embedded,
     });
+    data["skipped_roots"] = Value::Array(skipped_roots.rows);
+    data["parse_diagnostics"] = Value::Array(diagnostics.rows);
     data["observations"] = observations;
     CommandOutput::with_notes(String::new(), data, degraded, notes)
 }
@@ -183,16 +207,10 @@ where
 
     let stats = indexer::index_from_dirs_observed(&mut conn, opts, embed_capable, &observer)?;
     observer.count("sessions_stored", stats.total_sessions);
-    report_indexed_sessions(&stats);
+    let skipped_roots = report_indexed_sessions(&stats);
 
     let settled = indexer::settle(&mut conn, &stats, &observer)?;
-    for note in settled
-        .parse_diagnostics
-        .iter()
-        .flat_map(indexer::FileParseDiagnostics::notes)
-    {
-        warning(&note);
-    }
+    let diagnostics = report_parse_diagnostics(&settled.parse_diagnostics);
     if settled.chunks_created > 0 {
         done(&format!("Created {} chunks", settled.chunks_created));
     } else {
@@ -227,9 +245,9 @@ where
     drop(observer); // Emit the final progress line before the model and preservation notes.
     Ok(index_output(
         embed,
-        &stats.skipped_roots,
+        skipped_roots,
         stats.preserved_embedded,
-        &settled.parse_diagnostics,
+        diagnostics,
         observations,
     ))
 }
@@ -277,7 +295,7 @@ where
     load_result
 }
 
-fn report_indexed_sessions(stats: &indexer::IndexStats) {
+fn report_indexed_sessions(stats: &indexer::IndexStats) -> IndexWarnings {
     let main_msg = if stats.indexed > 0 {
         format!(
             "Indexed {} sessions in {:.1}s",
@@ -292,9 +310,16 @@ fn report_indexed_sessions(stats: &indexer::IndexStats) {
         format!("{} sessions up to date", stats.total_sessions)
     };
     done(&main_msg);
-    for skipped in &stats.skipped_roots {
-        warning(&skipped.note());
+    let mut report = IndexWarnings::default();
+    for root in &stats.skipped_roots {
+        report.warn(root.note());
+        report.rows.push(json!({
+            "source": root.source.as_str(),
+            "preserved_sessions": root.preserved_sessions,
+            "reason": root.reason.as_str(),
+        }));
     }
+    report
 }
 
 #[cfg(test)]

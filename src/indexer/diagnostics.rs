@@ -4,11 +4,10 @@ use std::path::{Path, PathBuf};
 use std::result::Result as StdResult;
 
 use anyhow::Result;
-use rusqlite::types::Value;
+use rusqlite::types::ToSqlOutput;
 use rusqlite::{Connection, Transaction};
 
 use super::scan::{LogPresence, ScanCoverage};
-use crate::ansi;
 use crate::parser::LineDiagnostics;
 use crate::parser::{ParseResult, Source};
 
@@ -21,70 +20,11 @@ pub struct FileParseDiagnostics {
     pub read_error: bool,
 }
 
-impl FileParseDiagnostics {
-    pub fn display_path(&self) -> String {
-        ansi::strip_control_chars(&self.file_path.to_string_lossy())
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(240)
-            .collect()
-    }
-
-    pub fn notes(&self) -> Vec<String> {
-        let path = self.display_path();
-        let mut notes = Vec::new();
-        if self.lines.invalid_json_lines + self.lines.invalid_utf8_lines > 0 {
-            notes.push(format!(
-                "{path}: skipped {} invalid JSON line(s) and {} invalid UTF-8 line(s); repair the source file, then rerun `recall index` (use `recall rebuild` if size and mtime are unchanged)",
-                self.lines.invalid_json_lines, self.lines.invalid_utf8_lines,
-            ));
-        }
-        if self.lines.incomplete_tail_lines > 0 {
-            notes.push(format!(
-                "{path}: {} incomplete final line(s), possibly still being written; wait for the next append, then rerun `recall index`; if the writer has stopped, repair the source file",
-                self.lines.incomplete_tail_lines,
-            ));
-        }
-        if self.read_error {
-            notes.push(format!(
-                "{path}: 1 file could not be read; check file access and UTF-8 path encoding, then rerun `recall index`; existing indexed data was retained",
-            ));
-        }
-        notes
-    }
-}
-
-fn path_key(path: &Path) -> Value {
+fn path_key(path: &Path) -> ToSqlOutput<'_> {
     match path.to_str() {
-        Some(path) => Value::Text(path.to_owned()),
-        None => Value::Blob(path.as_os_str().as_bytes().to_vec()),
+        Some(path) => path.into(),
+        None => path.as_os_str().as_bytes().into(),
     }
-}
-
-fn save_parse_diagnostics(
-    tx: &Transaction,
-    path: &Path,
-    source: Source,
-    lines: LineDiagnostics,
-) -> Result<()> {
-    let path = path_key(path);
-    if lines.is_empty() {
-        tx.execute("DELETE FROM parse_diagnostics WHERE file_path = ?", [path])?;
-    } else {
-        tx.execute(
-            "INSERT OR REPLACE INTO parse_diagnostics
-             (file_path, source, invalid_json_lines, invalid_utf8_lines, incomplete_tail_lines)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![
-                path,
-                source.as_str(),
-                lines.invalid_json_lines,
-                lines.invalid_utf8_lines,
-                lines.incomplete_tail_lines
-            ],
-        )?;
-    }
-    Ok(())
 }
 
 pub(super) fn save_read_error(tx: &Transaction, path: &Path, source: Source) -> Result<()> {
@@ -108,17 +48,33 @@ pub(super) fn read_log(
     source: Source,
     parse: impl FnOnce(&Path, Source) -> Result<Option<ParseResult>>,
 ) -> Result<LogRead> {
-    match parse(path, source) {
-        Ok(Some(parsed)) => {
-            save_parse_diagnostics(tx, path, source, parsed.diagnostics)?;
-            Ok(LogRead::Parsed(parsed))
-        }
-        Ok(None) => Ok(LogRead::Empty),
+    let parsed = match parse(path, source) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => return Ok(LogRead::Empty),
         Err(_) => {
             save_read_error(tx, path, source)?;
-            Ok(LogRead::Unreadable)
+            return Ok(LogRead::Unreadable);
         }
+    };
+    let lines = parsed.diagnostics;
+    let path = path_key(path);
+    if lines.is_empty() {
+        tx.execute("DELETE FROM parse_diagnostics WHERE file_path = ?", [path])?;
+    } else {
+        tx.execute(
+            "INSERT OR REPLACE INTO parse_diagnostics
+             (file_path, source, invalid_json_lines, invalid_utf8_lines, incomplete_tail_lines)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                path,
+                source.as_str(),
+                lines.invalid_json_lines,
+                lines.invalid_utf8_lines,
+                lines.incomplete_tail_lines
+            ],
+        )?;
     }
+    Ok(LogRead::Parsed(parsed))
 }
 
 pub(super) fn load_parse_diagnostics(conn: &Connection) -> Result<Vec<FileParseDiagnostics>> {
@@ -148,8 +104,9 @@ pub(super) fn load_parse_diagnostics(conn: &Connection) -> Result<Vec<FileParseD
 }
 
 pub(super) fn cleanup_parse_diagnostics(tx: &Transaction, scan: &ScanCoverage) -> Result<usize> {
-    let mut remaining = 0;
-    for diagnostic in load_parse_diagnostics(tx)? {
+    let diagnostics = load_parse_diagnostics(tx)?;
+    let mut remaining = diagnostics.len();
+    for diagnostic in diagnostics {
         if scan.presence(Some(diagnostic.source), &diagnostic.file_path)
             == LogPresence::ConfirmedMissing
         {
@@ -158,11 +115,8 @@ pub(super) fn cleanup_parse_diagnostics(tx: &Transaction, scan: &ScanCoverage) -
                  AND NOT EXISTS (SELECT 1 FROM sessions WHERE file_path = ?1)",
                 [path_key(&diagnostic.file_path)],
             )?;
-            if removed > 0 {
-                continue;
-            }
+            remaining -= usize::from(removed > 0);
         }
-        remaining += 1;
     }
     Ok(remaining)
 }

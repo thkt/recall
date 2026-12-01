@@ -1,6 +1,5 @@
 use super::*;
 use crate::search::{SearchOptions, search};
-use std::ops::Range;
 
 const REUSE_CONVERSATION: [(&str, &str); 6] = [
     ("user", "duplicate"),
@@ -106,133 +105,87 @@ fn assert_vectors_match_a_rebuild(conn: &mut Connection, log: &OneLog) {
     );
 }
 
-fn assert_conversation_edit(messages: &[(&str, &str)], retained: Range<usize>, ranges: &[&str]) {
-    let (_dir, mut conn) = setup_test_db();
-    let log = embedded_reuse_conversation(&mut conn);
-    let before = vector_rows_with_ids_and_generations(&conn);
-    rewrite_reuse_conversation(&log.file, messages);
-    assert_chunk_update(
-        &mut conn,
-        &log.opts(),
-        ExpectedChunks::ReuseVectors(&before[retained]),
-        ranges,
-    );
-    assert_vectors_match_a_rebuild(&mut conn, &log);
-}
-
 #[test]
-fn appending_a_turn_reuses_every_stored_vector_and_infers_only_the_new_chunk() {
-    assert_conversation_edit(
+fn conversation_edits_preserve_matching_vectors_and_recompute_their_message_ranges() {
+    let [first, second, tail] = UNCHANGED_REUSE_CHUNK_RANGES;
+    let appended = [
+        &REUSE_CONVERSATION[..],
         &[
-            &REUSE_CONVERSATION[..],
-            &[
-                ("user", "appended question"),
-                ("assistant", "appended answer"),
-            ],
-        ]
-        .concat(),
-        0..3,
-        &[
-            r#"["duplicate\nsame answer",8,9]"#,
-            r#"["duplicate\nsame answer",10,11]"#,
-            r#"["tail question\ntail answer",12,13]"#,
-            r#"["appended question\nappended answer",14,15]"#,
+            ("user", "appended question"),
+            ("assistant", "appended answer"),
         ],
-    );
-}
-
-#[test]
-fn continuing_the_last_answer_reuses_the_unchanged_chunks_and_infers_only_the_extended_one() {
-    let (_db_dir, mut conn) = setup_test_db();
-    let log = embedded_reuse_conversation(&mut conn);
-    let before = vector_rows_with_ids_and_generations(&conn);
-    rewrite_reuse_conversation(
-        &log.file,
-        &[
-            &REUSE_CONVERSATION[..],
-            &[("assistant", "continuation needle")],
-        ]
-        .concat(),
-    );
-
-    assert_chunk_update(
-        &mut conn,
-        &log.opts(),
-        ExpectedChunks::ReuseVectors(&before[..2]),
-        &[
-            r#"["duplicate\nsame answer",8,9]"#,
-            r#"["duplicate\nsame answer",10,11]"#,
-            r#"["tail question\ntail answer\ncontinuation needle",12,14]"#,
-        ],
-    );
-    let results = search(&conn, "continuation", &SearchOptions::default()).unwrap();
-    assert_eq!(results.len(), 1);
-    assert_eq!(
-        results[0].excerpt,
-        "tail question\ntail answer\ncontinuation needle"
-    );
-    let extended = query_i64(
-        &conn,
-        "SELECT id FROM qa_chunks WHERE content = 'tail question\ntail answer\ncontinuation needle'",
-    );
-    assert_eq!(results[0].chunk_id, Some(extended));
-    assert_vectors_match_a_rebuild(&mut conn, &log);
-}
-
-#[test]
-fn touching_a_log_without_changing_it_reuses_every_vector_and_infers_nothing() {
-    assert_conversation_edit(&REUSE_CONVERSATION, 0..3, &UNCHANGED_REUSE_CHUNK_RANGES);
-}
-
-#[test]
-fn truncating_a_log_keeps_the_vector_of_the_remaining_chunk_and_infers_nothing() {
-    assert_conversation_edit(
-        &[("user", "duplicate"), ("assistant", "same answer")],
-        0..1,
-        &[r#"["duplicate\nsame answer",8,9]"#],
-    );
-}
-
-#[test]
-fn truncating_to_a_duplicated_turn_keeps_the_copy_that_has_a_vector() {
-    let (_db_dir, mut conn) = setup_test_db();
-    let log = embedded_reuse_conversation(&mut conn);
-    conn.execute_batch(
-        "DELETE FROM vec_chunks WHERE chunk_id = (SELECT min(id) FROM qa_chunks);
-         UPDATE qa_chunks SET vec_rowid_lo = NULL, vec_rowid_hi = NULL
-         WHERE id = (SELECT min(id) FROM qa_chunks);",
-    )
-    .unwrap();
-    let before = vector_rows_with_ids_and_generations(&conn);
-    rewrite_reuse_conversation(
-        &log.file,
-        &[("user", "duplicate"), ("assistant", "same answer")],
-    );
-
-    assert_chunk_update(
-        &mut conn,
-        &log.opts(),
-        ExpectedChunks::ReuseVectors(&before[..1]),
-        &[r#"["duplicate\nsame answer",8,9]"#],
-    );
-    assert_vectors_match_a_rebuild(&mut conn, &log);
-}
-
-#[test]
-fn replacing_the_opening_turns_keeps_the_vector_of_the_surviving_turn_and_infers_only_the_new_chunk()
- {
-    assert_conversation_edit(
-        &[
-            ("user", "tail question"),
-            ("assistant", "tail answer"),
-            ("user", "replacement needle"),
-        ],
-        2..3,
-        &[
-            r#"["tail question\ntail answer",8,9]"#,
-            r#"["replacement needle",10,10]"#,
-        ],
-    );
+    ]
+    .concat();
+    let continued = [
+        &REUSE_CONVERSATION[..],
+        &[("assistant", "continuation needle")],
+    ]
+    .concat();
+    let replacement = [&REUSE_CONVERSATION[4..], &[("user", "replacement needle")]].concat();
+    let duplicate = &REUSE_CONVERSATION[..2];
+    let extended = "tail question\ntail answer\ncontinuation needle";
+    let appended_range = r#"["appended question\nappended answer",14,15]"#;
+    let extended_range = r#"["tail question\ntail answer\ncontinuation needle",12,14]"#;
+    let changed_ranges = [
+        r#"["tail question\ntail answer",8,9]"#,
+        r#"["replacement needle",10,10]"#,
+    ];
+    let unchanged = &UNCHANGED_REUSE_CHUNK_RANGES[..];
+    for (messages, retained, ranges, discard_first_vector) in [
+        (&REUSE_CONVERSATION[..], 0..3, unchanged, false),
+        (
+            &appended,
+            0..3,
+            &[first, second, tail, appended_range],
+            false,
+        ),
+        (&continued, 0..2, &[first, second, extended_range], false),
+        (duplicate, 0..1, &[first], false),
+        (duplicate, 0..1, &[first], true),
+        (&replacement, 2..3, &changed_ranges, false),
+    ] {
+        let (_dir, mut conn) = setup_test_db();
+        let log = embedded_reuse_conversation(&mut conn);
+        if discard_first_vector {
+            conn.execute_batch(
+                "DELETE FROM vec_chunks WHERE chunk_id = (SELECT min(id) FROM qa_chunks);
+                 UPDATE qa_chunks SET vec_rowid_lo = NULL, vec_rowid_hi = NULL
+                 WHERE id = (SELECT min(id) FROM qa_chunks);",
+            )
+            .unwrap();
+        }
+        let before = vector_rows_with_ids_and_generations(&conn);
+        conn.execute("UPDATE qa_chunks SET timestamp = 123", [])
+            .unwrap();
+        rewrite_reuse_conversation(&log.file, messages);
+        assert_chunk_update(
+            &mut conn,
+            &log.opts(),
+            ExpectedChunks::ReuseVectors(&before[retained]),
+            ranges,
+        );
+        assert_eq!(
+            query_i64(
+                &conn,
+                "SELECT count(*) FROM qa_chunks WHERE timestamp IS NOT NULL"
+            ),
+            0
+        );
+        if messages == continued {
+            let results = search(&conn, "continuation", &SearchOptions::default()).unwrap();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].excerpt, extended);
+            let id = conn
+                .query_row(
+                    "SELECT id FROM qa_chunks WHERE content = ?",
+                    [extended],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(results[0].chunk_id, Some(id));
+        }
+        assert_vectors_match_a_rebuild(&mut conn, &log);
+    }
 }
 
 #[test]
@@ -391,9 +344,9 @@ fn reconciliation_rollback_and_failed_inference_preserve_reusable_work_for_resum
     assert_eq!(
         index_from_dirs(&mut conn, &opts, true)
             .err()
-            .unwrap()
-            .to_string(),
-        "reconciliation failed"
+            .map(|error| error.to_string())
+            .as_deref(),
+        Some("reconciliation failed")
     );
     assert_eq!(chunk_vectors_without_ids(&conn), before);
     assert_eq!(

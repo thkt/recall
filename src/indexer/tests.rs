@@ -1645,127 +1645,6 @@ const ONE_INVALID_JSON_LINE: LineDiagnostics = LineDiagnostics {
     ..NO_LINE_ERRORS
 };
 
-const ONE_INCOMPLETE_TAIL_LINE: LineDiagnostics = LineDiagnostics {
-    incomplete_tail_lines: 1,
-    ..NO_LINE_ERRORS
-};
-
-#[test]
-fn parse_diagnostics_survive_freshness_preservation_and_root_outages_until_repaired() {
-    let (db_dir, mut conn) = setup_test_db();
-    let tmp = TempDir::new().unwrap();
-    let claude_dir = tmp.path().join("claude");
-    let codex_dir = tmp.path().join("codex");
-    fs::create_dir(&claude_dir).unwrap();
-    let path = claude_dir.join("partial.jsonl");
-    let valid = "{\"type\":\"user\",\"message\":{\"content\":\"retained question\"}}\n";
-    fs::write(&path, format!("{valid}{{broken\n")).unwrap();
-    let opts = IndexOptions::incremental(&claude_dir, &codex_dir);
-    let partial = [diagnostic(
-        &path,
-        Source::Claude,
-        ONE_INVALID_JSON_LINE,
-        false,
-    )];
-    let stats = scan_and_chunk(&mut conn, &opts, true);
-    assert_eq!(stats.indexed, 1);
-    assert_reported_diagnostics(stats.unresolved_files, &conn, &partial);
-    embed_test_chunks(&mut conn);
-    let chunks = collect_strings(
-        &conn,
-        "SELECT json_array(id, content, generation) FROM qa_chunks",
-    );
-    let vectors = collect_strings(&conn, "SELECT hex(embedding) FROM vec_chunks");
-    drop(conn);
-    let mut conn = open_db(&db_dir.path().join("test.db")).unwrap();
-    let stats = scan_and_chunk(&mut conn, &opts, true);
-    assert_eq!(stats.indexed, 0);
-    assert_reported_diagnostics(stats.unresolved_files, &conn, &partial);
-    assert_eq!(
-        collect_strings(
-            &conn,
-            "SELECT json_array(id, content, generation) FROM qa_chunks"
-        ),
-        chunks
-    );
-
-    fs::write(&path, valid).unwrap();
-    let stats = scan_and_chunk(&mut conn, &opts, false);
-    assert_eq!(stats.preserved_embedded, 1);
-    assert_reported_diagnostics(stats.unresolved_files, &conn, &partial);
-    assert_eq!(
-        collect_strings(&conn, "SELECT hex(embedding) FROM vec_chunks"),
-        vectors
-    );
-
-    let hidden = tmp.path().join("hidden");
-    fs::rename(&claude_dir, &hidden).unwrap();
-    let stats = scan_and_chunk(&mut conn, &opts, true);
-    assert_eq!(
-        skipped_roots(&stats),
-        [(Source::Claude, SkippedReason::AllRootsMissing, 1)]
-    );
-    assert_reported_diagnostics(stats.unresolved_files, &conn, &partial);
-    fs::rename(&hidden, &claude_dir).unwrap();
-    let stats = scan_and_chunk(&mut conn, &opts, true);
-    assert_eq!(stats.indexed, 1);
-    assert_reported_diagnostics(stats.unresolved_files, &conn, &[]);
-    assert_eq!(
-        collect_strings(&conn, "SELECT text FROM messages"),
-        ["retained question"]
-    );
-
-    let tail = claude_dir.join("tail.jsonl");
-    fs::write(
-        &tail,
-        "{\"type\":\"user\",\"message\":{\"content\":\"completed by append",
-    )
-    .unwrap();
-    let stats = scan_and_chunk(&mut conn, &opts, true);
-    assert_reported_diagnostics(
-        stats.unresolved_files,
-        &conn,
-        &[diagnostic(
-            &tail,
-            Source::Claude,
-            ONE_INCOMPLETE_TAIL_LINE,
-            false,
-        )],
-    );
-    assert_eq!(stats.total_sessions, 1);
-    {
-        use std::io::Write;
-        let mut file = fs::OpenOptions::new().append(true).open(&tail).unwrap();
-        file.write_all(b"\"}}\n").unwrap();
-    }
-    let stats = scan_and_chunk(&mut conn, &opts, true);
-    assert_reported_diagnostics(stats.unresolved_files, &conn, &[]);
-    assert_eq!(stats.total_sessions, 2);
-    assert_eq!(
-        collect_strings(&conn, "SELECT text FROM messages ORDER BY rowid"),
-        ["retained question", "completed by append"]
-    );
-    fs::remove_file(tail).unwrap();
-
-    let empty = claude_dir.join("no-messages.jsonl");
-    fs::write(&empty, "invalid\n").unwrap();
-    let stats = scan_and_chunk(&mut conn, &opts, true);
-    assert_reported_diagnostics(
-        stats.unresolved_files,
-        &conn,
-        &[diagnostic(
-            &empty,
-            Source::Claude,
-            ONE_INVALID_JSON_LINE,
-            false,
-        )],
-    );
-    assert_eq!(stats.total_sessions, 1);
-    fs::remove_file(empty).unwrap();
-    let stats = scan_and_chunk(&mut conn, &opts, true);
-    assert_reported_diagnostics(stats.unresolved_files, &conn, &[]);
-}
-
 #[cfg(unix)]
 #[path = "../../tests/support/root_skip.rs"]
 #[allow(
@@ -1775,72 +1654,119 @@ fn parse_diagnostics_survive_freshness_preservation_and_root_outages_until_repai
 #[allow(dead_code, reason = "this file calls only skip_if_root")]
 mod root_skip;
 
-#[cfg(unix)]
 #[test]
-fn read_failure_retains_body_and_line_diagnostics_then_retries_unchanged_metadata() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let (_dir, mut conn) = setup_test_db();
-    let log = OneLog::new("claude", "s.jsonl");
+fn stored_parse_diagnostics_follow_the_file_through_read_failures_root_outages_and_repairs() {
+    use std::io::Write;
+    let (db, mut conn) = setup_test_db();
+    let log = OneLog::new("claude", "partial.jsonl");
+    let valid = b"{\"type\":\"user\",\"message\":{\"content\":\"retained question\"}}\n";
     fs::write(
         &log.file,
-        "{\"type\":\"user\",\"message\":{\"content\":\"kept\"}}\ninvalid\n",
+        [
+            valid.as_slice(),
+            b"broken\nbad\n\xff\n\xfe\n\xf5\n{\"message\":",
+        ]
+        .concat(),
     )
     .unwrap();
-    let first = scan_and_chunk(&mut conn, &log.opts(), true);
-    assert_reported_diagnostics(
-        first.unresolved_files,
-        &conn,
-        &[diagnostic(
-            &log.file,
-            Source::Claude,
-            ONE_INVALID_JSON_LINE,
-            false,
-        )],
-    );
+    let lines = LineDiagnostics {
+        invalid_json_lines: 2,
+        invalid_utf8_lines: 3,
+        incomplete_tail_lines: 1,
+    };
+    let partial = [diagnostic(&log.file, Source::Claude, lines, false)];
+    let scan = |conn: &mut Connection, model, expected: &[FileParseDiagnostics]| {
+        let stats = scan_and_chunk(conn, &log.opts(), model);
+        assert_reported_diagnostics(stats.unresolved_files, conn, expected);
+        stats
+    };
+    assert_eq!(scan(&mut conn, true, &partial).indexed, 1);
+    assert_eq!(embed_test_chunks(&mut conn), 1);
+    let saved = stored_session_rows(&conn, None);
+    drop(conn);
+    let mut conn = open_db(&db.path().join("test.db")).unwrap();
+    assert_eq!(scan(&mut conn, true, &partial).indexed, 0);
+    assert_eq!(stored_session_rows(&conn, None), saved);
 
-    let probe = TempDir::new().unwrap();
-    fs::set_permissions(probe.path(), fs::Permissions::from_mode(0o555)).unwrap();
-    if root_skip::skip_if_root(probe.path()) {
-        return;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let probe = TempDir::new().unwrap();
+        fs::set_permissions(probe.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        if !root_skip::skip_if_root(probe.path()) {
+            let original = fs::metadata(&log.file).unwrap();
+            fs::set_permissions(&log.file, fs::Permissions::from_mode(0o000)).unwrap();
+            let attempt = index_from_dirs(&mut conn, &log.rebuild_opts(), true);
+            fs::set_permissions(&log.file, original.permissions()).unwrap();
+            let attempt = attempt.unwrap();
+            index_chunks(&mut conn).unwrap();
+            assert_eq!((attempt.indexed, attempt.total_sessions), (0, 1));
+            assert_reported_diagnostics(
+                attempt.unresolved_files,
+                &conn,
+                &[diagnostic(&log.file, Source::Claude, lines, true)],
+            );
+            assert_eq!(stored_session_rows(&conn, None), saved);
+            assert_eq!(
+                fs::metadata(&log.file).unwrap().modified().unwrap(),
+                original.modified().unwrap()
+            );
+            assert_eq!(scan(&mut conn, true, &partial).indexed, 1);
+        }
     }
-    let permissions = fs::metadata(&log.file).unwrap().permissions();
-    fs::set_permissions(&log.file, fs::Permissions::from_mode(0o000)).unwrap();
-    let unreadable = index_from_dirs(&mut conn, &log.rebuild_opts(), true);
-    fs::set_permissions(&log.file, permissions).unwrap();
-    let unreadable = unreadable.unwrap();
-    index_chunks(&mut conn).unwrap();
-    assert_eq!((unreadable.indexed, unreadable.total_sessions), (0, 1));
-    assert_reported_diagnostics(
-        unreadable.unresolved_files,
-        &conn,
-        &[diagnostic(
-            &log.file,
-            Source::Claude,
-            ONE_INVALID_JSON_LINE,
-            true,
-        )],
+
+    fs::write(&log.file, valid).unwrap();
+    let before_preservation = stored_session_rows(&conn, None);
+    assert_eq!(scan(&mut conn, false, &partial).preserved_embedded, 1);
+    assert_eq!(stored_session_rows(&conn, None), before_preservation);
+    let hidden = log.tmp.path().join("hidden");
+    fs::rename(&log.claude, &hidden).unwrap();
+    assert_eq!(
+        skipped_roots(&scan(&mut conn, true, &partial)),
+        [(Source::Claude, SkippedReason::AllRootsMissing, 1)]
     );
+    fs::rename(hidden, &log.claude).unwrap();
+    assert_eq!(scan(&mut conn, true, &[]).indexed, 1);
     assert_eq!(
         collect_strings(&conn, "SELECT text FROM messages"),
-        ["kept"]
+        ["retained question"]
     );
 
-    let retry = scan_and_chunk(&mut conn, &log.opts(), true);
+    let tail = log.claude.join("tail.jsonl");
+    fs::write(
+        &tail,
+        "{\"type\":\"user\",\"message\":{\"content\":\"completed by append",
+    )
+    .unwrap();
+    let tail_only = LineDiagnostics {
+        incomplete_tail_lines: 1,
+        ..Default::default()
+    };
+    let unresolved = [diagnostic(&tail, Source::Claude, tail_only, false)];
+    assert_eq!(scan(&mut conn, true, &unresolved).total_sessions, 1);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&tail)
+        .unwrap()
+        .write_all(b"\"}}\n")
+        .unwrap();
+    assert_eq!(scan(&mut conn, true, &[]).total_sessions, 2);
     assert_eq!(
-        retry.indexed, 1,
-        "a recorded read error makes an unchanged size and mtime read again"
+        collect_strings(&conn, "SELECT text FROM messages ORDER BY rowid"),
+        ["retained question", "completed by append"]
     );
-    assert_reported_diagnostics(
-        retry.unresolved_files,
-        &conn,
-        &[diagnostic(
-            &log.file,
-            Source::Claude,
-            ONE_INVALID_JSON_LINE,
-            false,
-        )],
-    );
+    fs::remove_file(tail).unwrap();
+    let empty = log.claude.join("no-messages.jsonl");
+    fs::write(&empty, "invalid\n").unwrap();
+    let without_session = [diagnostic(
+        &empty,
+        Source::Claude,
+        ONE_INVALID_JSON_LINE,
+        false,
+    )];
+    assert_eq!(scan(&mut conn, true, &without_session).total_sessions, 1);
+    fs::remove_file(empty).unwrap();
+    scan(&mut conn, true, &[]);
 }
 
 #[cfg(unix)]
@@ -1869,13 +1795,6 @@ fn colliding_display_paths_keep_independent_diagnostics_until_each_file_is_resol
         returned
     }
 
-    fn display_paths(diagnostics: &[FileParseDiagnostics]) -> Vec<String> {
-        diagnostics
-            .iter()
-            .map(FileParseDiagnostics::display_path)
-            .collect()
-    }
-
     let (db_dir, mut conn) = setup_test_db();
     let tmp = TempDir::new().unwrap();
     let paths = [
@@ -1887,45 +1806,35 @@ fn colliding_display_paths_keep_independent_diagnostics_until_each_file_is_resol
     ];
     let shown = paths[2].to_str().unwrap();
     fs::write(&paths[2], "invalid JSON\n").unwrap();
+    let rows = [
+        diagnostic(&paths[2], Source::Claude, ONE_INVALID_JSON_LINE, false),
+        diagnostic(&paths[1], Source::Claude, NO_LINE_ERRORS, true),
+        diagnostic(&paths[0], Source::Claude, NO_LINE_ERRORS, true),
+    ];
     let first = index_paths_without_enumeration(&mut conn, &paths);
-    assert_reported_diagnostics(
-        first,
-        &conn,
-        &[
-            diagnostic(&paths[2], Source::Claude, ONE_INVALID_JSON_LINE, false),
-            diagnostic(&paths[1], Source::Claude, NO_LINE_ERRORS, true),
-            diagnostic(&paths[0], Source::Claude, NO_LINE_ERRORS, true),
-        ],
+    assert_reported_diagnostics(first, &conn, &rows);
+    assert!(
+        load_parse_diagnostics(&conn)
+            .unwrap()
+            .iter()
+            .all(|row| row.file_path.to_string_lossy() == shown)
     );
-    assert_eq!(
-        display_paths(&load_parse_diagnostics(&conn).unwrap()),
-        [shown, shown, shown],
-        "the three files show the same path in --json and the notes"
-    );
-
     drop(conn);
     let mut conn = open_db(&db_dir.path().join("test.db")).unwrap();
     fs::write(
         &paths[2],
-        "{\"type\":\"user\",\"message\":{\"content\":\"readable\"}}\n",
+        r#"{"type":"user","message":{"content":"readable"}}"#,
     )
     .unwrap();
-    let unreadable_only = [
-        diagnostic(&paths[1], Source::Claude, NO_LINE_ERRORS, true),
-        diagnostic(&paths[0], Source::Claude, NO_LINE_ERRORS, true),
-    ];
-    let repaired = index_paths_without_enumeration(&mut conn, &paths);
-    assert_reported_diagnostics(repaired, &conn, &unreadable_only);
-    let unchanged_rerun = index_paths_without_enumeration(&mut conn, &paths);
-    assert_reported_diagnostics(unchanged_rerun, &conn, &unreadable_only);
-    let first_unreadable_gone = index_paths_without_enumeration(&mut conn, &paths[1..]);
-    assert_reported_diagnostics(
-        first_unreadable_gone,
-        &conn,
-        &[diagnostic(&paths[1], Source::Claude, NO_LINE_ERRORS, true)],
-    );
-    let both_unreadable_gone = index_paths_without_enumeration(&mut conn, &paths[2..]);
-    assert_reported_diagnostics(both_unreadable_gone, &conn, &[]);
+    for (present, remaining) in [
+        (&paths[..], &rows[1..]),
+        (&paths[..], &rows[1..]),
+        (&paths[1..], &rows[1..2]),
+        (&paths[2..], &rows[0..0]),
+    ] {
+        let unresolved = index_paths_without_enumeration(&mut conn, present);
+        assert_reported_diagnostics(unresolved, &conn, remaining);
+    }
     assert_eq!(
         collect_strings(&conn, "SELECT text FROM messages"),
         ["readable"]
@@ -2083,6 +1992,12 @@ fn a_model_absent_run_reconciles_an_unembedded_log_that_grew_and_defers_the_embe
     let pending_chunk_identity =
         "SELECT json_array(id, generation) FROM qa_chunks WHERE content = 'pending question'";
     let identity_before = collect_strings(&conn, pending_chunk_identity);
+    conn.execute_batch(
+        "UPDATE qa_chunks SET vec_rowid_lo = (SELECT min(rowid) FROM vec_chunks),
+                              vec_rowid_hi = (SELECT max(rowid) FROM vec_chunks)
+         WHERE content = 'pending question';",
+    )
+    .unwrap();
 
     write_reuse_conversation(
         &unembedded,

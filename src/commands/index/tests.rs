@@ -1,6 +1,7 @@
 mod compaction;
 
 use std::fs;
+use std::io::Write as _;
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -104,35 +105,9 @@ fn rebuild_with_the_model_embeds_the_session_again_and_keeps_it_searchable() {
     assert_eq!(index.hits("quokka"), 1);
 }
 
-fn write_backfill_session(dir: &Path, file: &str, user_text: &str, edit_path: &str) -> PathBuf {
-    fs::create_dir_all(dir).unwrap();
-    let user = serde_json::json!({
-        "type": "user",
-        "cwd": "/proj",
-        "message": {"role": "user", "content": user_text},
-        "timestamp": "2026-03-01T00:00:00Z"
-    });
-    let assistant = serde_json::json!({
-        "type": "assistant",
-        "cwd": "/proj",
-        "message": {"role": "assistant", "content": [
-            {"type": "text", "text": "editing"},
-            {"type": "tool_use", "id": "t1", "name": "Edit",
-             "input": {"file_path": edit_path, "old_string": "x", "new_string": "y"}}
-        ]},
-        "timestamp": "2026-03-01T00:00:01Z"
-    });
-    let full = dir.join(file);
-    fs::write(
-        &full,
-        format!(
-            "{}\n{}",
-            serde_json::to_string(&user).unwrap(),
-            serde_json::to_string(&assistant).unwrap()
-        ),
-    )
-    .unwrap();
-    full
+fn append_log(path: &Path, contents: &str) {
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all(contents.as_bytes()).unwrap();
 }
 
 fn collect_i64(conn: &Connection, sql: &str) -> Vec<i64> {
@@ -153,22 +128,20 @@ fn body_snapshot(conn: &Connection) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
 fn legacy_file_backfill_records_touched_files_and_parse_loss_without_changing_messages_chunks_or_embeddings()
  {
     let index = SessionIndex::empty();
-    let partial = write_backfill_session(
-        &index.claude,
-        "a.jsonl",
-        "session a probe",
-        "/proj/marker_a.rs",
-    );
-    write_backfill_session(
-        &index.claude,
-        "b.jsonl",
-        "session b probe",
-        "/proj/marker_b.rs",
-    );
-
-    let body = fs::read_to_string(&partial).unwrap();
-    fs::write(&partial, format!("{body}\ninvalid JSON\n")).unwrap();
-
+    fs::create_dir(&index.claude).unwrap();
+    for (name, tail) in [("a", "\ninvalid JSON\n"), ("b", "")] {
+        let file = index.write(&format!("{name}.jsonl"), &format!("session {name} probe"));
+        let assistant = json!({
+            "type": "assistant", "cwd": "/proj", "timestamp": "2026-03-01T00:00:01Z",
+            "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "editing"},
+                {"type": "tool_use", "id": "t1", "name": "Edit",
+                 "input": {"file_path": format!("/proj/marker_{name}.rs"), "old_string": "x", "new_string": "y"}}
+            ]}
+        });
+        append_log(&file, &format!("\n{assistant}{tail}"));
+    }
+    let partial = index.claude.join("a.jsonl");
     index.run(false, mock_loader);
     {
         let conn = index.db();
@@ -302,10 +275,12 @@ impl SessionIndex {
             .collect()
     }
 
-    fn write(&self, name: &str, question: &str) {
+    fn write(&self, name: &str, question: &str) -> PathBuf {
         let body = serde_json::json!({"type":"user","cwd":"/proj",
             "message":{"role":"user","content":question},"timestamp":"2026-03-01T00:00:00Z"});
-        fs::write(self.claude.join(name), body.to_string()).unwrap();
+        let file = self.claude.join(name);
+        fs::write(&file, body.to_string()).unwrap();
+        file
     }
 
     fn hits(&self, query: &str) -> usize {
@@ -518,7 +493,15 @@ fn lone_parse_diagnostic_degrades_and_prints_a_240_character_path_without_contro
         },
         read_error: true,
     }];
-    let output = |embed| index_output(embed, &[], 0, &diagnostics, serde_json::Value::Null);
+    let output = |embed| {
+        index_output(
+            embed,
+            IndexWarnings::default(),
+            0,
+            report_parse_diagnostics(&diagnostics),
+            Value::Null,
+        )
+    };
     let outcome = printed_envelope(&output(Ok(embedder::EmbedResult::default())));
     assert_eq!(
         printed_envelope(&output(Err(DegradedReason::Disabled))),
@@ -553,38 +536,41 @@ fn lone_parse_diagnostic_degrades_and_prints_a_240_character_path_without_contro
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn files_with_the_same_printable_name_keep_each_warning_and_row() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let diagnostics = [b"bad-\xff".as_slice(), b"bad-\xfe", "bad-�".as_bytes()].map(|name| {
+        indexer::FileParseDiagnostics {
+            file_path: OsStr::from_bytes(name).into(),
+            source: parser::Source::Claude,
+            lines: parser::LineDiagnostics::default(),
+            read_error: true,
+        }
+    });
+    let report = report_parse_diagnostics(&diagnostics);
+    assert_eq!((report.rows.len(), report.notes.len()), (3, 3));
+    for (row, note) in report.rows.iter().zip(&report.notes) {
+        assert_eq!(row["file_path"], "bad-�");
+        assert!(note.text.starts_with("bad-�:"));
+    }
+}
+
 #[test]
 fn parse_loss_notes_come_after_the_embedding_root_and_preserved_notes_of_the_same_run() {
-    let src = tempfile::TempDir::new().unwrap();
-    let claude_dir = src.path().join("claude");
-    seed_claude_source(&claude_dir);
-    let broken = claude_dir.join("broken.jsonl");
-    fs::write(
-        &broken,
-        "{\"type\":\"user\",\"cwd\":\"/proj\",\"message\":{\"role\":\"user\",\"content\":\"wombat broken\"},\"timestamp\":\"2026-03-01T00:00:00Z\"}\ninvalid JSON\n",
-    )
-    .unwrap();
-
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = db_dir.path().join("recall.db");
-
-    let empty_root_that_is_not_an_absolute_path = Path::new("");
-    let opts =
-        indexer::IndexOptions::incremental(&claude_dir, empty_root_that_is_not_an_absolute_path);
-    let rebuild_opts = indexer::IndexOptions {
-        force: true,
-        ..opts
-    };
+    let mut index = SessionIndex::new();
+    index.codex = PathBuf::new();
+    let broken = index.write("broken.jsonl", "wombat broken");
+    append_log(&broken, "\ninvalid JSON\n");
     let broken = broken.to_str().unwrap();
     let unread_codex_root_note = "codex root could not be fully read; some sessions may be missing from the index. check that the root is an absolute path and check the directory's permissions and access, then re-run `recall index`";
     let parse_loss_note = format!(
         "{broken}: skipped 1 invalid JSON line(s) and 0 invalid UTF-8 line(s); repair the source file, then rerun `recall index` (use `recall rebuild` if size and mtime are unchanged)"
     );
 
-    let failed = index_and_report_with(&Some(db_path.clone()), &opts, || {
-        Ok(Arc::new(embedder::MockEmbedder::failing_after(1)) as Arc<dyn Embed>)
-    })
-    .unwrap();
+    let failed = index.run(false, || {
+        Ok(Arc::new(embedder::MockEmbedder::failing_after(1)))
+    });
 
     assert_eq!(
         render_text_notes(&failed),
@@ -604,11 +590,8 @@ fn parse_loss_notes_come_after_the_embedding_root_and_preserved_notes_of_the_sam
         ])
     );
 
-    index_and_report_with(&Some(db_path.clone()), &opts, mock_loader).unwrap();
-    let rebuilt = index_and_report_with(&Some(db_path.clone()), &rebuild_opts, || {
-        Err(DegradedReason::NotInstalled)
-    })
-    .unwrap();
+    index.run(false, mock_loader);
+    let rebuilt = index.run(true, missing_model);
 
     assert!(render_text_notes(&rebuilt).is_empty());
     let rebuilt = printed_envelope(&rebuilt);
