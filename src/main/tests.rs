@@ -12,51 +12,45 @@ fn search_without_a_query_or_file_is_rejected_when_arguments_are_parsed() {
 }
 
 #[test]
-fn rebuild_parses_as_its_own_subcommand() {
-    let cli = Cli::try_parse_from(["recall", "rebuild"]).unwrap();
-    assert_matches!(cli.command, Some(Command::Rebuild { .. }));
+fn explicit_commands_and_search_shorthand_reach_the_cli_parser() {
+    let parse = |args: &[&str]| parse_cli(args.iter().map(OsString::from).collect()).unwrap();
+    assert_matches!(
+        parse(&["recall", "rebuild"]).command,
+        Some(Command::Rebuild { .. })
+    );
+    for (args, fix) in [
+        (&["recall", "doctor"][..], false),
+        (&["recall", "doctor", "--fix"], true),
+    ] {
+        assert_matches!(parse(args).command, Some(Command::Doctor { fix: actual }) if actual == fix);
+    }
+    assert_matches!(parse(&["recall", "embed"]).command, Some(Command::Search(args)) if args.query.as_deref() == Some("embed"));
+    let cli = parse(&[
+        "recall",
+        "--json",
+        "--db-path",
+        "doctor",
+        "--model-manifest=x",
+        "embed",
+        "--limit",
+        "2",
+    ]);
+    assert!(cli.json);
+    assert_eq!(cli.db_path.as_deref(), Some(Path::new("doctor")));
+    assert_eq!(cli.model_manifest.as_deref(), Some(Path::new("x")));
+    assert_matches!(cli.command, Some(Command::Search(args)) if args.query.as_deref() == Some("embed") && args.limit == 2);
 }
 
 #[test]
-fn rebuild_is_not_rewritten_into_a_search_query() {
-    let args: Vec<OsString> = ["recall", "rebuild"].iter().map(OsString::from).collect();
-    assert!(try_expand_shorthand(&args).is_none());
-}
-
-#[test]
-fn doctor_recognized_by_shorthand_expansion() {
-    let args: Vec<OsString> = ["recall", "doctor"].iter().map(OsString::from).collect();
-    assert!(try_expand_shorthand(&args).is_none());
-    let cli = Cli::try_parse_from(["recall", "doctor"]).unwrap();
-    assert_matches!(cli.command, Some(Command::Doctor { fix: false }));
-}
-
-#[test]
-fn doctor_fix_flag_parses() {
-    let cli = Cli::try_parse_from(["recall", "doctor", "--fix"]).unwrap();
-    assert_matches!(cli.command, Some(Command::Doctor { fix: true }));
-}
-
-#[test]
-fn embed_token_shorthand_expands_to_search() {
-    let args: Vec<OsString> = ["recall", "embed"].iter().map(OsString::from).collect();
-    let expected: Vec<OsString> = ["recall", "search", "embed"]
-        .iter()
-        .map(OsString::from)
-        .collect();
-    assert_eq!(try_expand_shorthand(&args), Some(expected));
-}
-
-#[test]
-fn known_subcommands_covers_every_clap_subcommand() {
+fn shorthand_leaves_every_registered_command_including_help_unchanged() {
     use clap::CommandFactory;
-    for sub in Cli::command().get_subcommands() {
-        let name = sub.get_name();
-        assert!(
-            KNOWN_SUBCOMMANDS.contains(&name),
-            "clap subcommand `{name}` is missing from KNOWN_SUBCOMMANDS; \
-                 shorthand expansion will rewrite `recall {name}` to a search query"
-        );
+    let mut cli = Cli::command();
+    cli.build();
+    for sub in cli.get_subcommands() {
+        let expected = ["recall", sub.get_name()].map(OsString::from);
+        let mut args = expected.to_vec();
+        expand_shorthand(&mut args);
+        assert_eq!(args, expected);
     }
 }
 
