@@ -1,8 +1,7 @@
-use super::digest_hex;
+use super::{cache::cache_bases, digest_hex};
 use sha2::{Digest, Sha256};
 use std::{
     env,
-    ffi::OsStr,
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -20,28 +19,7 @@ pub(super) fn record_key<'a>(fields: impl IntoIterator<Item = &'a [u8]>) -> Stri
 }
 
 pub(super) fn host_state_dir(leaf: &str) -> Option<PathBuf> {
-    state_dir(
-        env::var_os("HF_HOME").as_deref(),
-        env::var_os("XDG_CACHE_HOME").as_deref(),
-        env::var_os("HOME").as_deref(),
-        leaf,
-    )
-}
-
-fn state_dir(
-    hf_home: Option<&OsStr>,
-    xdg_cache_home: Option<&OsStr>,
-    home: Option<&OsStr>,
-    leaf: &str,
-) -> Option<PathBuf> {
-    let base = hf_home
-        .map(PathBuf::from)
-        .or_else(|| {
-            xdg_cache_home
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-        })
-        .or_else(|| home.map(|home| Path::new(home).join(".cache")))?;
+    let base = cache_bases(env::var_os("HOME")).next()?;
     Some(base.join("recall").join(leaf))
 }
 
@@ -73,7 +51,3 @@ pub(super) fn write_atomically(target: &Path, contents: &str) -> io::Result<()> 
     }
     result
 }
-
-#[cfg(test)]
-#[path = "record_tests.rs"]
-mod tests;

@@ -26,6 +26,7 @@ fn child(root: &Path, mode: &str) -> Command {
         command.env_remove(key);
     }
     command
+        .current_dir(root)
         .env("HOME", root)
         .env("__MODEL_CACHE_TEST_ROOT", root)
         .env("__MODEL_CACHE_TEST_MODE", mode);
@@ -50,12 +51,23 @@ fn cache_child() {
     let cache = cache_dir(&spec);
     match mode.as_str() {
         "paths" => {
-            let expected = PathBuf::from(env::var_os("__MODEL_CACHE_TEST_BASE").unwrap());
-            assert_eq!(cache.parent().unwrap(), expected.join("embedding-models"));
+            let expected = env::var_os("__MODEL_CACHE_TEST_BASE").map(PathBuf::from);
+            for leaf in ["probe", "verified-artifacts"] {
+                assert_eq!(
+                    super::super::host_state_dir(leaf),
+                    expected.as_ref().map(|p| p.join("recall").join(leaf))
+                );
+            }
+            let base = expected.unwrap_or_else(|| ".cache".into());
+            assert_eq!(cache.parent().unwrap(), base.join("embedding-models"));
             assert_eq!(cache.file_name().unwrap().len(), 64);
         }
         "override" => {
             assert_eq!(cache, home.join("explicit-recall"));
+            assert_eq!(
+                super::super::host_state_dir("probe"),
+                Some(home.join("hf/recall/probe"))
+            );
             assert!(cached_artifacts(&spec, &cache).unwrap().is_none());
             assert!(!cache.exists());
             fs::create_dir(&cache).unwrap();
@@ -81,8 +93,12 @@ fn cache_child() {
                 b"shared weights"
             );
             #[cfg(unix)]
-            for name in ["model.gguf", "tokenizer.json"] {
-                same_file(&source.join(name), &cache.join(name));
+            {
+                same_file(&source.join("model.gguf"), &cache.join("model.gguf"));
+                same_file(
+                    &home.join("xdg/embedding-models/old/tokenizer.json"),
+                    &cache.join("tokenizer.json"),
+                );
             }
             fs::rename(cache.join("model.gguf"), cache.join("saved-model")).unwrap();
             fs::write(cache.join("model.gguf"), b"corrupt").unwrap();
@@ -138,30 +154,33 @@ fn cache_key_ignores_encoder_identity_but_separates_different_artifacts() {
 fn cache_respects_hf_xdg_home_and_explicit_overrides() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    for (hf, xdg, expected) in [
+    for (vars, expected) in [
         (
-            Some(root.join("hf")),
-            Some(root.join("xdg")),
-            root.join("hf"),
+            vec![("HF_HOME", "/hf"), ("XDG_CACHE_HOME", "/xdg")],
+            Some("/hf"),
         ),
-        (None, Some(root.join("xdg")), root.join("xdg")),
-        (None, Some(PathBuf::from("relative")), root.join(".cache")),
-        (None, None, root.join(".cache")),
+        (
+            vec![("HF_HOME", "relative"), ("XDG_CACHE_HOME", "/xdg")],
+            Some("relative"),
+        ),
+        (vec![("HF_HOME", "")], Some("")),
+        (vec![("XDG_CACHE_HOME", "/xdg")], Some("/xdg")),
+        (
+            vec![("XDG_CACHE_HOME", "relative"), ("HOME", "/home/u")],
+            Some("/home/u/.cache"),
+        ),
+        (vec![("HOME", "")], Some(".cache")),
+        (vec![], None),
     ] {
         let mut command = child(root, "paths");
-        if let Some(hf) = hf {
-            command.env("HF_HOME", hf);
+        command
+            .env_remove("HOME")
+            .env_remove("__MODEL_CACHE_TEST_BASE")
+            .envs(vars);
+        if let Some(expected) = expected {
+            command.env("__MODEL_CACHE_TEST_BASE", expected);
         }
-        if let Some(xdg) = xdg {
-            command.env("XDG_CACHE_HOME", xdg);
-        }
-        assert!(
-            command
-                .env("__MODEL_CACHE_TEST_BASE", expected)
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(command.status().unwrap().success());
     }
     let legacy = root.join(".cache/recall/models/valid");
     fs::create_dir_all(&legacy).unwrap();
@@ -186,17 +205,27 @@ fn legacy_recall_cache_is_verified_and_reused_offline_without_copying() {
     fs::create_dir_all(&valid).unwrap();
     fs::create_dir_all(&corrupt).unwrap();
     fs::write(valid.join("model.gguf"), b"shared weights").unwrap();
-    fs::write(valid.join("tokenizer.json"), b"shared tokenizer").unwrap();
+    let tokenizer = root.join("xdg/embedding-models/old");
+    fs::create_dir_all(&tokenizer).unwrap();
+    fs::write(tokenizer.join("tokenizer.json"), b"shared tokenizer").unwrap();
     fs::write(corrupt.join("model.gguf"), b"invalid legacy model").unwrap();
     fs::write(corrupt.join("tokenizer.json"), b"invalid legacy tokenizer").unwrap();
-    assert!(
-        child(root, "reuse")
-            .env("HF_HOME", root.join("new-hf"))
-            .status()
-            .unwrap()
-            .success(),
-        "a newly configured cache root still discovers the original home cache"
-    );
+    for hf in ["new-hf", "without-home"] {
+        let mut command = child(root, "reuse");
+        if hf == "without-home" {
+            command.env_remove("HOME");
+        } else {
+            command.current_dir(&tokenizer);
+        }
+        assert!(
+            command
+                .env("HF_HOME", root.join(hf))
+                .env("XDG_CACHE_HOME", root.join("xdg"))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
     assert_eq!(
         fs::read(corrupt.join("model.gguf")).unwrap(),
         b"invalid legacy model"

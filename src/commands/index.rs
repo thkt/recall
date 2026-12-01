@@ -254,20 +254,22 @@ where
 
 fn compact_index(conn: &Connection, observer: &index_observer::Observer) {
     let compaction = observer.stage("compaction");
-    match compact(conn) {
-        Ok(Compaction::WalEmptied) => compaction.finish("complete"),
+    let warning = match compact(conn) {
+        Ok(Compaction::WalEmptied) => return compaction.finish("complete"),
         Ok(Compaction::WalStillRead) => {
             compaction.finish("compacted; write-ahead log not emptied");
-            observer.warn("compacted the index, but could not empty its write-ahead log because another connection is still reading it; searches may stay slower until the next `recall index` writes to the index");
+            "compacted the index, but could not empty its write-ahead log because another connection is still reading it; searches may stay slower until the next `recall index` writes to the index"
         }
         Err(error) => {
             compaction.finish("failed; indexed data kept uncompacted");
-            observer.warn(&format!(
+            &format!(
                 "could not compact the index ({}); indexed sessions and embeddings are kept, and the next `recall rebuild` or `recall index` that ingests {} or more files compacts it again",
-                format!("{error:#}").replace(['\n', '\r'], " "), indexer::BULK_RUN_MIN_FILES
-            ))
+                format!("{error:#}").replace(['\n', '\r'], " "),
+                indexer::BULK_RUN_MIN_FILES
+            )
         }
-    }
+    };
+    observer.warn(warning);
 }
 
 fn load_and_probe_embedder<F>(

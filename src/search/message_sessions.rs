@@ -53,7 +53,7 @@ impl TextHits {
         }
     }
 
-    fn record_error(&mut self, error: rusqlite::Error) {
+    pub(super) fn record_error(&mut self, error: rusqlite::Error) {
         self.errors += 1;
         self.first_error.get_or_insert(error);
     }

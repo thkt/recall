@@ -246,7 +246,7 @@ fn a_failed_not_filter_drops_the_vector_only_sessions_and_marks_the_vector_searc
     ]);
     conn.execute_batch("DROP TABLE messages_data").unwrap();
     let text_hits = HashMap::from([("text-hit".to_owned(), None)]);
-    let mut merged = vec![("text-hit".to_owned(), 1.0), ("vec-only".to_owned(), 0.5)];
+    let mut merged = vec![("text-hit", 1.0), ("vec-only", 0.5)];
 
     let degraded = drop_vec_only_sessions_matching_not(
         &conn,
@@ -256,10 +256,7 @@ fn a_failed_not_filter_drops_the_vector_only_sessions_and_marks_the_vector_searc
         &mut merged,
     );
 
-    assert_eq!(
-        (merged, degraded),
-        (vec![("text-hit".to_owned(), 1.0)], true)
-    );
+    assert_eq!((merged, degraded), (vec![("text-hit", 1.0)], true));
 }
 
 fn hybrid_result_count_and_embed_calls(conn: &Connection, query: &str) -> (usize, usize) {

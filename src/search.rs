@@ -183,7 +183,6 @@ struct KeywordSessions {
     hits: TextHits,
     order: Vec<(String, f64)>,
     candidates: HashMap<String, Option<DecodedSession>>,
-    unreadable_rows: bool,
 }
 
 fn find_keyword_sessions(
@@ -194,9 +193,6 @@ fn find_keyword_sessions(
     now_ms: i64,
 ) -> Result<KeywordSessions> {
     let mut hits = message_sessions.matches(conn, fts_query);
-    let mut first_error = hits.first_error.take();
-    let mut row_errors = hits.errors;
-    let not_text_ids = hits.not_text_ids;
     let rows = filtered_keyword_rows(conn, &hits, opts, now_ms)?;
 
     let mut order = Vec::new();
@@ -226,21 +222,18 @@ fn find_keyword_sessions(
                 };
                 candidates.insert(session_id, decoded);
             }
-            Err(e) => {
-                first_error.get_or_insert(e);
-                row_errors += 1;
-            }
+            Err(e) => hits.record_error(e),
         }
     }
-    if let Some(err) = first_error {
+    if let Some(err) = &hits.first_error {
         if order.is_empty() {
-            return Err(candidate_query_error(&err));
+            return Err(candidate_query_error(err));
         }
-        warn!(row_errors, %err, "rows skipped during search");
+        warn!(row_errors = hits.errors, %err, "rows skipped during search");
     }
-    if not_text_ids > 0 {
+    if hits.not_text_ids > 0 {
         warn!(
-            not_text_ids,
+            not_text_ids = hits.not_text_ids,
             "matches whose session id is not UTF-8 text skipped"
         );
     }
@@ -257,7 +250,6 @@ fn find_keyword_sessions(
         hits,
         order,
         candidates,
-        unreadable_rows: row_errors > 0 || not_text_ids > 0,
     })
 }
 
@@ -410,18 +402,18 @@ fn drop_vec_only_sessions_matching_not(
     message_sessions: &MessageSessions,
     not_operands: &[String],
     keyword: &HashMap<String, Option<DecodedSession>>,
-    merged: &mut Vec<(String, f64)>,
+    merged: &mut Vec<(&str, f64)>,
 ) -> bool {
-    if not_operands.is_empty() || merged.iter().all(|(id, _)| keyword.contains_key(id)) {
+    if not_operands.is_empty() || merged.iter().all(|(id, _)| keyword.contains_key(*id)) {
         return false;
     }
     let matches = message_sessions.matches(conn, &not_operands.join(" OR "));
     if let Some(error) = matches.first_error {
         warn!(%error, "NOT filter on vector results failed, using text search only");
-        merged.retain(|(id, _)| keyword.contains_key(id));
+        merged.retain(|(id, _)| keyword.contains_key(*id));
         return true;
     }
-    merged.retain(|(id, _)| keyword.contains_key(id) || !matches.sessions.contains_key(id));
+    merged.retain(|(id, _)| keyword.contains_key(*id) || !matches.sessions.contains_key(*id));
     false
 }
 
@@ -528,10 +520,8 @@ pub fn search_awaiting_embedder<'e>(
         hits,
         order,
         mut candidates,
-        unreadable_rows,
     } = found;
-    let mut vec_chunks = HashMap::new();
-    let (scores, ranking, vec_degraded) = match vectors {
+    let ((sessions, metadata_incomplete), vec_chunks, vec_degraded) = match vectors {
         Ok(Some(vectors)) => {
             let mut fused = rrf_merge_sessions(
                 order.iter().map(|(id, rank)| (id.as_str(), *rank)),
@@ -546,39 +536,33 @@ pub fn search_awaiting_embedder<'e>(
             );
             let vector_only: Vec<_> = fused
                 .iter()
-                .map(|(id, _)| id.as_str())
+                .map(|&(id, _)| id)
                 .filter(|id| !candidates.contains_key(*id))
                 .collect();
             fetch_vector_metadata(conn, &vector_only, &mut candidates)?;
-            vec_chunks = vectors
+            let ranked = ranked_sessions(fused, candidates, Ranking::Fused, opts.limit, now_ms);
+            let chunks = vectors
                 .into_iter()
                 .map(|v| (v.session_id, v.chunk_id))
                 .collect();
-            (fused, Ranking::Fused, degraded)
+            (ranked, chunks, degraded)
         }
         unavailable @ (Ok(None) | Err(_)) => {
-            let scores = order
-                .into_iter()
-                .map(|(id, rank)| {
-                    debug_assert!(rank < 0.0, "expected a negative FTS bm25 rank");
-                    (id, -rank)
-                })
-                .collect();
-            (scores, Ranking::Keyword, unavailable.is_err())
+            let scores = order.into_iter().map(|(id, rank)| {
+                debug_assert!(rank < 0.0, "expected a negative FTS bm25 rank");
+                (id, -rank)
+            });
+            (
+                ranked_sessions(scores, candidates, Ranking::Keyword, opts.limit, now_ms),
+                HashMap::new(),
+                unavailable.is_err(),
+            )
         }
     };
-    let (sessions, results_incomplete) = ranked_sessions(
-        scores,
-        candidates,
-        ranking,
-        opts.limit,
-        now_ms,
-        unreadable_rows,
-    );
     Ok(SearchOutcome {
         results: excerpt::fetch_chunks(conn, fts_query, &hits, sessions, &vec_chunks)?,
         vec_degraded,
-        results_incomplete,
+        results_incomplete: metadata_incomplete || hits.errors > 0 || hits.not_text_ids > 0,
     })
 }
 
@@ -589,17 +573,16 @@ enum Ranking {
 }
 
 fn ranked_sessions(
-    scores: Vec<(String, f64)>,
+    scores: impl IntoIterator<Item = (impl AsRef<str>, f64)>,
     mut candidates: HashMap<String, Option<DecodedSession>>,
     ranking: Ranking,
     limit: usize,
     now_ms: i64,
-    unreadable_rows: bool,
 ) -> (Vec<SessionData>, bool) {
     let mut readable = Vec::new();
     let mut best_skipped: Option<f64> = None;
     for (id, score) in scores {
-        let factor = match candidates.remove(&id).flatten() {
+        let factor = match candidates.remove(id.as_ref()).flatten() {
             Some(DecodedSession::Known(session)) => {
                 let adjusted = score * hybrid::recency_factor(now_ms, session.timestamp);
                 readable.push((session, adjusted));
@@ -619,9 +602,8 @@ fn ranked_sessions(
             Ranking::Fused => Ordering::Equal,
         })
     });
-    let results_incomplete = unreadable_rows
-        || best_skipped
-            .is_some_and(|best| readable.get(limit - 1).is_none_or(|(_, cut)| best >= *cut));
+    let results_incomplete = best_skipped
+        .is_some_and(|best| readable.get(limit - 1).is_none_or(|(_, cut)| best >= *cut));
     let sessions = readable.into_iter().take(limit).map(|(s, _)| s).collect();
     (sessions, results_incomplete)
 }

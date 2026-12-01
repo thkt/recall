@@ -219,25 +219,6 @@ fn recency_lifts_a_new_session_over_somewhat_better_older_text_matches() {
 }
 
 #[test]
-fn sessions_that_match_equally_at_the_same_time_are_listed_in_session_id_order() {
-    let (_dir, conn) = setup_test_db();
-    for sid in ["m", "z", "a", "q"] {
-        insert_session(&conn, sid, "claude", "/proj", NOW_MS);
-        insert_message(&conn, sid, "user", "authentication flow");
-    }
-    let one = SearchOptions {
-        limit: 1,
-        ..at_now()
-    };
-
-    assert_eq!(
-        ids(&search(&conn, "authentication", &at_now()).unwrap()),
-        ["a", "m", "q", "z"]
-    );
-    assert_eq!(ids(&search(&conn, "authentication", &one).unwrap()), ["a"]);
-}
-
-#[test]
 fn a_tie_created_by_recency_keeps_the_original_fused_order() {
     let (_dir, conn) = setup_test_db();
     // Text length gives z rank 0 and a rank 12 on the keyword leg.
@@ -263,100 +244,54 @@ fn a_tie_created_by_recency_keeps_the_original_fused_order() {
 }
 
 #[test]
-fn sessions_found_equally_by_the_vector_search_are_listed_in_session_id_order() {
+fn tied_keyword_and_vector_groups_share_mean_ranks_then_use_session_and_chunk_ids() {
     let (_dir, conn) = setup_test_db();
-    for (chunk_id, sid) in [(1, "m"), (2, "z"), (3, "a"), (4, "q")] {
-        insert_session(&conn, sid, "claude", "/proj", NOW_MS);
-        insert_message(&conn, sid, "user", "unrelated weather topic");
-        insert_chunk(&conn, chunk_id, sid, "authentication");
+    let query = "authentication";
+    for id in ["i", "a", "d"] {
+        insert_user_session(&conn, id, NOW_MS, query);
     }
-
+    insert_user_session(&conn, "j", NOW_MS, "unrelated");
+    insert_chunk(&conn, 99, "j", query);
     assert_eq!(
-        ids(&hybrid_search(&conn, "authentication").results),
-        ["a", "m", "q", "z"]
+        ids(&hybrid_search(&conn, query).results),
+        ["j", "a", "d", "i"]
     );
-}
 
-#[test]
-fn the_excerpt_of_two_chunks_at_the_same_vector_distance_is_the_one_with_the_smaller_id() {
-    let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "s1", NOW_MS, "unrelated weather topic");
-    insert_chunk(&conn, 1, "s1", "authentication");
-    insert_chunk(&conn, 2, "s1", "authentication");
-
-    let results = hybrid_search(&conn, "authentication").results;
-
-    assert_eq!(found(&results), [("s1", "authentication", Some(1))]);
-}
-
-#[test]
-fn a_text_match_and_a_vector_match_that_fuse_equally_are_listed_in_session_id_order() {
-    let (_dir, conn) = setup_test_db();
-    for sid in ["a", "d", "e", "h", "i"] {
-        insert_session(&conn, sid, "claude", "/proj", NOW_MS);
-        insert_message(&conn, sid, "user", "authentication flow");
+    for id in ["h", "e"] {
+        insert_user_session(&conn, id, NOW_MS, query);
     }
-    for (chunk_id, sid) in [(1, "b"), (2, "c"), (3, "f"), (4, "g"), (5, "j")] {
-        insert_session(&conn, sid, "claude", "/proj", NOW_MS);
-        insert_message(&conn, sid, "user", "unrelated weather topic");
-        insert_chunk(&conn, chunk_id, sid, "authentication");
+    for (chunk, id) in [(7, "g"), (6, "f"), (2, "b"), (3, "c")] {
+        insert_user_session(&conn, id, NOW_MS, "unrelated");
+        insert_chunk(&conn, chunk, id, query);
     }
-
+    insert_chunk(&conn, 10, "j", query);
     assert_eq!(
-        ids(&hybrid_search(&conn, "authentication").results),
+        ids(&search(&conn, query, &at_now()).unwrap()),
+        ["a", "d", "e", "h", "i"]
+    );
+    assert_eq!(ids(&authentication_at_limit(&conn, None, 1).results), ["a"]);
+    let vector_only = hybrid_search(&conn, "unmatchedneedle");
+    assert_eq!(ids(&vector_only.results), ["b", "c", "f", "g", "j"]);
+    let mixed = hybrid_search(&conn, query);
+    assert_eq!(
+        ids(&mixed.results),
         ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]
     );
+    assert_eq!(found(&mixed.results).last(), Some(&("j", query, Some(10))));
 }
 
 #[test]
-fn sessions_that_match_the_text_equally_are_ordered_by_the_vector_search() {
-    let (_dir, conn) = setup_test_db();
-    for sid in ["a", "b"] {
-        insert_session(&conn, sid, "claude", "/proj", NOW_MS);
-        insert_message(&conn, sid, "user", "authentication flow");
+fn a_tie_on_either_search_leg_is_broken_by_the_other_leg() {
+    let query = "authentication";
+    let lower_rank = "authentication flow described in a longer message";
+    for (text_a, chunk_a) in [(query, lower_rank), (lower_rank, query)] {
+        let (_dir, conn) = setup_test_db();
+        insert_user_session(&conn, "a", NOW_MS, text_a);
+        insert_user_session(&conn, "b", NOW_MS, query);
+        insert_chunk(&conn, 1, "a", chunk_a);
+        insert_chunk(&conn, 2, "b", query);
+        assert_eq!(ids(&hybrid_search(&conn, query).results), ["b", "a"]);
     }
-    insert_chunk(&conn, 1, "a", "authentication flow review");
-    insert_chunk(&conn, 2, "b", "authentication");
-
-    assert_eq!(
-        ids(&hybrid_search(&conn, "authentication").results),
-        ["b", "a"]
-    );
-}
-
-#[test]
-fn sessions_found_equally_by_the_vector_search_are_ordered_by_the_text_search() {
-    let (_dir, conn) = setup_test_db();
-    for (sid, message) in [
-        ("a", "authentication flow described in a longer message"),
-        ("b", "authentication flow"),
-    ] {
-        insert_session(&conn, sid, "claude", "/proj", NOW_MS);
-        insert_message(&conn, sid, "user", message);
-    }
-    insert_chunk(&conn, 1, "a", "authentication");
-    insert_chunk(&conn, 2, "b", "authentication");
-
-    assert_eq!(
-        ids(&hybrid_search(&conn, "authentication").results),
-        ["b", "a"]
-    );
-}
-
-#[test]
-fn three_equal_text_matches_share_the_middle_rank_and_follow_the_first_vector_match() {
-    let (_dir, conn) = setup_test_db();
-    for sid in ["a", "b", "c"] {
-        insert_session(&conn, sid, "claude", "/proj", NOW_MS);
-        insert_message(&conn, sid, "user", "authentication flow");
-    }
-    insert_user_session(&conn, "z", NOW_MS, "unrelated weather topic");
-    insert_chunk(&conn, 1, "z", "authentication");
-
-    assert_eq!(
-        ids(&hybrid_search(&conn, "authentication").results),
-        ["z", "a", "b", "c"]
-    );
 }
 
 fn assert_ranked_prefixes(conn: &Connection, model: Option<&dyn Embed>, first: &str, count: usize) {
@@ -786,26 +721,27 @@ fn a_missing_session_that_could_rank_first_marks_text_and_vector_results_incompl
 }
 
 #[test]
-fn an_unreadable_message_row_flags_incomplete_and_keeps_the_rest() {
+fn null_message_owners_only_raise_a_candidate_error_when_the_filter_keeps_them() {
     let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "s1", NOW_MS, "authentication flow");
     insert_null_session_id_message(&conn, "authentication token");
-
-    let past_the_session_type_filter_that_would_drop_the_null_row = SearchOptions {
+    let opts = SearchOptions {
         include_automated: true,
         ..at_now()
     };
-    let outcome = search_with_embedder(
-        &conn,
-        "authentication",
-        &past_the_session_type_filter_that_would_drop_the_null_row,
-        None,
-    )
-    .unwrap();
+    let run = |opts: &SearchOptions| search_with_embedder(&conn, "authentication", opts, None);
+    let filtered = run(&at_now()).unwrap();
+    assert!(filtered.results.is_empty() && !filtered.results_incomplete);
+    let error = run(&opts).err().unwrap();
+    assert!(
+        matches!(error.downcast_ref::<RecallError>(), Some(RecallError::DataError(message))
+             if message.contains("Invalid column type Null")),
+        "{error}"
+    );
 
-    assert_eq!(ids(&outcome.results), ["s1"]);
-    assert!(!outcome.vec_degraded);
-    assert!(outcome.results_incomplete);
+    insert_user_session(&conn, "s1", NOW_MS, "authentication flow");
+    let mixed = run(&opts).unwrap();
+    assert_eq!(ids(&mixed.results), ["s1"]);
+    assert!(!mixed.vec_degraded && mixed.results_incomplete);
 }
 
 #[test]

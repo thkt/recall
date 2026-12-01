@@ -3,32 +3,23 @@ use anyhow::{Result, ensure};
 use reqwest::blocking::Client;
 use sha2::{Digest, Sha256};
 use std::{
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     io::ErrorKind,
     path::{Path, PathBuf},
     process,
     time::Duration,
 };
 
-fn home_cache() -> PathBuf {
-    env::var_os("HOME")
+pub(super) fn cache_bases(home: Option<OsString>) -> impl Iterator<Item = PathBuf> {
+    let hf = env::var_os("HF_HOME").map(PathBuf::from);
+    let xdg = env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
-        .unwrap_or_default()
-        .join(".cache")
-}
-
-fn cache_bases() -> Vec<PathBuf> {
-    let mut bases = Vec::new();
-    if let Some(hf) = env::var_os("HF_HOME") {
-        bases.push(PathBuf::from(hf));
-    }
-    if let Some(xdg) = env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
-        && xdg.is_absolute()
-    {
-        bases.push(xdg);
-    }
-    bases.push(home_cache());
-    bases
+        .filter(|path| path.is_absolute());
+    hf.into_iter()
+        .chain(xdg)
+        .chain(home.into_iter().map(|home| Path::new(&home).join(".cache")))
 }
 
 pub(super) fn artifact_identity(spec: &ModelSpec) -> String {
@@ -42,7 +33,9 @@ pub(super) fn cache_dir(spec: &ModelSpec) -> PathBuf {
     env::var_os("RECALL_MODEL_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            cache_bases()[0]
+            cache_bases(env::var_os("HOME"))
+                .next()
+                .unwrap_or_else(|| ".cache".into())
                 .join("embedding-models")
                 .join(artifact_identity(spec))
         })
@@ -50,7 +43,8 @@ pub(super) fn cache_dir(spec: &ModelSpec) -> PathBuf {
 
 fn legacy_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    for base in cache_bases() {
+    // Legacy artifacts also used a working-directory cache when HOME was unset.
+    for base in cache_bases(Some(env::var_os("HOME").unwrap_or_default())) {
         for path in [base.join("embedding-models"), base.join("recall/models")] {
             if let Ok(entries) = fs::read_dir(path) {
                 dirs.extend(entries.flatten().map(|entry| entry.path()));

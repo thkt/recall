@@ -18,15 +18,15 @@ pub(crate) fn recency_factor(now_ms: i64, ts: Option<i64>) -> f64 {
 pub(crate) fn rrf_merge_sessions<'a>(
     fts_hits: impl IntoIterator<Item = (&'a str, f64)>,
     vec_hits: impl IntoIterator<Item = (&'a str, f64)>,
-) -> Vec<(String, f64)> {
-    let mut scores: HashMap<String, f64> = HashMap::new();
+) -> Vec<(&'a str, f64)> {
+    let mut scores = HashMap::new();
     let fts_hits: Vec<_> = fts_hits.into_iter().collect();
     let vec_hits: Vec<_> = vec_hits.into_iter().collect();
     for (sid, rank) in tied_ranks(&fts_hits).chain(tied_ranks(&vec_hits)) {
-        *scores.entry(sid.to_owned()).or_default() += 1.0 / (60.0 + rank);
+        *scores.entry(sid).or_default() += 1.0 / (60.0 + rank);
     }
-    let mut result: Vec<_> = scores.into_iter().collect();
-    result.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut result: Vec<(&str, f64)> = scores.into_iter().collect();
+    result.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     result
 }
 

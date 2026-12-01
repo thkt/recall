@@ -1365,55 +1365,6 @@ fn settling_reports_the_read_error_the_file_backfill_records_in_the_same_run() {
     );
 }
 
-#[test]
-fn a_failed_chunk_completion_rolls_back_the_whole_pass_and_the_next_pass_chunks_every_session() {
-    let (_dir, mut conn) = setup_test_db();
-    seed_session(&conn, "empty");
-    seed_session(&conn, "s1");
-    seed_message(&conn, "user", "question");
-    conn.execute_batch(
-        "CREATE TEMP TRIGGER fail_completion BEFORE UPDATE OF chunks_indexed ON sessions
-         WHEN NEW.session_id = 's1'
-         BEGIN SELECT RAISE(ABORT, 'injected completion failure'); END;",
-    )
-    .unwrap();
-    let (observer, lines) = recording();
-
-    let error = index_chunks_observed(&mut conn, &observer).err().unwrap();
-
-    assert_eq!(error.to_string(), "injected completion failure");
-    assert!(collect_strings(&conn, "SELECT content FROM qa_chunks").is_empty());
-    assert_eq!(
-        stable_lines(&lines.borrow()),
-        [
-            "index: chunking: started (not yet complete)",
-            "index: chunking: unfinished; only earlier commit notifications confirm saves"
-        ]
-    );
-    assert_eq!(
-        observer.snapshot()["counts"],
-        serde_json::json!({
-            "chunks_created_committed": 0,
-            "sessions_chunk_pending": 2,
-            "sessions_chunk_remaining": 2,
-            "sessions_chunked_committed": 0,
-        })
-    );
-
-    conn.execute_batch("DROP TRIGGER fail_completion;").unwrap();
-    let retry = Observer::default();
-    index_chunks_observed(&mut conn, &retry).unwrap();
-    assert_eq!(
-        retry.snapshot()["counts"],
-        completed_chunk_counts(2, 1, 1),
-        "the empty session chunked before the failure is pending again"
-    );
-    assert_eq!(
-        collect_strings(&conn, "SELECT content FROM qa_chunks"),
-        ["question"]
-    );
-}
-
 fn completed_chunk_counts(sessions: usize, empty: usize, chunks: usize) -> serde_json::Value {
     serde_json::json!({
         "chunks_created_committed": chunks,
@@ -1425,17 +1376,21 @@ fn completed_chunk_counts(sessions: usize, empty: usize, chunks: usize) -> serde
 }
 
 fn assert_no_pending_chunks(conn: &mut Connection) {
+    // SQLite resolves the missing table only if the pass attempts to read messages.
+    conn.execute_batch("CREATE TEMP VIEW messages AS SELECT * FROM unexpected_message_read")
+        .unwrap();
     let (observer, lines) = recording();
-    let stats = index_chunks_observed(conn, &observer).unwrap();
-    assert_eq!(stats.chunks_created, 0);
+    let stats = index_chunks_observed(conn, &observer)
+        .unwrap_or_else(|e| panic!("an idle pass must leave messages untouched: {e}"));
+    conn.execute_batch("DROP VIEW temp.messages").unwrap();
     assert_eq!(
         (
-            stats.message_scans,
+            stats.chunks_created,
+            stats.message_scans(),
             stats.message_batches,
             stats.messages_read
         ),
-        (0, 0, 0),
-        "an idle pass costs no FTS scan, no body batch and no message read"
+        (0, 0, 0, 0)
     );
     assert_eq!(
         stable_lines(&lines.borrow()),
@@ -1451,15 +1406,9 @@ fn assert_no_pending_chunks(conn: &mut Connection) {
 }
 
 #[test]
-fn chunk_pass_with_nothing_pending_reports_no_pending_sessions_and_zero_counts() {
+fn a_failed_chunk_pass_rolls_back_before_a_retry_reports_the_committed_chunks() {
     let (_dir, mut conn) = setup_test_db();
     assert_no_pending_chunks(&mut conn);
-}
-
-#[test]
-fn chunk_pass_with_pending_sessions_reports_its_stage_lines_and_counts_and_stores_each_chunk_with_its_message_range()
- {
-    let (_dir, mut conn) = setup_test_db();
     seed_session(&conn, "empty");
     seed_session(&conn, "empty2");
     seed_session(&conn, "s1");
@@ -1470,6 +1419,45 @@ fn chunk_pass_with_pending_sessions_reports_its_stage_lines_and_counts_and_store
     .unwrap();
     seed_message(&conn, "user", "question");
     seed_message(&conn, "unknown-role", "dropped text");
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER fail_completion BEFORE UPDATE OF chunks_indexed ON sessions
+         WHEN NEW.session_id = 's1'
+         BEGIN SELECT RAISE(ABORT, 'injected completion failure'); END;",
+    )
+    .unwrap();
+    let (observer, lines) = recording();
+
+    let error = index_chunks_observed(&mut conn, &observer).err();
+    assert_eq!(
+        error.map(|e| e.to_string()).as_deref(),
+        Some("injected completion failure")
+    );
+    assert!(collect_strings(&conn, "SELECT content FROM qa_chunks").is_empty());
+    assert_eq!(
+        query_i64(
+            &conn,
+            "SELECT count(*) FROM sessions WHERE chunks_indexed IS NULL"
+        ),
+        3
+    );
+    assert_eq!(
+        stable_lines(&lines.borrow()),
+        [
+            "index: chunking: started (not yet complete)",
+            "index: chunking: unfinished; only earlier commit notifications confirm saves"
+        ]
+    );
+    assert_eq!(
+        observer.snapshot()["counts"],
+        serde_json::json!({
+            "chunks_created_committed": 0,
+            "sessions_chunk_pending": 3,
+            "sessions_chunk_remaining": 3,
+            "sessions_chunked_committed": 0,
+        })
+    );
+
+    conn.execute_batch("DROP TRIGGER fail_completion;").unwrap();
     let (observer, lines) = recording();
 
     let stats = index_chunks_observed(&mut conn, &observer).unwrap();
@@ -1592,20 +1580,13 @@ fn chunk_batches_of_65_interleaved_sessions_preserve_order_and_search_ranges() {
         0,
         "every chunk's rowid range runs from its own session's first message to its last"
     );
-    let sessions = 65;
-    let turns_per_session = 4;
-    let sessions_per_body_batch = 64;
     assert_eq!(
         (
-            stats.message_scans,
+            stats.message_scans(),
             stats.message_batches,
             stats.messages_read
         ),
-        (
-            1,
-            usize::div_ceil(sessions, sessions_per_body_batch),
-            sessions * turns_per_session
-        ),
+        (1, 2, 260),
         "one FTS scan stages every pending message, the sessions cross the 64-session limit into two body batches, and each message is fetched once"
     );
     // why-not: whole plan rows, because index names and the FTS5 index string change with the SQLite version and schema

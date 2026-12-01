@@ -6,7 +6,7 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
-use crate::db::{collect_strings, open_db, seed_chunk_vector};
+use crate::db::{collect_strings, seed_chunk_vector};
 use crate::output::render_text_notes;
 use crate::test_support::{mock_loader, printed_envelope, vec_chunk_count};
 use crate::{parser, search};

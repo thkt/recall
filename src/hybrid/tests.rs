@@ -3,43 +3,30 @@ use super::*;
 const NOW_MS: i64 = 1_750_000_000_000;
 
 #[test]
-fn fusion_ranks_a_session_found_by_both_searches_above_sessions_found_by_one() {
-    let merged = rrf_merge_sessions([("A", -2.0), ("B", -1.0)], [("B", 0.1), ("C", 0.2)]);
-
+fn fusion_adds_each_legs_reciprocal_mean_rank_and_orders_score_ties_by_session_id() {
+    let text = [("a", -2.0), ("b", -1.0)];
+    let vectors = [("b", 0.1), ("c", 0.2)];
+    let first = 1.0 / 60.0;
+    let second = 1.0 / 61.0;
+    assert_eq!(rrf_merge_sessions([], []), []);
     assert_eq!(
-        merged.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
-        ["B", "A", "C"]
+        rrf_merge_sessions([], vectors),
+        [("b", first), ("c", second)]
     );
-}
-
-#[test]
-fn fusion_of_vector_hits_alone_keeps_their_rank_order() {
-    let merged = rrf_merge_sessions([], [("B", 0.1), ("A", 0.2)]);
-
     assert_eq!(
-        merged.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
-        ["B", "A"]
+        rrf_merge_sessions(text, vectors),
+        [("b", second + first), ("a", first), ("c", second)]
     );
-}
-
-#[test]
-fn sessions_tied_in_one_search_share_the_mean_of_the_positions_they_span() {
-    let merged = rrf_merge_sessions([("x", 1.0), ("y", 2.0), ("z", 2.0), ("w", 3.0)], []);
-
+    let ties = [("x", 1.0), ("z", 2.0), ("y", 2.0), ("w", 3.0)];
     assert_eq!(
-        merged,
+        rrf_merge_sessions(ties, []),
         [
-            ("x".to_owned(), 1.0 / 60.0),
-            ("y".to_owned(), 1.0 / 61.5),
-            ("z".to_owned(), 1.0 / 61.5),
-            ("w".to_owned(), 1.0 / 63.0),
+            ("x", first),
+            ("y", 1.0 / 61.5),
+            ("z", 1.0 / 61.5),
+            ("w", 1.0 / 63.0),
         ]
     );
-}
-
-#[test]
-fn fusion_of_no_hits_is_empty() {
-    assert!(rrf_merge_sessions([], []).is_empty());
 }
 
 #[test]
