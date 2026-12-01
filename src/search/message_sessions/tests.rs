@@ -11,7 +11,10 @@ fn rowid_lookup_returns_exactly_the_sole_inclusive_range_owner() {
         ("single", 16, 16),
         ("duplicate-a", 18, 20),
         ("duplicate-b", 18, 20),
+        ("same-id", 21, 24),
+        ("same-id", 22, 25),
         ("low", i64::MIN, i64::MIN),
+        ("negative", -4, -2),
         ("high", i64::MAX - 1, i64::MAX),
     ];
     let owners = RangeOwners::from_ranges(
@@ -21,7 +24,7 @@ fn rowid_lookup_returns_exactly_the_sole_inclusive_range_owner() {
             .collect(),
     );
 
-    for rowid in (0..=21).chain([i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX]) {
+    for rowid in (-5..=26).chain([i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX]) {
         let matches: Vec<_> = ranges
             .iter()
             .filter(|&&(_, lo, hi)| (lo..=hi).contains(&rowid))

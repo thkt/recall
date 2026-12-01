@@ -4,7 +4,9 @@ use super::{CurrentSession, SearchOptions};
 use crate::date::MS_PER_DAY;
 
 pub(super) fn anon_placeholders(n: usize) -> String {
-    vec!["?"; n].join(",")
+    let mut placeholders = "?,".repeat(n);
+    placeholders.pop();
+    placeholders
 }
 
 fn escape_like(s: &str) -> String {

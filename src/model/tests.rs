@@ -222,40 +222,21 @@ fn changing_an_encoder_field_preserves_the_previous_index_and_binds_a_new_one() 
 }
 
 #[test]
-fn probe_command_hands_the_child_the_parent_verified_artifact_root() {
-    let root = Path::new("/verified/artifacts");
-
-    let command = probe_command(Path::new("/bin/recall"), root, "{}");
-
+fn probe_child_uses_the_parent_verified_root_without_rehashing() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("model.gguf"), b"not the pinned bytes").unwrap();
+    fs::write(dir.path().join("tokenizer.json"), b"{}").unwrap();
+    let command = probe_command(Path::new("/bin/recall"), dir.path(), "{}");
     let handed = command
         .get_envs()
         .find(|(key, _)| *key == "__RECALL_GEMMA_ARTIFACTS")
-        .and_then(|(_, value)| value);
-    assert_eq!(handed, Some(root.as_os_str()));
-}
-
-#[test]
-fn probe_child_uses_the_handed_root_without_rehashing_it() {
-    let dir = tempfile::TempDir::new().unwrap();
-    fs::write(dir.path().join("model.gguf"), b"not the pinned bytes").unwrap();
-    fs::write(dir.path().join("tokenizer.json"), b"{}").unwrap();
-
-    let artifacts = probe_artifacts(Some(dir.path().as_os_str().to_owned())).unwrap();
-
-    assert_eq!(
-        artifacts,
-        dir.path(),
-        "the parent already verified these bytes, so the child must not re-check them"
-    );
-}
-
-#[test]
-fn probe_child_without_a_handed_root_is_an_error() {
-    let error = probe_artifacts(None).expect_err("a missing root must fail");
-
+        .and_then(|(_, value)| value.map(OsString::from));
+    assert_eq!(probe_artifacts(handed).unwrap(), dir.path());
     assert!(
-        error.to_string().contains("__RECALL_GEMMA_ARTIFACTS"),
-        "{error}"
+        probe_artifacts(None)
+            .unwrap_err()
+            .to_string()
+            .contains("__RECALL_GEMMA_ARTIFACTS")
     );
 }
 
@@ -314,22 +295,6 @@ impl FakeHost {
         self.artifacts.set(CachedArtifacts::Verified);
     }
 
-    pub(crate) fn run<R>(&self, f: impl FnOnce(&LoadSteps<'_>) -> R) -> R {
-        let probe = |_: &Path| {
-            self.probes.set(self.probes.get() + 1);
-            (self.probe_result)()
-        };
-        let load = |_: &Path| {
-            self.loads.set(self.loads.get() + 1);
-            (self.model)()
-        };
-        f(&LoadSteps {
-            probe: &probe,
-            gpu_available: &self.gpu,
-            load: &load,
-        })
-    }
-
     pub(crate) fn serve<R>(
         &self,
         root: &Path,
@@ -353,18 +318,27 @@ impl FakeHost {
         records_dir: &Path,
         f: impl FnOnce(&ModelHost<'_>) -> R,
     ) -> R {
-        self.run(|steps| {
-            let probe_records = || {
+        let probe = |_: &Path| {
+            self.probes.set(self.probes.get() + 1);
+            (self.probe_result)()
+        };
+        let load = |_: &Path| {
+            self.loads.set(self.loads.get() + 1);
+            (self.model)()
+        };
+        f(&ModelHost {
+            resolve_when_needed: resolve,
+            probe_records: &|| {
                 Some(ProbeRecords::new(
                     records_dir.to_path_buf(),
                     "env".to_owned(),
                 ))
-            };
-            f(&ModelHost {
-                resolve_when_needed: resolve,
-                probe_records: &probe_records,
-                steps,
-            })
+            },
+            steps: &LoadSteps {
+                probe: &probe,
+                gpu_available: &self.gpu,
+                load: &load,
+            },
         })
     }
 }
@@ -378,41 +352,62 @@ fn probe_record_transitions_from_cold_to_trusted_and_stays_disabled_after_a_cras
     let dir = tempfile::tempdir().unwrap();
     let probe_dir = dir.path().join("probe");
     let records = ProbeRecords::new(probe_dir.clone(), "env".to_owned());
-    let host = FakeHost::healthy();
-    let search = || host.serve(dir.path(), &probe_dir, search_loader);
+    let model = Arc::new(MockEmbedder::new());
+    let loads = SharedCell::new(0);
+    let probes = SharedCell::new(0);
+    let host = ModelHost {
+        resolve_when_needed: &|_| {
+            Ok(ResolvedArtifacts {
+                root: dir.path().to_owned(),
+                trusted_record: None,
+            })
+        },
+        probe_records: &|| Some(ProbeRecords::new(probe_dir.clone(), "env".to_owned())),
+        steps: &LoadSteps {
+            load: &|_| {
+                loads.set(loads.get() + 1);
+                Ok(model.clone())
+            },
+            probe: &|_| {
+                probes.set(probes.get() + 1);
+                Ok(true)
+            },
+            gpu_available: &|| {
+                assert!(
+                    fs::read_dir(&probe_dir)?
+                        .flatten()
+                        .any(|e| e.path().extension().is_some_and(|s| s == "running"))
+                );
+                Ok(true)
+            },
+        },
+    };
 
-    search().unwrap();
-    assert_eq!(host.probes.get(), 1);
-    search().unwrap();
-    assert_eq!((host.probes.get(), host.loads.get()), (1, 2));
+    host.load_for_search().unwrap();
+    host.load_for_search().unwrap();
+    assert_eq!((probes.get(), loads.get(), model.calls()), (1, 2, 2));
     assert!(
         records.may_skip(),
         "a finished skipped load keeps the record"
     );
 
-    host.serve(dir.path(), &probe_dir, |h| {
-        h.load(ArtifactCheck::HashAndRecord)
-    })
-    .unwrap();
-    assert_eq!(host.probes.get(), 2, "explicit validation always probes");
+    host.load_probing().unwrap();
+    assert_eq!(probes.get(), 2, "explicit validation always probes");
     assert!(records.may_skip());
 
     drop(records.begin_skipped_load().unwrap());
-    for probes in [3, 4] {
-        search().unwrap();
-        assert_eq!(host.probes.get(), probes);
+    for count in [3, 4] {
+        host.load_for_search().unwrap();
+        assert_eq!(probes.get(), count);
         assert!(!probe_dir.join("env.ok").exists());
     }
-
-    host.serve(dir.path(), &probe_dir, |h| {
-        ModelHost {
-            probe_records: &|| None,
-            ..*h
-        }
-        .load_for_search()
-    })
+    ModelHost {
+        probe_records: &|| None,
+        ..host
+    }
+    .load_for_search()
     .unwrap();
-    assert_eq!(host.probes.get(), 5);
+    assert_eq!((probes.get(), loads.get(), model.calls()), (5, 6, 3));
 }
 
 #[test]

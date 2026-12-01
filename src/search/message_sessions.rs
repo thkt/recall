@@ -65,46 +65,38 @@ pub(super) enum MessageSessions {
 }
 
 pub(super) struct RangeOwners {
-    segments: Vec<(i128, Option<usize>)>,
-    session_ids: Vec<String>,
+    ranges: Vec<(String, i64, i64)>,
+    // For each prefix ordered by start, the farthest-reaching owner and the next farthest end.
+    leaders: Vec<(usize, i64)>,
 }
 
 impl RangeOwners {
-    fn from_ranges(ranges: Vec<(String, i64, i64)>) -> Self {
-        let mut events = Vec::new();
-        let mut session_ids = Vec::with_capacity(ranges.len());
-        for (i, (session_id, lo, hi)) in ranges.into_iter().enumerate() {
-            session_ids.push(session_id);
-            if lo <= hi {
-                events.push((i128::from(lo), 1_isize, i));
-                events.push((i128::from(hi) + 1, -1, i));
+    fn from_ranges(mut ranges: Vec<(String, i64, i64)>) -> Self {
+        ranges.retain(|&(_, lo, hi)| lo <= hi);
+        ranges.sort_unstable_by_key(|range| range.1);
+        let mut leaders = Vec::with_capacity(ranges.len());
+        let mut farthest = 0;
+        let mut second = i64::MIN;
+        for (i, &(_, _, end)) in ranges.iter().enumerate() {
+            if i > 0 {
+                let previous = ranges[farthest].2;
+                if end > previous {
+                    second = previous;
+                    farthest = i;
+                } else {
+                    second = second.max(end);
+                }
             }
+            leaders.push((farthest, second));
         }
-        events.sort_unstable_by_key(|&(at, _, _)| at);
-        let mut segments = Vec::new();
-        let mut active = 0;
-        let mut owner_xor = 0;
-        for boundary in events.chunk_by(|a, b| a.0 == b.0) {
-            for &(_, delta, index) in boundary {
-                active += delta;
-                // Each index toggles on entry and exit. When one remains, its XOR is the index.
-                owner_xor ^= index;
-            }
-            segments.push((boundary[0].0, (active == 1).then_some(owner_xor)));
-        }
-        Self {
-            segments,
-            session_ids,
-        }
+        Self { ranges, leaders }
     }
 
     fn sole_owner(&self, rowid: i64) -> Option<&str> {
-        let segment = self
-            .segments
-            .partition_point(|&(start, _)| start <= i128::from(rowid))
-            .checked_sub(1)?;
-        let owner = self.segments[segment].1?;
-        Some(&self.session_ids[owner])
+        let count = self.ranges.partition_point(|range| range.1 <= rowid);
+        let (owner, second) = *self.leaders[..count].last()?;
+        let (id, _, end) = &self.ranges[owner];
+        (*end >= rowid && (count == 1 || second < rowid)).then_some(id)
     }
 }
 

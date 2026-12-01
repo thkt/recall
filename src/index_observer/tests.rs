@@ -1,8 +1,7 @@
 use std::fs;
-use std::rc::Rc;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
 use super::*;
 use crate::commands::index::index_and_report_observed;
@@ -14,300 +13,285 @@ use crate::model::DegradedReason;
 use tempfile::TempDir;
 
 #[test]
-fn index_runs_keep_their_stage_order_for_ready_unavailable_legacy_and_failed_backfill_runs() {
-    let dir = TempDir::new().unwrap();
-    let source = dir.path().join("source");
-    fs::create_dir(&source).unwrap();
-    fs::write(
-        source.join("session.jsonl"),
-        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"question\"},\"timestamp\":\"2026-03-01T00:00:00Z\"}\n",
-    )
-    .unwrap();
-    let absent = dir.path().join("absent");
-    let opts = IndexOptions::incremental(&source, &absent);
-    let db = dir.path().join("index.db");
-    let run = |loader: Result<Arc<dyn Embed>, DegradedReason>| {
-        let (observer, lines) = recording();
-        let outcome = index_and_report_observed(
-            &Some(db.clone()),
-            &opts,
-            || loader,
-            EmbedOptions::default(),
-            observer,
+fn a_stage_ends_once_and_accounts_for_its_time_before_reporting_the_outcome() {
+    for (finish, work_panics, reporter_panics) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, false, true),
+        (false, false, true),
+    ] {
+        let lines = Rc::new(RefCell::new(Vec::new()));
+        let output = Rc::clone(&lines);
+        let observer = Observer::with_reporter(move |line| {
+            output.borrow_mut().push(line.to_owned());
+            if reporter_panics && (line.contains(": saved (") || line.contains(": unfinished;")) {
+                panic!("injected reporter failure");
+            }
+        });
+        observer.add_seconds("save", 1.0);
+        let start = Instant::now() - Duration::from_secs(2);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut stage = observer.stage("save");
+            stage.start = start;
+            if finish {
+                stage.finish("saved");
+            } else if work_panics {
+                panic!("injected work failure");
+            }
+        }));
+        assert_eq!(result.is_err(), work_panics || reporter_panics);
+        assert!((3.0..=1.0 + start.elapsed().as_secs_f64()).contains(&observer.seconds("save")));
+        let expected = if finish {
+            "index: save: saved"
+        } else {
+            "index: save: unfinished; only earlier commit notifications confirm saves"
+        };
+        assert_eq!(
+            stable_lines(&lines.borrow()),
+            ["index: save: started (not yet complete)", expected]
         );
-        let summary = lines.borrow_mut().pop().unwrap();
-        let observations = summary.strip_prefix("index: observations: ").unwrap();
-        if let Ok(output) = &outcome {
-            assert_eq!(observations, output.data["observations"].to_string());
-        }
-        let stable: Vec<String> = stable_lines(&lines.borrow())
-            .into_iter()
-            .map(|line| match line.split_once("embedding counts:") {
-                Some((prefix, _)) => format!("{prefix}embedding counts"),
-                None => line,
-            })
-            .collect();
-        (outcome, stable)
-    };
-    let expected = |probe_state: &str, from_chunking: &[&str]| -> Vec<String> {
-        let probe_line = format!("model_load_probe: {probe_state}");
-        [
-            "total: started (not yet complete)",
-            "database_open: started (not yet complete)",
-            "database_open: complete",
-            "model_load_probe: started (not yet complete)",
-            probe_line.as_str(),
-            "fts_transaction: started (not yet complete)",
-            "enumeration: started (not yet complete)",
-            "enumeration: complete; unavailable roots reported separately",
-            "index_prepare: started (not yet complete)",
-            "index_prepare: complete",
-            "parse_fts: started (not yet complete)",
-            "parse_fts: processed=1/1 unprocessed=0 committed=0",
-            "parse_fts: processed; awaiting FTS transaction commit",
-            "fts_transaction: committed",
-            "fts_finalize: started (not yet complete)",
-            "fts_finalize: complete",
-            "chunking: started (not yet complete)",
-        ]
-        .iter()
-        .chain(from_chunking)
-        .map(|line| format!("index: {line}"))
-        .collect()
-    };
-    let ready = || -> Result<Arc<dyn Embed>, DegradedReason> { Ok(Arc::new(MockEmbedder::new())) };
-
-    let (outcome, first_lines) = run(ready());
-    let outcome = outcome.unwrap();
-    assert_eq!(outcome.data["embedded"], 1);
-    assert_eq!(outcome.data["failed_count"], 0);
-    assert_eq!(outcome.data["observations"]["counts"]["sessions_stored"], 1);
-    assert_eq!(
-        first_lines,
-        expected(
-            "ready",
-            &[
-                "chunking: processed=1/1 unprocessed=0 committed=0",
-                "chunking: committed",
-                "legacy_backfill: started (not yet complete)",
-                "legacy_backfill: committed",
-                "pending_extraction: started (not yet complete)",
-                "pending_extraction: complete; identity snapshot",
-                "embedding counts",
-                "pending_extraction: started (not yet complete)",
-                "pending_extraction: page loaded",
-                "inference: started (not yet complete)",
-                "inference: complete; not saved",
-                "embedding_db_save: started (not yet complete)",
-                "embedding_db_save: committed",
-                "embedding counts",
-                "total: complete; see counts for deferred or failed work",
-            ],
-        )
-    );
-
-    let (outcome, unavailable_lines) = run(Err(DegradedReason::NotInstalled));
-    let outcome = outcome.unwrap();
-    let note = &outcome.notes[0].text;
-    assert!(note.contains("recall model download"), "{note}");
-    assert_eq!(
-        unavailable_lines,
-        expected(
-            "unavailable; embedding deferred",
-            &[
-                "chunking: no pending sessions",
-                "legacy_backfill: started (not yet complete)",
-                "legacy_backfill: committed",
-                "pending_extraction: started (not yet complete)",
-                "pending_extraction: complete",
-                "embedding counts",
-                "total: complete; see counts for deferred or failed work",
-            ],
-        )
-    );
-
-    let (outcome, probe_failed_lines) = run(Ok(Arc::new(MockEmbedder::failing_after(0))));
-    let outcome = outcome.unwrap();
-    let note = &outcome.notes[0].text;
-    assert!(note.contains("unavailable"), "{note}");
-    assert!(!note.contains("download"), "{note}");
-    assert_eq!(probe_failed_lines, unavailable_lines);
-
-    let conn = open_db(&db).unwrap();
-    conn.execute_batch(
-        "UPDATE sessions SET files_scanned = NULL;
-         UPDATE qa_chunks SET src_rowid_lo = NULL, src_rowid_hi = NULL;",
-    )
-    .unwrap();
-    let (outcome, legacy_lines) = run(ready());
-    outcome.unwrap();
-    assert_eq!(
-        legacy_lines,
-        expected(
-            "ready",
-            &[
-                "chunking: no pending sessions",
-                "legacy_backfill: started (not yet complete)",
-                "legacy_backfill: committed",
-                "pending_extraction: started (not yet complete)",
-                "pending_extraction: complete; identity snapshot",
-                "embedding counts",
-                "total: complete; see counts for deferred or failed work",
-            ],
-        )
-    );
-    let unlinked: i64 = conn
-        .query_row(
-            "SELECT (SELECT count(*) FROM sessions WHERE files_scanned IS NULL)
-                  + (SELECT count(*) FROM qa_chunks WHERE src_rowid_lo IS NULL)",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(unlinked, 0, "both legacy backfills must complete");
-
-    conn.execute_batch(
-        "UPDATE sessions SET files_scanned = NULL;
-         CREATE TRIGGER fail_backfill BEFORE UPDATE OF files_scanned ON sessions
-         BEGIN SELECT RAISE(ABORT, 'injected backfill failure'); END;",
-    )
-    .unwrap();
-    let (outcome, failed_lines) = run(ready());
-    let error = outcome.expect_err("the backfill must fail");
-    assert!(error.to_string().contains("injected backfill failure"));
-    assert_eq!(
-        failed_lines,
-        expected(
-            "ready",
-            &[
-                "chunking: no pending sessions",
-                "legacy_backfill: started (not yet complete)",
-                "legacy_backfill: unfinished; only earlier commit notifications confirm saves",
-                "total: unfinished; only earlier commit notifications confirm saves",
-            ],
-        )
-    );
+        let summary = format!("index: observations: {}", observer.snapshot());
+        drop(observer);
+        assert_eq!(lines.borrow()[2..], [summary]);
+    }
 }
 
 #[test]
-fn slow_loader_is_announced_before_work_and_run_counts_distinguish_changes() {
+fn intermediate_progress_is_throttled_but_completed_progress_is_always_reported() {
+    let (observer, lines) = recording();
+    let stage = observer.stage("parse");
+    stage.progress(1, 4);
+    stage.last.set(Instant::now() - Duration::from_secs(2));
+    stage.progress(2, 4);
+    stage.progress(3, 4);
+    stage.progress(4, 4);
+    stage.progress(0, 0);
+    stage.last.set(Instant::now() - Duration::from_secs(2));
+    stage.progress(5, 4);
+    assert_eq!(
+        lines.borrow()[1..],
+        [
+            "index: parse: processed=2/4 unprocessed=2 committed=0",
+            "index: parse: processed=4/4 unprocessed=0 committed=0",
+            "index: parse: processed=0/0 unprocessed=0 committed=0",
+            "index: parse: processed=5/4 unprocessed=0 committed=0",
+        ]
+    );
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Run {
+    First,
+    Unchanged,
+    Appended,
+    Unavailable,
+    FailedBackfill,
+}
+
+impl Run {
+    fn expected(self) -> String {
+        let probe = if self == Self::Unavailable {
+            "unavailable; embedding deferred"
+        } else {
+            "ready"
+        };
+        let mut trace = format!(
+            "index: total: started (not yet complete)
+index: database_open: started (not yet complete)
+index: database_open: complete
+index: model_load_probe: started (not yet complete)
+index: model_load_probe: {probe}
+index: fts_transaction: started (not yet complete)
+index: enumeration: started (not yet complete)
+index: enumeration: complete; unavailable roots reported separately
+index: index_prepare: started (not yet complete)
+index: index_prepare: complete
+index: parse_fts: started (not yet complete)
+index: parse_fts: processed=1/1 unprocessed=0 committed=0
+index: parse_fts: processed; awaiting FTS transaction commit
+index: fts_transaction: committed
+index: fts_finalize: started (not yet complete)
+index: fts_finalize: complete
+index: chunking: started (not yet complete)
+"
+        );
+        trace.push_str(if self == Self::First {
+            "index: chunking: processed=1/1 unprocessed=0 committed=0\nindex: chunking: committed\n"
+        } else {
+            "index: chunking: no pending sessions\n"
+        });
+        trace.push_str("index: legacy_backfill: started (not yet complete)\n");
+        if self == Self::FailedBackfill {
+            trace.push_str("index: legacy_backfill: unfinished; only earlier commit notifications confirm saves\nindex: total: unfinished; only earlier commit notifications confirm saves");
+            return trace;
+        }
+        trace.push_str("index: legacy_backfill: committed\nindex: pending_extraction: started (not yet complete)\n");
+        trace.push_str(if self == Self::Unavailable {
+            "index: pending_extraction: complete\n"
+        } else {
+            "index: pending_extraction: complete; identity snapshot\n"
+        });
+        trace.push_str("index: embedding counts\n");
+        if matches!(self, Self::First | Self::Appended) {
+            trace.push_str(
+                "index: pending_extraction: started (not yet complete)
+index: pending_extraction: page loaded
+index: inference: started (not yet complete)
+index: inference: complete; not saved
+index: embedding_db_save: started (not yet complete)
+index: embedding_db_save: committed
+index: embedding counts
+",
+            );
+        }
+        trace.push_str("index: total: complete; see counts for deferred or failed work");
+        trace
+    }
+}
+
+#[test]
+fn index_announces_its_work_in_order_and_each_commit_is_visible_to_another_reader() {
     let dir = TempDir::new().unwrap();
     let source = dir.path().join("source");
     fs::create_dir(&source).unwrap();
     let file = source.join("session.jsonl");
-    let line = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"PRIVATE_BODY_SENTINEL\"}}\n";
+    let line = r#"{"type":"user","message":{"role":"user","content":"PRIVATE_BODY_SENTINEL"}}"#;
     fs::write(&file, line).unwrap();
     let absent = dir.path().join("absent");
-    let opts = IndexOptions::incremental(&source, &absent);
-    let db = Some(dir.path().join("index.db"));
-    for (run, updated, unchanged, checked_stages) in [
-        (
-            0,
-            1,
-            0,
-            vec!["fts_transaction", "chunking", "embedding_db_save"],
-        ),
-        (1, 0, 1, vec!["fts_transaction"]),
-        (2, 1, 0, vec!["fts_transaction", "embedding_db_save"]),
-    ] {
-        if run == 2 {
-            fs::write(&file, line.repeat(2)).unwrap();
-        }
+    let options = IndexOptions::incremental(&source, &absent);
+    let db = dir.path().join("index.db");
+    let run = |kind: Run, messages: i64, model: Result<Arc<dyn Embed>, DegradedReason>| {
         let lines = Rc::new(RefCell::new(Vec::new()));
         let output = Rc::clone(&lines);
-        let checked = Rc::new(RefCell::new(Vec::new()));
-        let checked_by_reporter = Rc::clone(&checked);
-        let db_file = db.as_ref().unwrap().clone();
+        let path = db.clone();
         let observer = Observer::with_reporter(move |line| {
             output.borrow_mut().push(line.to_owned());
             let Some((stage, _)) = line
                 .strip_prefix("index: ")
-                .and_then(|text| text.split_once(": committed ("))
+                .and_then(|s| s.split_once(": committed ("))
             else {
                 return;
             };
-            let (query, expected) = match stage {
-                "fts_transaction" => (
-                    "SELECT count(*) FROM messages",
-                    if run == 2 { 2 } else { 1 },
-                ),
+            let (sql, expected) = match stage {
+                "fts_transaction" => ("SELECT count(*) FROM messages", messages),
                 "chunking" => (
-                    "SELECT (SELECT count(*) FROM sessions WHERE chunks_indexed = 2) = 1
-                                 AND EXISTS (SELECT 1 FROM qa_chunks)",
+                    "SELECT (SELECT count(*) FROM sessions WHERE chunks_indexed = 2) = 1 AND EXISTS (SELECT 1 FROM qa_chunks)",
                     1,
                 ),
                 "embedding_db_save" => ("SELECT EXISTS (SELECT 1 FROM vec_chunks)", 1),
                 _ => return,
             };
-            let (reader, _) = open_db_readonly(&db_file).unwrap();
-            let visible = reader
-                .query_row(query, [], |row| row.get::<_, i64>(0))
-                .unwrap();
+            let (reader, _) = open_db_readonly(&path).unwrap();
             assert_eq!(
-                visible, expected,
+                reader.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap(),
+                expected,
                 "another connection must see {stage} committed"
             );
-            checked_by_reporter.borrow_mut().push(stage.to_owned());
         });
         let outcome = index_and_report_observed(
-            &db,
-            &opts,
+            &Some(db.clone()),
+            &options,
             || {
-                let started = |stage: &str| lines.borrow().iter().any(|line| line.contains(stage));
-                assert!(started("model_load_probe: started"));
-                assert!(!started("enumeration: started"));
+                let lines = lines.borrow();
+                assert!(
+                    lines
+                        .iter()
+                        .any(|l| l.contains("model_load_probe: started"))
+                );
+                assert!(!lines.iter().any(|l| l.contains("enumeration: started")));
                 thread::sleep(Duration::from_millis(20));
-                Ok(Arc::new(MockEmbedder::new()))
+                model
             },
             EmbedOptions::default(),
             observer,
-        )
-        .unwrap();
-        assert_eq!(*checked.borrow(), checked_stages, "run {run}");
-        let observations = &outcome.data["observations"];
-        assert!(
-            observations["seconds"]["model_load_probe"]
-                .as_f64()
-                .unwrap()
-                >= 0.020
         );
-        let counts = &observations["counts"];
-        assert_eq!(counts["files_discovered"], 1);
-        assert_eq!(counts["files_updated"], updated);
-        assert_eq!(counts["files_updated_committed"], updated);
-        assert_eq!(counts["files_unchanged"], unchanged);
-        assert_eq!(counts["files_remaining"], 0);
-        assert_eq!(counts["chunks_remaining_snapshot"], 0);
-        assert_eq!(counts["inference_chunks"], updated);
-        assert_eq!(counts["inference_batches"], updated);
-        assert_eq!(counts["embeddings_reused_committed"], usize::from(run == 2));
-        let lines = lines.borrow();
-        let position = |text: &str| lines.iter().position(|line| line.contains(text)).unwrap();
-        assert!(position("fts_transaction: committed") < position("chunking: started"));
-        assert!(position("pending_extraction: started") < position("pending_extraction: complete"));
-        if updated > 0 {
-            assert!(
-                position("embedding counts:") < position("inference: started"),
-                "known pending totals must be visible during the first inference"
-            );
-        } else {
-            assert_eq!(counts["chunks_pending_snapshot"], 0);
-            assert_eq!(counts["chunks_unattempted"], 0);
-            assert_eq!(counts["chunks_saved"], 0);
-            assert_eq!(
-                lines
-                    .iter()
-                    .filter(|line| line.contains("embedding counts:"))
-                    .count(),
-                1,
-                "an empty pending set still needs its initial counts"
-            );
-            assert!(!lines.iter().any(|line| line.contains("inference: started")));
+        let mut lines = lines.borrow_mut();
+        let summary = lines.pop().unwrap();
+        let observed = summary.strip_prefix("index: observations: ").unwrap();
+        assert!(
+            !summary.contains("PRIVATE_BODY_SENTINEL")
+                && !lines.iter().any(|l| l.contains("PRIVATE_BODY_SENTINEL"))
+        );
+        let actual: Vec<_> = stable_lines(&lines)
+            .into_iter()
+            .map(|line| {
+                if line.starts_with("index: embedding counts: ") {
+                    "index: embedding counts".to_owned()
+                } else {
+                    line
+                }
+            })
+            .collect();
+        assert_eq!(actual.join("\n"), kind.expected());
+        if let Ok(output) = &outcome {
+            let snapshot = &output.data["observations"];
+            assert_eq!(observed, snapshot.to_string());
+            assert!(snapshot["seconds"]["model_load_probe"].as_f64().unwrap() >= 0.020);
+            if kind != Run::Unavailable {
+                let counts = &snapshot["counts"];
+                let updated = usize::from(kind != Run::Unchanged);
+                for (name, value) in [
+                    ("files_discovered", 1),
+                    ("files_updated", updated),
+                    ("files_updated_committed", updated),
+                    ("files_unchanged", 1 - updated),
+                    ("files_remaining", 0),
+                    ("chunks_remaining_snapshot", 0),
+                    ("inference_chunks", updated),
+                    ("inference_batches", updated),
+                    (
+                        "embeddings_reused_committed",
+                        usize::from(kind == Run::Appended),
+                    ),
+                ] {
+                    assert_eq!(counts[name], value, "{name}");
+                }
+                if kind == Run::Unchanged {
+                    for key in [
+                        "chunks_pending_snapshot",
+                        "chunks_unattempted",
+                        "chunks_saved",
+                    ] {
+                        assert_eq!(counts[key], 0, "{key}");
+                    }
+                }
+            }
         }
-        assert!(
-            !lines
-                .iter()
-                .any(|line| line.contains("PRIVATE_BODY_SENTINEL"))
-        );
+        outcome
+    };
+    let ready = || -> Result<Arc<dyn Embed>, DegradedReason> { Ok(Arc::new(MockEmbedder::new())) };
+    let first = run(Run::First, 1, ready()).unwrap();
+    assert_eq!(first.data["embedded"], 1);
+    assert_eq!(first.data["failed_count"], 0);
+    assert_eq!(first.data["observations"]["counts"]["sessions_stored"], 1);
+    run(Run::Unchanged, 1, ready()).unwrap();
+    fs::write(&file, format!("{line}\n{line}\n")).unwrap();
+    run(Run::Appended, 2, ready()).unwrap();
+    for (loader, missing) in [
+        (Err(DegradedReason::NotInstalled), true),
+        (
+            Ok(Arc::new(MockEmbedder::failing_after(0)) as Arc<dyn Embed>),
+            false,
+        ),
+    ] {
+        let output = run(Run::Unavailable, 2, loader).unwrap();
+        let note = &output.notes[0].text;
+        assert_eq!(note.contains("recall model download"), missing);
+        if !missing {
+            assert!(
+                note.contains("unavailable") && !note.contains("download"),
+                "{note}"
+            );
+        }
     }
+
+    let conn = open_db(&db).unwrap();
+    conn.execute_batch("UPDATE sessions SET files_scanned=NULL; UPDATE qa_chunks SET src_rowid_lo=NULL, src_rowid_hi=NULL;").unwrap();
+    run(Run::Unchanged, 2, ready()).unwrap();
+    let unlinked: i64 = conn.query_row("SELECT (SELECT count(*) FROM sessions WHERE files_scanned IS NULL) + (SELECT count(*) FROM qa_chunks WHERE src_rowid_lo IS NULL)",[],|r| r.get(0)).unwrap();
+    assert_eq!(unlinked, 0, "both legacy backfills must complete");
+    conn.execute_batch("UPDATE sessions SET files_scanned=NULL; CREATE TRIGGER fail_backfill BEFORE UPDATE OF files_scanned ON sessions BEGIN SELECT RAISE(ABORT, 'injected backfill failure'); END;").unwrap();
+    let err = run(Run::FailedBackfill, 2, ready()).unwrap_err();
+    assert!(err.to_string().contains("injected backfill failure"));
 }

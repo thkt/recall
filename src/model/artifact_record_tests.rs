@@ -94,9 +94,16 @@ fn no_recover() -> Result<(), RecallError> {
 fn search_rechecks_only_the_missing_record() {
     let model = SyntheticModel::new();
     let host = FakeHost::healthy();
+    assert_eq!(
+        model.resolve(ArtifactCheck::TrustRecord).unwrap().root,
+        model.root
+    );
     model.search(&host).unwrap();
     assert_eq!((model.hashes.get(), host.probes.get()), (1, 1));
 
+    let reused = model.resolve(ArtifactCheck::TrustRecord).unwrap();
+    assert_eq!(reused.root, model.root);
+    assert!(reused.trusted_record.is_some());
     fs::remove_file(model.record_path()).unwrap();
     model.search(&host).unwrap();
     assert_eq!((model.hashes.get(), host.probes.get()), (2, 1));
@@ -104,24 +111,6 @@ fn search_rechecks_only_the_missing_record() {
     fs::remove_file(model.probe_dir().join("env.ok")).unwrap();
     model.search(&host).unwrap();
     assert_eq!((model.hashes.get(), host.probes.get()), (2, 2));
-}
-
-#[test]
-fn search_after_a_passed_check_returns_the_same_directory_without_hashing() {
-    let model = SyntheticModel::new();
-
-    let first = model.resolve(ArtifactCheck::TrustRecord).unwrap();
-    let second = model.resolve(ArtifactCheck::TrustRecord).unwrap();
-
-    assert_eq!(
-        (
-            model.hashes.get(),
-            first.root,
-            second.root,
-            second.trusted_record.is_some()
-        ),
-        (1, model.root.clone(), model.root.clone(), true)
-    );
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 #[cfg(test)]
@@ -63,8 +63,8 @@ impl Observer {
             observer: self,
             name,
             start: Instant::now(),
-            last: RefCell::new(Instant::now()),
-            finished: false,
+            last: Cell::new(Instant::now()),
+            state: "unfinished; only earlier commit notifications confirm saves",
         }
     }
 
@@ -105,16 +105,16 @@ pub(crate) struct Stage<'a> {
     observer: &'a Observer,
     name: &'static str,
     start: Instant,
-    last: RefCell<Instant>,
-    finished: bool,
+    last: Cell<Instant>,
+    state: &'static str,
 }
 
 impl Stage<'_> {
     pub(crate) fn progress(&self, processed: usize, total: usize) {
-        if processed != total && self.last.borrow().elapsed() < Duration::from_secs(1) {
+        if processed != total && self.last.get().elapsed() < Duration::from_secs(1) {
             return;
         }
-        *self.last.borrow_mut() = Instant::now();
+        self.last.set(Instant::now());
         self.observer.emit(&format!(
             "index: {}: processed={processed}/{total} unprocessed={} committed=0",
             self.name,
@@ -123,21 +123,18 @@ impl Stage<'_> {
     }
 
     pub(crate) fn finish(mut self, state: &'static str) {
-        let seconds = self.start.elapsed().as_secs_f64();
-        self.observer.add_seconds(self.name, seconds);
-        self.finished = true;
-        self.observer
-            .emit(&format!("index: {}: {state} ({seconds:.6}s)", self.name));
+        self.state = state;
     }
 }
 
 impl Drop for Stage<'_> {
     fn drop(&mut self) {
-        if !self.finished {
-            let seconds = self.start.elapsed().as_secs_f64();
-            self.observer.add_seconds(self.name, seconds);
-            self.observer.emit(&format!("index: {}: unfinished; only earlier commit notifications confirm saves ({seconds:.6}s)", self.name));
-        }
+        let seconds = self.start.elapsed().as_secs_f64();
+        self.observer.add_seconds(self.name, seconds);
+        self.observer.emit(&format!(
+            "index: {}: {} ({seconds:.6}s)",
+            self.name, self.state
+        ));
     }
 }
 
