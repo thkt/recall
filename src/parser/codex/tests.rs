@@ -3,57 +3,24 @@ use std::fs;
 use serde_json::json;
 
 use super::*;
-use crate::parser::tests::{parse_checked_session, turns, write_test_jsonl as write_jsonl};
+use crate::parser::tests::{
+    DATED_ROLLOUT, parse_checked_session, turns, write_test_jsonl as write_jsonl,
+};
 
 const USER_TURN: &str = r#"{"timestamp":"2026-01-18T01:40:00Z","type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"hello"}]}}"#;
-const UUID_NAME: &str = "rollout-2026-01-18T01-37-09-019bccd1-564a-73b3-b3b0-f6b12671ed24.jsonl";
-
-#[test]
-fn session_meta_sets_the_session_id_and_project() {
-    let dir = tempfile::tempdir().unwrap();
-    for (filename, slug) in [
-        (UUID_NAME, "2026-01-18-019bccd1"),
-        ("rollout-undated.jsonl", "019bccd3"),
-    ] {
-        let path = dir.path().join(filename);
-        fs::write(
-        &path,
-        r#"{"timestamp":"2026-01-17T16:39:33Z","type":"session_meta","payload":{"id":"019bccd3-8798-7e11-b1d1-c61959201d0b","cwd":"/home/me/codex-proj"}}"#,
-    )
-    .unwrap();
-
-        let metadata = parse_checked_session(&path, Source::Codex).metadata;
-
-        assert_eq!(metadata.session_id, "019bccd3-8798-7e11-b1d1-c61959201d0b");
-        assert_eq!(metadata.project, "/home/me/codex-proj");
-        assert_eq!(metadata.source, Source::Codex);
-        assert_eq!(metadata.slug, slug);
-    }
-}
-
-#[test]
-fn a_session_without_turns_is_kept_with_no_messages() {
-    let tmp = write_jsonl(&[
-        r#"{"timestamp":"2026-01-17T16:39:33Z","type":"session_meta","payload":{"id":"abc","cwd":"/proj"}}"#,
-        r#"{"timestamp":"2026-01-17T16:40:00Z","type":"event_msg","payload":{}}"#,
-    ]);
-
-    assert_eq!(turns(&parse_checked_session(tmp.path(), Source::Codex)), []);
-}
-
 #[test]
 fn slug_prefers_the_session_directory_then_the_rollout_date_and_keeps_the_filename_short_id() {
     let root = tempfile::tempdir().unwrap();
     for (relative, expected) in [
         (
-            format!("sessions/2026/01/18/{UUID_NAME}").as_str(),
+            format!("sessions/2026/01/18/{DATED_ROLLOUT}").as_str(),
             "2026-01-18-019bccd1",
         ),
         (
             "sessions/2026/01/18/rollout-2026-01-19T00-00-00-x.jsonl",
             "2026-01-18",
         ),
-        (UUID_NAME, "2026-01-18-019bccd1"),
+        (DATED_ROLLOUT, "2026-01-18-019bccd1"),
         (
             "rollout-x-019bccd1-564a-73b3-b3b0-f6b12671ed24.jsonl",
             "019bccd1",

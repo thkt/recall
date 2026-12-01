@@ -20,42 +20,36 @@ use crate::indexer::{IndexOptions, index_chunks, index_from_dirs};
 const NOW_MS: i64 = 1_750_000_000_000;
 const NONE: [&str; 0] = [];
 
-fn insert_session(conn: &Connection, sid: &str, source: &str, project: &str, ts: i64) {
+fn insert_session(
+    conn: &Connection,
+    sid: &str,
+    source: &str,
+    project: &str,
+    ts: impl Into<Option<i64>>,
+) {
     conn.execute(
             "INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime) VALUES (?1, ?2, '', ?3, ?4, ?5, 0.0)",
-            rusqlite::params![sid, source, project, sid, ts],
+            rusqlite::params![sid, source, project, sid, ts.into()],
         ).unwrap();
 }
 
-fn insert_user_session(conn: &Connection, sid: &str, ts: i64, text: &str) {
+fn insert_user_session(conn: &Connection, sid: &str, ts: impl Into<Option<i64>>, text: &str) {
     insert_session(conn, sid, "claude", "/proj", ts);
     insert_message(conn, sid, "user", text);
 }
 
-fn insert_undated_session(conn: &Connection, sid: &str) {
-    conn.execute(
-        "INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime) \
-         VALUES (?1, 'claude', '', '/proj', ?1, NULL, 0.0)",
-        [sid],
-    )
-    .unwrap();
-}
-
-fn insert_message(conn: &Connection, sid: &str, role: &str, text: &str) -> i64 {
+fn insert_message<'a>(
+    conn: &Connection,
+    sid: impl Into<Option<&'a str>>,
+    role: &str,
+    text: &str,
+) -> i64 {
     conn.execute(
         "INSERT INTO messages (session_id, role, text) VALUES (?1, ?2, ?3)",
-        rusqlite::params![sid, role, text],
+        rusqlite::params![sid.into(), role, text],
     )
     .unwrap();
     conn.last_insert_rowid()
-}
-
-fn insert_null_session_id_message(conn: &Connection, text: &str) {
-    conn.execute(
-        "INSERT INTO messages (session_id, role, text) VALUES (NULL, 'user', ?1)",
-        rusqlite::params![text],
-    )
-    .unwrap();
 }
 
 fn embed_chunk(conn: &Connection, chunk_id: i64, text: &str) {
@@ -146,31 +140,13 @@ fn authentication_at_limit(
 }
 
 #[test]
-fn a_query_matching_no_message_returns_nothing() {
+fn an_unmatched_query_or_a_zero_limit_returns_no_results() {
     let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "s1", 1709251200000, "hello world");
-
-    let results = search(&conn, "nonexistent_term_xyz", &SearchOptions::default()).unwrap();
-
-    assert_eq!(ids(&results), NONE);
-}
-
-#[test]
-fn a_limit_of_zero_returns_nothing() {
-    let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "s1", 1709251200000, "hello world");
-
-    let results = search(
-        &conn,
-        "hello",
-        &SearchOptions {
-            limit: 0,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    assert_eq!(ids(&results), NONE);
+    insert_user_session(&conn, "s1", NOW_MS, "hello world");
+    for (query, limit) in [("nonexistent_term_xyz", 10), ("hello", 0)] {
+        let opts = SearchOptions { limit, ..at_now() };
+        assert_eq!(ids(&search(&conn, query, &opts).unwrap()), NONE);
+    }
 }
 
 #[test]
@@ -353,16 +329,12 @@ fn keyword_and_fused_rankings_return_their_full_order_at_every_limit() {
 #[test]
 fn a_session_without_a_timestamp_ranks_below_an_equally_matching_dated_one() {
     let (_dir, conn) = setup_test_db();
-    insert_undated_session(&conn, "a-undated");
-    insert_message(&conn, "a-undated", "user", "authentication flow");
-    insert_session(
-        &conn,
-        "z-dated",
-        "claude",
-        "/proj",
-        NOW_MS - 365 * MS_PER_DAY,
-    );
-    insert_message(&conn, "z-dated", "user", "authentication flow");
+    for (sid, time) in [
+        ("a-undated", None),
+        ("z-dated", Some(NOW_MS - 365 * MS_PER_DAY)),
+    ] {
+        insert_user_session(&conn, sid, time, "authentication flow");
+    }
 
     let results = search(&conn, "authentication", &at_now()).unwrap();
 
@@ -450,25 +422,6 @@ fn indexed_logs_keep_their_text_and_project_matches_and_reuse_their_chunks() {
             "how to implement authentication in Rust\nUse the argon2 crate for password hashing",
             Some(1)
         )]
-    );
-}
-
-#[test]
-fn a_vector_match_shows_its_closest_chunk() {
-    let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "s1", NOW_MS, "authentication flow discussion");
-    insert_user_session(&conn, "s2", NOW_MS, "unrelated weather topic");
-    insert_chunk(&conn, 1, "s2", "totally unrelated weather forecast");
-    insert_chunk(&conn, 2, "s2", "authentication");
-
-    let results = hybrid_search(&conn, "authentication").results;
-
-    assert_eq!(
-        found_by_session(&results),
-        [
-            ("s1", "**authentication** flow di...", None),
-            ("s2", "authentication", Some(2)),
-        ]
     );
 }
 
@@ -601,7 +554,7 @@ fn skipped_text_hits_fill_no_slots_and_warn_only_if_they_could_reach_the_cutoff(
         for i in 0..copies {
             let sid = format!("unknown-{i}");
             insert_session(&conn, &sid, "unknown", "/proj", timestamp);
-            insert_message(&conn, &sid, "user", skipped);
+            insert_message(&conn, sid.as_str(), "user", skipped);
         }
         if copies > 1 {
             insert_session(&conn, "weak", "unknown", "/proj", timestamp);
@@ -667,7 +620,7 @@ fn a_missing_session_that_could_rank_first_marks_text_and_vector_results_incompl
 #[test]
 fn null_message_owners_only_raise_a_candidate_error_when_the_filter_keeps_them() {
     let (_dir, conn) = setup_test_db();
-    insert_null_session_id_message(&conn, "authentication token");
+    insert_message(&conn, None, "user", "authentication token");
     let opts = SearchOptions {
         include_automated: true,
         ..at_now()
@@ -775,13 +728,14 @@ fn a_vector_only_hit_with_unknown_source_uses_its_stored_timestamp_at_the_cutoff
 #[test]
 fn a_file_list_cut_by_the_limit_lists_sessions_of_the_same_time_in_session_id_order() {
     let (_dir, conn) = setup_test_db();
-    for sid in ["a", "b", "c"] {
-        insert_session(&conn, sid, "claude", "/proj", NOW_MS);
-        seed_session_file(&conn, sid, "/proj/src/a.rs");
-    }
-    for sid in ["m", "n"] {
-        insert_undated_session(&conn, sid);
-        seed_session_file(&conn, sid, "/proj/src/a.rs");
+    for (sessions, time) in [
+        (&["a", "b", "c"][..], Some(NOW_MS)),
+        (&["m", "n"][..], None),
+    ] {
+        for sid in sessions {
+            insert_session(&conn, sid, "claude", "/proj", time);
+            seed_session_file(&conn, sid, "/proj/src/a.rs");
+        }
     }
     let opts = SearchOptions {
         file: Some("a.rs".to_owned()),
@@ -795,37 +749,51 @@ fn a_file_list_cut_by_the_limit_lists_sessions_of_the_same_time_in_session_id_or
 }
 
 #[test]
-fn read_only_hybrid_search_preserves_both_vector_storage_formats() {
+fn hybrid_search_returns_the_nearest_chunk_on_writable_and_read_only_indexes_of_either_format() {
     for storage in [VectorStorage::Int8, VectorStorage::Float32] {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("recall.db");
-        let conn = open_db(&path).unwrap();
+        let (dir, conn) = setup_test_db();
+        let path = dir.path().join("test.db");
         insert_user_session(&conn, "s1", NOW_MS, "authentication flow discussion");
-        insert_user_session(&conn, "s2", NOW_MS, "unrelated topic about weather");
-        insert_chunk(&conn, 1, "s2", "authentication");
+        insert_user_session(&conn, "s2", NOW_MS, "unrelated weather topic");
+        let chunks = [
+            (1, "totally unrelated weather forecast"),
+            (2, "authentication"),
+        ];
+        for (id, text) in chunks {
+            insert_chunk(&conn, id, "s2", text);
+        }
         if storage == VectorStorage::Float32 {
             replace_with_float32_vectors(&conn);
-            conn.execute(
-                "INSERT INTO vec_chunks (chunk_id, embedding) VALUES (1, ?1)",
-                [f32_as_bytes(&MockEmbedder::deterministic_vector(
-                    "authentication",
-                ))],
-            )
-            .unwrap();
+            for (id, text) in chunks {
+                let vector = MockEmbedder::deterministic_vector(text);
+                conn.execute(
+                    "INSERT INTO vec_chunks (chunk_id, embedding) VALUES (?1, ?2)",
+                    rusqlite::params![id, f32_as_bytes(&vector)],
+                )
+                .unwrap();
+            }
         }
+        let check = |conn: &Connection| {
+            assert_eq!(vector_storage(conn).unwrap(), storage);
+            let outcome = hybrid_search(conn, "authentication");
+            assert_eq!(
+                found_by_session(&outcome.results),
+                [
+                    ("s1", "**authentication** flow di...", None),
+                    ("s2", "authentication", Some(2)),
+                ]
+            );
+            assert!(!outcome.vec_degraded && !outcome.results_incomplete);
+        };
+        check(&conn);
         drop(conn);
-        let (conn, _) = open_db_readonly(&path).unwrap();
-        assert_eq!(vector_storage(&conn).unwrap(), storage);
-        let outcome = hybrid_search(&conn, "authentication");
-        assert_eq!(
-            found_by_session(&outcome.results),
-            [
-                ("s1", "**authentication** flow di...", None),
-                ("s2", "authentication", Some(1)),
-            ]
+        let original = fs::read(&path).unwrap();
+        let (reader, _) = open_db_readonly(&path).unwrap();
+        check(&reader);
+        assert_eq!(vector_storage(&reader).unwrap(), storage);
+        assert!(
+            fs::read(&path).unwrap() == original,
+            "read-only search changed the database"
         );
-        assert!(!outcome.vec_degraded);
-        assert!(!outcome.results_incomplete);
-        assert_eq!(vector_storage(&conn).unwrap(), storage);
     }
 }

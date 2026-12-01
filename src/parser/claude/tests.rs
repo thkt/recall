@@ -8,12 +8,14 @@ use crate::parser::tests::{parse_checked_session, turns, write_test_jsonl as wri
 #[test]
 fn a_session_keeps_nonmeta_turns_and_the_first_visible_header() {
     let tmp = write_jsonl(&[
+        "not valid json",
         r#"{"type":"file-history-snapshot","messageId":"abc","snapshot":{}}"#,
-        r#"{"type":"progress","data":{"type":"hook_progress"}}"#,
+        r#"{"type":"progress","cwd":"","slug":17,"data":{"type":"hook_progress"}}"#,
         r#"{"type":"user","isMeta":true,"cwd":"/ignore","slug":"ignored","timestamp":"2020-01-01T00:00:00Z","message":{"role":"user","content":"private meta"}}"#,
-        r#"{"type":"assistant","timestamp":"2026-03-02T00:00:00Z","message":{"role":"assistant","content":[{"type":"text","text":"answer"},{"type":"tool_use","id":"t1","name":"Bash","input":{}},{"type":"thinking","thinking":"hmm"}]}}"#,
-        r#"{"type":"user","cwd":"/home/me/project","slug":"my-session","timestamp":"2026-03-01T12:00:00Z","message":{"role":"user","content":"hello world"}}"#,
+        r#"{"type":"assistant","cwd":"/home/me/project","timestamp":"2026-03-02T00:00:00Z","message":{"role":"assistant","content":[{"type":"text","text":"answer"},{"type":"tool_use","id":"t1","name":"Bash","input":{}},{"type":"thinking","thinking":"hmm"}]}}"#,
+        r#"{"type":"user","cwd":"/later","slug":"my-session","timestamp":"2026-03-01T12:00:00Z","message":{"role":"user","content":"hello world"}}"#,
         r#"{"type":"progress","cwd":"/later","slug":"later"}"#,
+        "{broken",
     ]);
     let parsed = parse_checked_session(tmp.path(), Source::Claude);
     assert_eq!(
@@ -21,52 +23,10 @@ fn a_session_keeps_nonmeta_turns_and_the_first_visible_header() {
         [(Role::Assistant, "answer"), (Role::User, "hello world")]
     );
     assert_eq!(parsed.metadata.source, Source::Claude);
+    assert_eq!(parsed.diagnostics.invalid_json_lines, 2);
     assert_eq!(parsed.metadata.project, "/home/me/project");
     assert_eq!(parsed.metadata.slug, "my-session");
     assert_eq!(parsed.metadata.timestamp, Some(1_772_366_400_000));
-}
-
-#[test]
-fn invalid_json_lines_are_skipped_and_counted() {
-    let tmp = write_jsonl(&[
-        "not valid json",
-        r#"{"type":"user","message":{"role":"user","content":"ok"},"timestamp":"2026-03-01T00:00:00Z"}"#,
-        "{broken",
-    ]);
-
-    let parsed = parse_checked_session(tmp.path(), Source::Claude);
-
-    assert_eq!(turns(&parsed), [(Role::User, "ok")]);
-    assert_eq!(parsed.diagnostics.invalid_json_lines, 2);
-}
-
-#[test]
-fn without_a_slug_the_start_of_the_session_id_becomes_the_slug() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("fallback-session-0001.jsonl");
-    fs::write(
-        &path,
-        r#"{"type":"user","message":{"role":"user","content":"hi"},"timestamp":"2026-03-01T00:00:00Z"}"#,
-    )
-    .unwrap();
-
-    assert_eq!(
-        parse_checked_session(&path, Source::Claude).metadata.slug,
-        "fallback-ses"
-    );
-}
-
-#[test]
-fn a_session_without_turns_is_kept_with_no_messages() {
-    let tmp = write_jsonl(&[
-        r#"{"type":"progress","data":{"type":"hook_progress"}}"#,
-        r#"{"type":"file-history-snapshot","messageId":"abc","snapshot":{}}"#,
-    ]);
-
-    assert_eq!(
-        turns(&parse_checked_session(tmp.path(), Source::Claude)),
-        []
-    );
 }
 
 #[test]

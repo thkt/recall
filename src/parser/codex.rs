@@ -8,7 +8,7 @@ use crate::date::days_from_civil;
 
 use super::{
     Message, ParseResult, Role, SessionData, Source, extract_text, parse_iso_timestamp,
-    parse_jsonl_entries, session_id_from_path, update_earliest,
+    parse_jsonl_entries, read_first_string, session_id_from_path, update_earliest,
 };
 
 const CODEX_SKIP_MARKERS: &[&str] = &[
@@ -53,7 +53,7 @@ fn codex_automated(payload: &Value) -> bool {
 }
 
 pub(super) enum CodexEntry<'a> {
-    Metadata(Option<&'a str>),
+    Metadata(&'a Value),
     Message(Role, &'a Value),
 }
 
@@ -92,12 +92,7 @@ impl CodexLog {
                     self.origin.has_records = true;
                     self.origin.automation_observed |= codex_automated(payload);
                 }
-                Some(CodexEntry::Metadata(
-                    payload
-                        .get("cwd")
-                        .and_then(Value::as_str)
-                        .filter(|cwd| !cwd.is_empty()),
-                ))
+                Some(CodexEntry::Metadata(payload))
             }
             "response_item" => {
                 let role = Role::from_db(payload.get("role")?.as_str()?)?;
@@ -127,12 +122,8 @@ pub fn parse_codex_session(path: &Path) -> Result<Option<ParseResult>> {
             update_earliest(&mut earliest_ts, ts);
         }
         match log.observe(entry)? {
-            CodexEntry::Metadata(cwd) => {
-                if project.is_empty()
-                    && let Some(cwd) = cwd
-                {
-                    project = cwd.to_owned();
-                }
+            CodexEntry::Metadata(payload) => {
+                read_first_string(&mut project, payload, "cwd");
                 None
             }
             CodexEntry::Message(role, content) => {

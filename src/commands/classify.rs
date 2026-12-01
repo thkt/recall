@@ -1,8 +1,9 @@
 use crate::classify::{SessionType, reclassify_sessions};
-use crate::commands::{ReadIndex, open_or_create_db, resolve_db_path};
+use crate::commands::{ReadIndex, build_markdown, open_or_create_db, resolve_db_path};
 use crate::envelope::CommandOutput;
 use crate::{ansi, db};
 use anyhow::Result;
+use std::fmt::Write;
 use std::path::PathBuf;
 
 pub(crate) fn run_classify(
@@ -28,30 +29,27 @@ pub(crate) fn run_classify(
         .iter()
         .filter(|o| o.session_type == SessionType::Automated)
         .count();
-    let interactive = outcomes.len() - automated;
-
-    let mut markdown = String::new();
-    if dry_run {
-        for o in &outcomes {
-            markdown.push_str(&format!(
-                "{} [{}] {}\n",
-                ansi::strip_control_chars(&o.session_id),
-                o.session_type.as_str(),
-                o.excerpt
-            ));
-        }
-        markdown.push_str(&format!(
-            "dry-run: {} session(s) would be classified ({automated} automated, {interactive} interactive)",
-            outcomes.len()
-        ));
+    let classified = outcomes.len();
+    let interactive = classified - automated;
+    let markdown = if dry_run {
+        build_markdown(|out| {
+            for o in &outcomes {
+                let id = ansi::strip_control_chars(&o.session_id);
+                let label = o.session_type.as_str();
+                writeln!(out, "{id} [{label}] {}", o.excerpt)?;
+            }
+            write!(
+                out,
+                "dry-run: {classified} session(s) would be classified ({automated} automated, {interactive} interactive)"
+            )
+        })
     } else {
-        markdown.push_str(&format!(
-            "classified {} session(s): {automated} automated, {interactive} interactive",
-            outcomes.len()
-        ));
-    }
+        format!(
+            "classified {classified} session(s): {automated} automated, {interactive} interactive"
+        )
+    };
     let data = serde_json::json!({
-        "classified": outcomes.len(),
+        "classified": classified,
         "automated": automated,
         "interactive": interactive,
         "dry_run": dry_run,

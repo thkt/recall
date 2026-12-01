@@ -35,6 +35,60 @@ pub(super) fn parse_checked_session(path: &Path, source: Source) -> ParseResult 
     parsed
 }
 
+pub(super) const DATED_ROLLOUT: &str =
+    "rollout-2026-01-18T01-37-09-019bccd1-564a-73b3-b3b0-f6b12671ed24.jsonl";
+#[test]
+fn sessions_with_or_without_turns_keep_the_first_project_and_resolved_slug() {
+    let root = tempfile::tempdir().unwrap();
+    let codex_id = "019bccd3-8798-7e11-b1d1-c61959201d0b";
+    for (source, filename, id, slug) in [
+        (
+            Source::Claude,
+            "fallback-session-0001.jsonl",
+            "fallback-session-0001",
+            "fallback-ses",
+        ),
+        (
+            Source::Codex,
+            DATED_ROLLOUT,
+            codex_id,
+            "2026-01-18-019bccd1",
+        ),
+        (Source::Codex, "rollout-undated.jsonl", codex_id, "019bccd3"),
+    ] {
+        let path = root.path().join(filename);
+        let mut body = String::new();
+        for (cwd, header_id) in [
+            (Value::Null, json!(id)),
+            (json!(1), json!(id)),
+            (json!(""), json!(id)),
+            (json!(" \t "), Value::Null),
+            (json!("/late"), json!(id)),
+        ] {
+            let header = match source {
+                Source::Claude => json!({"type":"progress", "cwd":cwd}),
+                Source::Codex => {
+                    json!({"type":"session_meta","payload":{"id":header_id,"cwd":cwd}})
+                }
+            };
+            body.push_str(&format!("{header}\n"));
+        }
+        let turn = match source {
+            Source::Claude => r#"{"type":"user","message":{"content":"q"}}"#,
+            Source::Codex => r#"{"type":"response_item","payload":{"role":"user","content":"q"}}"#,
+        };
+        for tail in ["", turn] {
+            fs::write(&path, format!("{body}{tail}")).unwrap();
+            let parsed = parse_checked_session(&path, source);
+            assert_eq!(parsed.messages.len(), usize::from(!tail.is_empty()));
+            assert_eq!(parsed.metadata.session_id, id);
+            assert_eq!(parsed.metadata.slug, slug);
+            assert_eq!(parsed.metadata.source, source);
+            assert_eq!(parsed.metadata.project, " \t ");
+        }
+    }
+}
+
 fn session_time_of_a_log_whose_only_entry_carries(timestamp: &Value) -> Option<i64> {
     let line = json!({
         "type": "user",

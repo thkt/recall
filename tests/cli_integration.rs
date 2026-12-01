@@ -301,16 +301,7 @@ fn indexing_over_an_old_embedding_table_with_rows_refuses_and_keeps_them() {
 }
 
 fn seed_indexed_session(dir: &Path) {
-    let claude_dir = write_session(dir, SESSION_LINE);
-    assert_eq!(
-        exit_code(
-            recall(dir)
-                .env("RECALL_CLAUDE_DIR", &claude_dir)
-                .arg("index")
-        ),
-        0,
-        "index should build the DB and exit 0"
-    );
+    index_claude_sessions(dir, &[("s1", &[SESSION_LINE])]);
 }
 
 fn hello_matches(sessions: &[u8]) -> String {
@@ -775,28 +766,21 @@ fn only_current_requires_a_nonblank_session_id_even_without_an_index() {
 #[test]
 fn classify_reports_and_dry_run_previews() {
     let dir = TempDir::new().unwrap();
-    let claude_dir = dir.path().join("claude");
-    fs::create_dir_all(&claude_dir).unwrap();
-    fs::write(
-        claude_dir.join("s1.jsonl"),
-        r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"<command-message>clear</command-message>"},"timestamp":"2026-03-01T00:00:00Z"}"#,
-    )
-    .unwrap();
-    fs::write(
-        claude_dir.join("human.jsonl"),
-        r#"{"type":"user","message":{"role":"user","content":"hello"}}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        exit_code(
-            recall(dir.path())
-                .env("RECALL_CLAUDE_DIR", &claude_dir)
-                .arg("index")
-        ),
-        0,
-        "index should build the DB and exit 0"
+    index_claude_sessions(
+        dir.path(),
+        &[
+            (
+                "s1",
+                &[
+                    r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"<command-message>clear</command-message>"},"timestamp":"2026-03-01T00:00:00Z"}"#,
+                ],
+            ),
+            (
+                "human",
+                &[r#"{"type":"user","message":{"role":"user","content":"hello"}}"#],
+            ),
+        ],
     );
-
     let conn = rusqlite::Connection::open(dir.path().join("recall.db")).unwrap();
     conn.execute_batch(
         "UPDATE sessions SET session_type = CASE WHEN session_id = 's1' THEN 'interactive' END",

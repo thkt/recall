@@ -372,6 +372,14 @@ pub(super) fn session_id_from_path(path: &Path) -> Option<String> {
     Some(stem.to_owned())
 }
 
+fn read_first_string(field: &mut String, record: &Value, key: &str) {
+    if field.is_empty()
+        && let Some(text) = record.get(key).and_then(Value::as_str)
+    {
+        text.clone_into(field);
+    }
+}
+
 pub(super) fn update_earliest(earliest: &mut Option<i64>, ts: i64) {
     *earliest = Some(match *earliest {
         Some(prev) => prev.min(ts),
