@@ -11,6 +11,7 @@ use crate::db::{
     collect_strings, open_db, seed_chunk_vector, seed_session, seed_session_file, setup_test_db,
 };
 use crate::embedder::{EmbedOptions, MockEmbedder, embed_pending, embed_pending_observed};
+use crate::embedding::EMBEDDING_DIMS;
 use crate::index_observer::{recording, stable_lines};
 use crate::parser::LineDiagnostics;
 use crate::test_support::counts::scan_counts;
@@ -802,6 +803,38 @@ fn assert_the_session_holds_only_the_replacement(conn: &mut Connection, replacem
     assert_eq!(
         collect_strings(conn, "SELECT content FROM qa_chunks"),
         ["replacement question"]
+    );
+}
+
+#[test]
+fn only_stored_chunks_protect_their_owner_and_a_null_vector_id_stops_the_scan() {
+    let (_dir, conn) = setup_test_db();
+    conn.execute_batch(
+        "INSERT INTO qa_chunks (id, session_id, content) VALUES (10, 'protected', ''), (20, 'pending', ''), (30, 'partial', '');",
+    ).unwrap();
+    let vector = vec![1.0; EMBEDDING_DIMS];
+    for (id, sub) in [(10, 0), (10, 1), (30, 2), (98, 0), (99, 0)] {
+        seed_chunk_vector(&conn, id, sub, &vector);
+    }
+    conn.execute_batch(
+        "UPDATE vec_chunks SET chunk_id = CAST(10 AS REAL) WHERE rowid =
+             (SELECT rowid FROM vec_chunks WHERE chunk_id = 98);",
+    )
+    .unwrap();
+    assert_eq!(
+        embedded_session_ids(&conn).unwrap(),
+        HashSet::from(["protected".into(), "partial".into()])
+    );
+    conn.execute("UPDATE qa_chunks SET session_id = x'FF' WHERE id = 10", [])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO vec_chunks (embedding, chunk_id, sub_idx) VALUES (vec_int8(?1), NULL, 0)",
+        [vec![0_u8; EMBEDDING_DIMS]],
+    )
+    .unwrap();
+    assert_eq!(
+        embedded_session_ids(&conn).unwrap_err().to_string(),
+        "Invalid column type Null at index: 0, name: chunk_id"
     );
 }
 

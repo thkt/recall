@@ -529,19 +529,15 @@ pub(crate) fn settle(
 }
 
 fn embedded_session_ids(conn: &Connection) -> Result<HashSet<String>> {
-    let embedded: HashSet<i64> = {
-        let mut stmt = conn.prepare("SELECT DISTINCT chunk_id FROM vec_chunks")?;
-        let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
-        rows.collect::<StdResult<_, _>>()?
-    };
-
+    // SQLite DISTINCT groups numerically equal IDs before their Rust type is checked.
+    let embedded: HashSet<i64> = conn
+        .prepare("SELECT DISTINCT chunk_id FROM vec_chunks")?
+        .query_map([], |row| row.get(0))?
+        .collect::<StdResult<_, _>>()?;
     let mut stmt = conn.prepare("SELECT id, session_id FROM qa_chunks")?;
     let rows = stmt.query_map([], |row| {
         let id: i64 = row.get(0)?;
-        if embedded.contains(&id) {
-            return Ok(Some(row.get::<_, String>(1)?));
-        }
-        Ok(None)
+        embedded.contains(&id).then(|| row.get(1)).transpose()
     })?;
     rows.filter_map(StdResult::transpose)
         .collect::<StdResult<_, _>>()

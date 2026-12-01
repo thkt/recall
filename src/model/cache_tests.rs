@@ -58,6 +58,15 @@ fn cache_child() {
             assert_eq!(cache, home.join("explicit-recall"));
             assert!(cached_artifacts(&spec, &cache).unwrap().is_none());
             assert!(!cache.exists());
+            fs::create_dir(&cache).unwrap();
+            fs::write(cache.join("model.gguf"), b"corrupt").unwrap();
+            assert_eq!(cached_artifacts(&spec, &cache).unwrap(), None);
+            fs::write(cache.join("tokenizer.json"), b"shared tokenizer").unwrap();
+            assert_eq!(
+                cached_artifacts(&spec, &cache).unwrap_err().to_string(),
+                "model.gguf checksum mismatch"
+            );
+            assert_eq!(fs::read(cache.join("model.gguf")).unwrap(), b"corrupt");
         }
         "reuse" => {
             assert_eq!(
@@ -195,22 +204,27 @@ fn legacy_recall_cache_is_verified_and_reused_offline_without_copying() {
 }
 
 #[test]
-fn independently_cached_artifacts_can_be_combined_and_invalid_legacy_is_skipped() {
+fn a_tokenizer_update_reuses_matching_files_from_separate_caches_after_a_staging_collision() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("shared");
     let weights = dir.path().join("old-recall");
-    let tokenizer = dir.path().join("previous-tokenizer");
+    let tokenizer = dir.path().join("new-tokenizer");
     let corrupt = dir.path().join("invalid");
     for path in [&root, &weights, &tokenizer, &corrupt] {
         fs::create_dir_all(path).unwrap();
     }
     fs::write(weights.join("model.gguf"), b"shared weights").unwrap();
-    fs::write(tokenizer.join("tokenizer.json"), b"shared tokenizer").unwrap();
+    fs::write(weights.join("tokenizer.json"), b"shared tokenizer").unwrap();
+    fs::write(tokenizer.join("tokenizer.json"), b"updated tokenizer").unwrap();
+    let next = ModelSpec {
+        tokenizer_sha256: digest_hex(&Sha256::digest(b"updated tokenizer")),
+        ..spec()
+    };
     fs::write(corrupt.join("model.gguf"), b"invalid").unwrap();
     let legacy = [corrupt, weights, tokenizer];
     let temp = root.join(format!(".model.gguf.{}.reuse", process::id()));
     fs::write(&temp, b"someone else").unwrap();
-    let collision = download_artifacts_at(&root, &spec(), &legacy).unwrap_err();
+    let collision = download_artifacts_at(&root, &next, &legacy).unwrap_err();
     assert_eq!(
         collision.downcast_ref::<Error>().unwrap().kind(),
         ErrorKind::AlreadyExists
@@ -219,8 +233,8 @@ fn independently_cached_artifacts_can_be_combined_and_invalid_legacy_is_skipped(
     assert!(!root.join("model.gguf").exists());
     fs::remove_file(temp).unwrap();
 
-    download_artifacts_at(&root, &spec(), &legacy).unwrap();
-    assert_eq!(validate_at(&root, &spec()).unwrap(), Some(root.clone()));
+    download_artifacts_at(&root, &next, &legacy).unwrap();
+    assert_eq!(validate_at(&root, &next).unwrap(), Some(root.clone()));
     #[cfg(unix)]
     {
         same_file(&root.join("model.gguf"), &legacy[1].join("model.gguf"));
@@ -321,25 +335,4 @@ fn cache_lock_survives_process_exit_without_stale_locking() {
         second.try_lock().is_err(),
         "all writers must lock the same persistent file"
     );
-}
-
-#[test]
-fn model_and_tokenizer_updates_reuse_the_unchanged_artifact() {
-    let dir = tempfile::tempdir().unwrap();
-    let old = dir.path().join("old-shared");
-    fs::create_dir_all(&old).unwrap();
-    fs::write(old.join("model.gguf"), b"shared weights").unwrap();
-    fs::write(old.join("tokenizer.json"), b"shared tokenizer").unwrap();
-    let next_tokenizer = dir.path().join("next-tokenizer");
-    fs::create_dir_all(&next_tokenizer).unwrap();
-    fs::write(next_tokenizer.join("tokenizer.json"), b"updated tokenizer").unwrap();
-    let next = ModelSpec {
-        tokenizer_sha256: digest_hex(&Sha256::digest(b"updated tokenizer")),
-        ..spec()
-    };
-    let cache = dir.path().join("new-shared");
-    download_artifacts_at(&cache, &next, &[old.clone(), next_tokenizer]).unwrap();
-    #[cfg(unix)]
-    same_file(&old.join("model.gguf"), &cache.join("model.gguf"));
-    assert_eq!(validate_at(&cache, &next).unwrap(), Some(cache));
 }

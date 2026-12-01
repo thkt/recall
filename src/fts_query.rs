@@ -90,7 +90,6 @@ fn is_fts5_operator(token: &str) -> bool {
         .any(|op| token.eq_ignore_ascii_case(op))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 enum MatchSegment<'a> {
     Fixed(&'a str),
     Alternatives(Vec<String>),
@@ -98,29 +97,9 @@ enum MatchSegment<'a> {
 
 const MAX_TRIGRAM_COMBINATIONS: usize = 100;
 
-fn trigram_match(segments: &[MatchSegment<'_>]) -> Option<String> {
-    let combinations_counting_short_terms =
-        segments.iter().fold(1usize, |n, segment| match segment {
-            MatchSegment::Fixed(_) => n,
-            MatchSegment::Alternatives(terms) => n.saturating_mul(terms.len()),
-        });
-    let overflow = combinations_counting_short_terms > MAX_TRIGRAM_COMBINATIONS;
-    let mut parts: Vec<String> = Vec::new();
-    for segment in segments {
-        match segment {
-            MatchSegment::Fixed(term) => parts.push(fts_quote(term)),
-            MatchSegment::Alternatives(terms) if !overflow => {
-                let terms = terms
-                    .iter()
-                    .filter(|term| term.chars().count() >= MIN_TRIGRAM_TERM_CHARS)
-                    .map(|t| fts_quote(t))
-                    .collect();
-                parts.extend(join_group(terms, " OR "));
-            }
-            _ => {}
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join(" AND "))
+fn bounded_combinations(previous: usize, fetched: usize) -> Option<usize> {
+    let count = previous.saturating_mul(fetched.max(1));
+    (count <= MAX_TRIGRAM_COMBINATIONS).then_some(count)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -301,6 +280,7 @@ fn expand_short_terms(
         Piece::Word(text) | Piece::Phrase(text) => text.chars().count() >= MIN_TRIGRAM_TERM_CHARS,
     });
     let mut parts = Vec::new();
+    let mut combinations = Some(1);
     for &piece in pieces {
         let token = match piece {
             Piece::Phrase(text) | Piece::Word(text)
@@ -326,11 +306,27 @@ fn expand_short_terms(
             .query_map([&prefix, &bound], |row| row.get::<_, String>(0))
             .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
             .map_err(|e| SanitizeError::VocabLookupFailed(e.to_string()))?;
-        if !terms.is_empty() {
+        combinations = combinations.and_then(|n| bounded_combinations(n, terms.len()));
+        if combinations.is_some() && !terms.is_empty() {
             parts.push(MatchSegment::Alternatives(terms));
         }
     }
-    Ok(trigram_match(&parts))
+    let parts: Vec<_> = parts
+        .into_iter()
+        .filter_map(|part| match part {
+            MatchSegment::Fixed(text) => Some(fts_quote(text)),
+            MatchSegment::Alternatives(terms) if combinations.is_some() => join_group(
+                terms
+                    .into_iter()
+                    .filter(|term| term.chars().count() >= MIN_TRIGRAM_TERM_CHARS)
+                    .map(|term| fts_quote(&term))
+                    .collect(),
+                " OR ",
+            ),
+            MatchSegment::Alternatives(_) => None,
+        })
+        .collect();
+    Ok((!parts.is_empty()).then(|| parts.join(" AND ")))
 }
 
 #[cfg(test)]

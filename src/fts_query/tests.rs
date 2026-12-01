@@ -192,61 +192,60 @@ fn prepare_match_query_surfaces_vocab_errors() {
     ));
 }
 
-fn alternatives(terms: &[&str]) -> MatchSegment<'static> {
-    MatchSegment::Alternatives(terms.iter().map(|t| (*t).to_owned()).collect())
-}
-
-fn numbered_terms(prefix: &str, count: usize) -> MatchSegment<'static> {
-    MatchSegment::Alternatives(Vec::from_fn(count, |i| format!("{prefix}{i:02}")))
-}
-
 #[test]
-fn the_match_string_writes_each_fixed_word_once_and_each_candidate_group_as_one_or_group_in_query_order()
- {
-    let query = [
-        MatchSegment::Fixed("GitHub"),
-        alternatives(&["設定を", "設定の"]),
-        alternatives(&["テスト"]),
-        alternatives(&["xy", "z"]),
-        alternatives(&["abc", "abd", "ab"]),
-        MatchSegment::Fixed("Actions"),
-    ];
-
+fn short_terms_count_toward_the_budget_but_only_trigrams_join_the_match_in_query_order() {
+    let conn = setup_fts_db();
+    conn.execute(
+        "INSERT INTO messages(content) VALUES ('設定を 設定の 設定 テスト xy abc abd ab')",
+        [],
+    )
+    .unwrap();
     assert_eq!(
-        trigram_match(&query).as_deref(),
+        prepare_match_query(&conn, "GitHub 設定 テス xy ab Actions")
+            .unwrap()
+            .as_deref(),
         Some(
-            r#""GitHub" AND ("設定を" OR "設定の") AND "テスト" AND ("abc" OR "abd") AND "Actions""#
+            r#""GitHub" AND ("設定の" OR "設定を") AND "テスト" AND ("abc" OR "abd") AND "Actions""#
         )
     );
+    assert_eq!(prepare_match_query(&conn, "xy").unwrap(), None);
 }
 
 #[test]
-fn the_match_string_keeps_candidate_groups_at_100_combinations_and_drops_them_at_101() {
-    let at_cap = [
-        MatchSegment::Fixed("Rust"),
-        numbered_terms("設定", 10),
-        numbered_terms("テス", 10),
-    ];
-    let over_cap = [
-        MatchSegment::Fixed("Rust"),
-        numbered_terms("設定", 101),
-        alternatives(&["xy"]),
-    ];
-
-    let at_cap_match = trigram_match(&at_cap).unwrap();
-    assert!(
-        at_cap_match.starts_with(r#""Rust" AND ("設定00" OR "#),
-        "{at_cap_match}"
+fn a_hundred_vocab_combinations_expand_and_overflow_leaves_only_fixed_words() {
+    // With at most 25 terms per lookup, no product from the SQL path equals the prime 101.
+    assert_eq!(bounded_combinations(1, 101), None);
+    let conn = setup_fts_db();
+    for i in 0..10 {
+        conn.execute(
+            "INSERT INTO messages(content) VALUES (?1)",
+            [format!("aa{i} bb{i}")],
+        )
+        .unwrap();
+    }
+    let query = "Rust aa bb zz Actions";
+    let at_cap = prepare_match_query(&conn, query).unwrap().unwrap();
+    assert!(at_cap.starts_with(r#""Rust" AND ("aa0" OR "#), "{at_cap}");
+    assert!(at_cap.ends_with(r#""bb9") AND "Actions""#), "{at_cap}");
+    assert_eq!(at_cap.matches(" OR ").count(), 18);
+    // The extra word counts toward the budget although SQLite cannot match it as a trigram.
+    conn.execute("INSERT INTO messages(content) VALUES ('aa')", [])
+        .unwrap();
+    assert_eq!(
+        prepare_match_query(&conn, query).unwrap().as_deref(),
+        Some(r#""Rust" AND "Actions""#)
     );
-    assert_eq!(at_cap_match.matches(" OR ").count(), 9 + 9);
-    assert_eq!(trigram_match(&over_cap).as_deref(), Some(r#""Rust""#));
-}
+    assert_eq!(prepare_match_query(&conn, "aa bb zz").unwrap(), None);
 
-#[test]
-fn the_match_string_is_absent_when_no_word_of_three_or_more_characters_remains() {
-    let query = [alternatives(&["xy", "z"])];
-
-    assert_eq!(trigram_match(&query), None);
+    conn.execute_batch(
+        "CREATE TEMP VIEW messages_vocab AS SELECT term, cnt FROM main.messages_vocab
+         UNION ALL SELECT CAST(x'7a7a61ff' AS TEXT), 1;",
+    )
+    .unwrap();
+    assert!(matches!(
+        prepare_match_query(&conn, query),
+        Err(SanitizeError::VocabLookupFailed(_))
+    ));
 }
 
 fn matched_session_ids(conn: &Connection, fts_query: &str) -> BTreeSet<String> {

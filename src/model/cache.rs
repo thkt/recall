@@ -73,11 +73,14 @@ fn artifacts(spec: &ModelSpec) -> [(&str, &str, &str); 2] {
     ]
 }
 
-fn validate_at(root: &Path, spec: &ModelSpec) -> Result<Option<PathBuf>> {
-    if artifacts(spec)
+fn has_artifact_pair(root: &Path, spec: &ModelSpec) -> bool {
+    artifacts(spec)
         .iter()
-        .any(|(name, _, _)| !root.join(name).is_file())
-    {
+        .all(|(name, _, _)| root.join(name).is_file())
+}
+
+fn validate_at(root: &Path, spec: &ModelSpec) -> Result<Option<PathBuf>> {
+    if !has_artifact_pair(root, spec) {
         return Ok(None);
     }
     for (name, _, expected) in artifacts(spec) {
@@ -126,11 +129,7 @@ fn reuse_artifact(root: &Path, name: &str, expected: &str, legacy: &[PathBuf]) -
 }
 
 pub(super) fn cached_artifacts(spec: &ModelSpec, root: &Path) -> Result<Option<PathBuf>> {
-    if env::var_os("RECALL_MODEL_DIR").is_some()
-        || artifacts(spec)
-            .iter()
-            .all(|(name, _, _)| root.join(name).is_file())
-    {
+    if env::var_os("RECALL_MODEL_DIR").is_some() || has_artifact_pair(root, spec) {
         return validate_at(root, spec);
     }
     let legacy = legacy_dirs();

@@ -18,45 +18,36 @@ const CODEX_SKIP_MARKERS: &[&str] = &[
     "# AGENTS.md instructions",
 ];
 
+fn single_tag(value: &Value) -> Option<(&str, &Value)> {
+    let object = value.as_object()?;
+    let mut fields = object.iter();
+    let (tag, payload) = fields.next()?;
+    fields.next().is_none().then_some((tag, payload))
+}
+
 fn codex_automated(payload: &Value) -> bool {
     if matches!(
-        payload.get("thread_source").and_then(Value::as_str),
+        payload["thread_source"].as_str(),
         Some("subagent" | "guardian_review" | "memory_consolidation")
     ) {
         return true;
     }
-    let Some(source) = payload.get("source").and_then(Value::as_object) else {
+    let Some((tag, kind)) = single_tag(&payload["source"]) else {
         return false;
     };
-    if source.len() != 1 {
-        return false;
-    }
-    if matches!(
-        source.get("internal").and_then(Value::as_str),
-        Some("guardian" | "memory_consolidation")
-    ) {
-        return true;
-    }
-    match source.get("subagent") {
-        Some(Value::String(kind)) => {
-            matches!(kind.as_str(), "review" | "compact" | "memory_consolidation")
-        }
-        Some(Value::Object(kind)) if kind.len() == 1 => {
-            if kind.get("other").and_then(Value::as_str) == Some("guardian") {
-                return true;
+    match (tag, kind.as_str()) {
+        ("internal", Some("guardian" | "memory_consolidation"))
+        | ("subagent", Some("review" | "compact" | "memory_consolidation")) => true,
+        ("subagent", None) => match single_tag(kind) {
+            Some(("other", name)) => name == "guardian",
+            Some(("thread_spawn", spawn)) => {
+                spawn["parent_thread_id"].as_str().is_some_and(is_uuid)
+                    && spawn["depth"]
+                        .as_i64()
+                        .is_some_and(|n| i32::try_from(n).is_ok())
             }
-            let Some(spawn) = kind.get("thread_spawn").and_then(Value::as_object) else {
-                return false;
-            };
-            spawn
-                .get("parent_thread_id")
-                .and_then(Value::as_str)
-                .is_some_and(is_uuid)
-                && spawn
-                    .get("depth")
-                    .and_then(Value::as_i64)
-                    .is_some_and(|n| i32::try_from(n).is_ok())
-        }
+            _ => false,
+        },
         _ => false,
     }
 }

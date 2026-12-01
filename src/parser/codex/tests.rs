@@ -112,73 +112,60 @@ fn slug_prefers_the_session_directory_then_the_rollout_date_and_keeps_the_filena
 
 #[test]
 fn only_known_codex_sources_mark_a_session_automated() {
-    let parent = "01234567-89ab-cdef-0123-456789abcdef";
-    for (source, expected) in [
-        (json!({"source": {"subagent": "review"}}), true),
-        (json!({"source": {"subagent": "compact"}}), true),
-        (
-            json!({"source": {"subagent": "memory_consolidation"}}),
-            true,
-        ),
-        (
-            json!({"source": {"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": 1}}}}),
-            true,
-        ),
-        (json!({"source": {"subagent": {"other": "guardian"}}}), true),
-        (json!({"source": {"internal": "guardian"}}), true),
-        (
-            json!({"source": {"internal": "memory_consolidation"}}),
-            true,
-        ),
-        (json!({"thread_source": "subagent"}), true),
-        (json!({"thread_source": "guardian_review"}), true),
-        (json!({"thread_source": "memory_consolidation"}), true),
-        (
-            json!({"thread_source": "future_feature", "source": {"subagent": "review"}}),
-            true,
-        ),
-        (
-            json!({"thread_source": "guardian_review", "source": {"subagent": {"other": "future"}}}),
-            true,
-        ),
-        (
-            json!({"source": "exec", "thread_source": "user", "originator": "guardian"}),
-            false,
-        ),
-        (
-            json!({"source": "vscode", "parent_thread_id": parent, "agent_nickname": "guardian"}),
-            false,
-        ),
-        (json!({"thread_source": "agent_created_thread"}), false),
-        (json!({"source": {"subagent": {"other": "unknown"}}}), false),
-        (json!({"source": {"subAgent": "review"}}), false),
-        (json!({"source": "subagent"}), false),
-        (json!({"source": {"subagent": "thread_spawn"}}), false),
-        (json!({"source": {"subagent": {"thread_spawn": {}}}}), false),
-        (
-            json!({"source": {"subagent": {"thread_spawn": {"parent_thread_id": parent}}}}),
-            false,
-        ),
-        (
-            json!({"source": {"subagent": {"thread_spawn": {"parent_thread_id": "bad", "depth": 1}}}}),
-            false,
-        ),
-        (
-            json!({"source": {"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": "1"}}}}),
-            false,
-        ),
-        (
-            json!({"source": {"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": 2_147_483_648_i64}}}}),
-            false,
-        ),
-        (
-            json!({"source": {"subagent": "review", "custom": "human"}}),
-            false,
-        ),
-        (json!({"source": {"internal": "future"}}), false),
-        (json!({}), false),
+    let parent = "01234567-89AB-CDEF-0123-456789ABCDEF";
+    assert!(!codex_automated(&json!({})));
+    let check = |source: &Value, legacy: bool| {
+        for (thread, automated) in [
+            ("subagent", true),
+            ("guardian_review", true),
+            ("memory_consolidation", true),
+            ("user", false),
+            ("agent_created_thread", false),
+            ("future_feature", false),
+        ] {
+            let payload = json!({"thread_source":thread,"source":source,"originator":"guardian",
+                "agent_nickname":"guardian","parent_thread_id":parent});
+            assert_eq!(codex_automated(&payload), automated || legacy, "{payload}");
+        }
+        assert_eq!(
+            codex_automated(&json!({"source":source})),
+            legacy,
+            "{source}"
+        );
+    };
+    let known = json!([
+        {"internal":"guardian"}, {"internal":"memory_consolidation"},
+        {"subagent":"review"}, {"subagent":"compact"}, {"subagent":"memory_consolidation"},
+        {"subagent":{"other":"guardian"}}
+    ]);
+    let unknown = json!([
+        {"subagent":"review","custom":"human"}, {"subagent":{"other":"guardian","custom":"human"}},
+        {"subagent":{"other":"unknown"}}, {"subAgent":"review"}, {"internal":"future"},
+        {"subagent":"thread_spawn"}, {"subagent":{"thread_spawn":{}}},
+        {"subagent":{"thread_spawn":{"parent_thread_id":parent}}}, {"subagent":{"thread_spawn":{"depth":1}}},
+        "subagent", "exec", "vscode", null
+    ]);
+    for (sources, expected) in [(known, true), (unknown, false)] {
+        for source in sources.as_array().unwrap() {
+            check(source, expected);
+        }
+    }
+    for (id, depth, expected) in [
+        (parent, json!(i32::MIN), true),
+        (parent, json!(0), true),
+        (parent, json!(i32::MAX), true),
+        (parent, json!(i64::from(i32::MIN) - 1), false),
+        (parent, json!(i64::from(i32::MAX) + 1), false),
+        (parent, json!("1"), false),
+        (parent, json!(1.0), false),
+        ("bad", json!(1), false),
+        ("012345678-9ab-cdef-0123-456789abcdef", json!(1), false),
+        ("01234567-89ab-cdef-0123-456789abcdeg", json!(1), false),
     ] {
-        assert_eq!(codex_automated(&source), expected, "{source}");
+        check(
+            &json!({"subagent":{"thread_spawn":{"parent_thread_id":id,"depth":depth,"agent_nickname":"x"}}}),
+            expected,
+        );
     }
 }
 
@@ -205,20 +192,10 @@ fn conflicting_metadata_ids_stay_conflicted_even_after_an_id_matches_again() {
 }
 
 #[test]
-fn provenance_words_inside_a_message_do_not_mark_the_session_automated() {
-    let tmp = write_jsonl(&[
-        r#"{"type":"response_item","payload":{"role":"user","source":{"subagent":"review"},"content":"Explain approval review and {\"thread_source\":\"guardian_review\"}"}}"#,
-    ]);
-
-    assert!(
-        !parse_checked_session(tmp.path(), Source::Codex)
-            .origin
-            .automated()
-    );
-}
-
-#[test]
 fn only_response_items_carry_messages_and_only_session_metadata_sets_the_project() {
+    let quoted = r#"Explain approval review and {"thread_source":"guardian_review"}"#;
+    let user = json!({"type":"response_item","role":"assistant","payload":{
+        "role":"user","source":{"subagent":"review"},"content":quoted}});
     let tmp = write_jsonl(&[
         "null",
         r#"{"type":"session_meta","payload":{"id":17,"thread_source":"subagent"}}"#,
@@ -227,7 +204,7 @@ fn only_response_items_carry_messages_and_only_session_metadata_sets_the_project
         r#"{"type":"response_item","role":"user","payload":{"role":"developer","content":"ignored developer"}}"#,
         r#"{"type":"response_item","payload":{"role":17,"content":"ignored malformed role"}}"#,
         r#"{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\nCurrent working directory: /ignored\n</environment_context>"}]}"#,
-        r#"{"type":"response_item","role":"assistant","payload":{"role":"user","content":"question"}}"#,
+        &user.to_string(),
         r#"{"role":"assistant","content":"a record without a type"}"#,
         r#"{"type":"response_item","payload":{"role":"assistant","content":"answer"}}"#,
     ]);
@@ -236,7 +213,7 @@ fn only_response_items_carry_messages_and_only_session_metadata_sets_the_project
 
     assert_eq!(
         turns(&parsed),
-        [(Role::User, "question"), (Role::Assistant, "answer")]
+        [(Role::User, quoted), (Role::Assistant, "answer")]
     );
     assert_eq!(parsed.metadata.project, "");
     assert!(parsed.origin.has_records);

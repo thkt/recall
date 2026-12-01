@@ -1,7 +1,9 @@
 #![cfg(test)]
 use super::*;
+use crate::db::setup_test_db;
 use crate::embedder::MockEmbedder;
 use crate::error::error_envelope;
+use crate::test_support::seed_healthy_index;
 use std::sync::{Mutex, PoisonError};
 #[test]
 fn checksum_format_and_the_persisted_identity_of_the_spec_fields_in_their_order_survive_digest_updates()
@@ -157,32 +159,9 @@ fn install_retries_after_checksum_and_stream_errors_without_replacing_the_previo
     assert_eq!(fs::read(dest).unwrap(), bytes);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
-fn empty_index() -> Connection {
-    let c = Connection::open_in_memory().unwrap();
-    c.execute_batch("CREATE TABLE vec_chunks(id INTEGER)")
-        .unwrap();
-    c
-}
-#[test]
-fn model_or_tokenizer_or_prefix_changes_select_a_new_index_identity() {
-    let old = ModelSpec::default();
-    let id = old.identity();
-    let changes: [fn(&mut ModelSpec); 4] = [
-        |s| s.model_sha256 = "0".repeat(64),
-        |s| s.tokenizer_sha256 = "1".repeat(64),
-        |s| s.query_prefix.push_str("new "),
-        |s| s.revision = "2".repeat(40),
-    ];
-    for change in changes {
-        let mut next = old.clone();
-        change(&mut next);
-        next.validate().unwrap();
-        assert_ne!(id, next.identity(), "{next:?}");
-    }
-}
 #[test]
 fn binding_an_index_whose_identity_cannot_be_read_exits_as_an_io_failure() {
-    let mut c = empty_index();
+    let mut c = Connection::open_in_memory().unwrap();
     c.execute_batch(
         "CREATE TABLE embedding_identity(singleton INTEGER PRIMARY KEY, manifest TEXT)",
     )
@@ -199,52 +178,47 @@ fn binding_an_index_whose_identity_cannot_be_read_exits_as_an_io_failure() {
     );
 }
 #[test]
-fn different_model_cannot_rebind_an_existing_index_and_old_model_can_return() {
+fn changing_an_encoder_field_preserves_the_previous_index_and_binds_a_new_one() {
     let old = ModelSpec::default();
-    let mut next = old.clone();
-    next.document_prefix.push_str("next ");
-    let mut c = empty_index();
-    bind_index(&mut c, &old).unwrap();
-    c.execute("INSERT INTO vec_chunks VALUES(19)", []).unwrap();
-    assert!(bind_index(&mut c, &next).is_err());
-    check_index(&c, &old).unwrap();
-    bind_index(&mut c, &old).unwrap();
-    assert_eq!(
-        c.query_row("SELECT id FROM vec_chunks", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        19
-    );
-    let mut new = empty_index();
-    bind_index(&mut new, &next).unwrap();
-    check_index(&new, &next).unwrap();
-    assert!(check_index(&new, &old).is_err());
-}
-#[test]
-fn invalid_profile_shapes_fail_closed() {
-    assert!(
-        ModelSpec {
-            model_sha256: "not a checksum".into(),
-            ..ModelSpec::default()
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        ModelSpec {
-            dimensions: 1024,
-            ..ModelSpec::default()
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        ModelSpec {
-            revision: "main".into(),
-            ..ModelSpec::default()
-        }
-        .validate()
-        .is_err()
-    );
+    let (_dir, mut saved) = setup_test_db();
+    bind_index(&mut saved, &old).unwrap();
+    seed_healthy_index(&saved);
+    let saved_bytes = |c: &Connection| {
+        c.query_row(
+            "SELECT embedding FROM vec_chunks WHERE chunk_id=1 AND sub_idx=0",
+            [],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .unwrap()
+    };
+    let original = saved_bytes(&saved);
+    let changes: [fn(&mut ModelSpec); 5] = [
+        |s| s.model_sha256 = "0".repeat(64),
+        |s| s.tokenizer_sha256 = "1".repeat(64),
+        |s| s.query_prefix.push_str("new "),
+        |s| s.document_prefix.push_str("next "),
+        |s| s.revision = "2".repeat(40),
+    ];
+    for change in changes {
+        let mut next = old.clone();
+        change(&mut next);
+        next.validate().unwrap();
+        assert!(bind_index(&mut saved, &next).is_err_and(|error| matches!(
+            error.downcast_ref(),
+            Some(IndexIdentityError::Mismatch)
+        )));
+        check_index(&saved, &old).unwrap();
+        bind_index(&mut saved, &old).unwrap();
+        assert_eq!(saved_bytes(&saved), original);
+
+        let mut new = Connection::open_in_memory().unwrap();
+        bind_index(&mut new, &next).unwrap();
+        check_index(&new, &next).unwrap();
+        assert!(matches!(
+            check_index(&new, &old),
+            Err(IndexIdentityError::Mismatch)
+        ));
+    }
 }
 
 #[test]

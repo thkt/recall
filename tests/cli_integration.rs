@@ -1162,10 +1162,10 @@ fn search_and_status_of_a_stale_snapshot_with_an_older_schema_add_the_note_to_th
     });
 }
 
-#[cfg(unix)]
+const FOREIGN_IDENTITY_NOTE: &str = "semantic search unavailable: index embedding identity mismatch; use a separate --db-path for this model or select the matching --model-manifest; results are text-only";
+
 #[test]
-fn status_of_a_stale_snapshot_built_for_another_model_lists_the_snapshot_note_before_the_identity_note()
- {
+fn a_foreign_index_retains_its_bytes_and_reports_the_mismatch_on_reads_and_rebuild() {
     let dir = TempDir::new().unwrap();
     seed_indexed_session(dir.path());
     let db = dir.path().join("recall.db");
@@ -1176,6 +1176,42 @@ fn status_of_a_stale_snapshot_built_for_another_model_lists_the_snapshot_note_be
             [],
         )
         .unwrap();
+    let before = fs::read(&db).unwrap();
+    for (args, text, data) in [
+        (
+            &["search", "hello"][..],
+            hello_matches(&[1]),
+            serde_json::json!({"results": [s1_match()]}),
+        ),
+        (
+            &["status"],
+            STATUS_OF_ONE_SESSION.to_owned(),
+            status_of_one_session(),
+        ),
+    ] {
+        let mut cmd = recall(dir.path());
+        cmd.args(args);
+        assert_text(
+            &mut cmd,
+            0,
+            &text,
+            &format!("note: {FOREIGN_IDENTITY_NOTE}\n"),
+        );
+        assert_json(
+            cmd.arg("--json"),
+            &serde_json::json!({"data":data,"degraded":true,"notes":[FOREIGN_IDENTITY_NOTE]}),
+            "",
+        );
+    }
+    let (code, stdout, stderr) = outcome(recall(dir.path()).arg("rebuild"));
+    assert_eq!((code, stdout.as_str()), (Some(65), ""));
+    assert!(stderr.ends_with("error: index embedding identity mismatch; use a separate --db-path for this model or select the matching --model-manifest\n"), "{stderr}");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    assert!(fs::read(&db).unwrap() == before);
+    #[cfg(unix)]
     with_stale_snapshot(dir.path(), || {
         assert_json(
             recall(dir.path()).args(["status", "--json"]),
@@ -1184,39 +1220,12 @@ fn status_of_a_stale_snapshot_built_for_another_model_lists_the_snapshot_note_be
                 "degraded": true,
                 "notes": [
                     READ_ONLY_DIR_NOTE,
-                    "semantic search unavailable: index embedding identity mismatch; use a separate --db-path for this model or select the matching --model-manifest; results are text-only",
+                    FOREIGN_IDENTITY_NOTE,
                 ],
             }),
             "",
         );
     });
-}
-
-#[test]
-fn text_search_and_status_report_an_index_built_for_another_model() {
-    let other_model = TempDir::new().unwrap();
-    seed_indexed_session(other_model.path());
-    rusqlite::Connection::open(other_model.path().join("recall.db"))
-        .unwrap()
-        .execute(
-            "UPDATE embedding_identity SET fingerprint = 'another model'",
-            [],
-        )
-        .unwrap();
-    let identity_note = "note: semantic search unavailable: index embedding identity mismatch; use a separate --db-path for this model or select the matching --model-manifest; results are text-only\n";
-
-    assert_text(
-        recall(other_model.path()).args(["search", "hello"]),
-        0,
-        &hello_matches(&[1]),
-        identity_note,
-    );
-    assert_text(
-        recall(other_model.path()).arg("status"),
-        0,
-        STATUS_OF_ONE_SESSION,
-        identity_note,
-    );
 }
 
 #[cfg(unix)]
