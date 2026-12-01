@@ -245,6 +245,7 @@ fn legacy_file_backfill_records_touched_files_and_parse_loss_without_changing_me
 #[test]
 fn index_logs_session_counts_for_chunk_creation_and_legacy_backfills() {
     use std::sync::Mutex;
+    use tracing::subscriber::set_default;
 
     let index = SessionIndex::empty();
     write_backfill_session(&index.claude, "a.jsonl", "session a probe", "/proj/a.rs");
@@ -257,7 +258,7 @@ fn index_logs_session_counts_for_chunk_creation_and_legacy_backfills() {
         .without_time()
         .finish();
 
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = set_default(subscriber);
     index.run(false, mock_loader);
     {
         let conn = index.db();
