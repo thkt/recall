@@ -173,13 +173,13 @@ fn handle_parse_error(err: &clap::Error) -> ExitCode {
     let _ = err.print();
     match err.kind() {
         ClapErrorKind::DisplayHelp => ExitCode::SUCCESS,
-        _ => ExitCode::from(ErrorCode::UsageError.code()),
+        _ => ExitCode::from(ErrorCode::UsageError as u8),
     }
 }
 
 fn run(cli: Cli) -> Result<CommandOutput> {
     model::select(cli.model_manifest.as_deref())
-        .map_err(|e| RecallError::DatabaseRead(format!("invalid model manifest: {e}")))?;
+        .map_err(|e| RecallError::DataError(format!("invalid model manifest: {e}")))?;
     let default_filter = if cli.verbose {
         LOG_FILTER_VERBOSE
     } else {

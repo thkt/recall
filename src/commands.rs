@@ -60,7 +60,7 @@ pub(crate) fn open_or_create_db(path: &Path) -> Result<Connection> {
         let (existing, _) = db::open_db_readonly(path)?;
         db::require_supported_schema(&existing)?;
         model::check_index(&existing, model::selected())
-            .map_err(|e| RecallError::DatabaseRead(e.to_string()))?;
+            .map_err(|e| RecallError::DataError(e.to_string()))?;
     }
     let mut conn = db::open_db(path).context("Failed to open database")?;
     model::bind_index(&mut conn, model::selected())?;

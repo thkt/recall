@@ -23,7 +23,7 @@ struct ErrorPayload {
 
 impl ErrorEnvelope {
     pub(crate) fn exit_code(&self) -> ExitCode {
-        ExitCode::from(self.error.code.code())
+        ExitCode::from(self.error.code as u8)
     }
 
     pub(crate) fn json(&self) -> String {
@@ -33,29 +33,19 @@ impl ErrorEnvelope {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[repr(u8)]
 pub(crate) enum ErrorCode {
-    UsageError,
-    DataError,
-    Internal,
-    IoError,
-    TempFailure,
-    Unknown,
+    UsageError = 64,
+    DataError = 65,
+    Internal = 70,
+    IoError = 74,
+    TempFailure = 75,
+    Unknown = 104,
 }
 
 impl ErrorCode {
     fn retryable(self) -> bool {
         matches!(self, Self::TempFailure)
-    }
-
-    pub(crate) fn code(self) -> u8 {
-        match self {
-            Self::UsageError => 64,
-            Self::DataError => 65,
-            Self::Internal => 70,
-            Self::IoError => 74,
-            Self::TempFailure => 75,
-            Self::Unknown => 104,
-        }
     }
 }
 
@@ -68,20 +58,16 @@ pub(crate) enum RecallError {
     #[error("{0}")]
     QuerySyntax(String),
     #[error("{0}")]
-    DatabaseRead(String),
-    #[error("{0}")]
     Internal(String),
     #[error("{0}")]
     TempFailure(String),
 }
 
 impl RecallError {
-    pub(crate) fn error_code(&self) -> ErrorCode {
+    fn error_code(&self) -> ErrorCode {
         match self {
             Self::Usage(_) => ErrorCode::UsageError,
-            Self::DataError(_) | Self::QuerySyntax(_) | Self::DatabaseRead(_) => {
-                ErrorCode::DataError
-            }
+            Self::DataError(_) | Self::QuerySyntax(_) => ErrorCode::DataError,
             Self::Internal(_) => ErrorCode::Internal,
             Self::TempFailure(_) => ErrorCode::TempFailure,
         }
@@ -103,14 +89,27 @@ impl RecallError {
             Self::TempFailure(_) => {
                 Some("Retry the command; the failure may be transient.".to_owned())
             }
-            Self::DataError(_) | Self::Internal(_) | Self::DatabaseRead(_) => None,
+            Self::DataError(_) | Self::Internal(_) => None,
         }
     }
 }
 
 pub(crate) fn error_envelope(err: &anyhow::Error) -> ErrorEnvelope {
     let typed = err.downcast_ref::<RecallError>();
-    let code = classify(err);
+    let code = if let Some(e) = typed {
+        e.error_code()
+    } else if let Some(e) = err.downcast_ref::<SanitizeError>() {
+        match e {
+            SanitizeError::VocabLookupFailed(_) => ErrorCode::IoError,
+            SanitizeError::EmptyInput | SanitizeError::NoSearchableTerms => ErrorCode::DataError,
+        }
+    } else if err.downcast_ref::<io::Error>().is_some()
+        || err.downcast_ref::<rusqlite::Error>().is_some()
+    {
+        ErrorCode::IoError
+    } else {
+        ErrorCode::Unknown
+    };
     ErrorEnvelope {
         error: ErrorPayload {
             code,
@@ -120,23 +119,6 @@ pub(crate) fn error_envelope(err: &anyhow::Error) -> ErrorEnvelope {
             retryable: code.retryable(),
         },
     }
-}
-
-fn classify(err: &anyhow::Error) -> ErrorCode {
-    if let Some(e) = err.downcast_ref::<RecallError>() {
-        return e.error_code();
-    }
-    if let Some(e) = err.downcast_ref::<SanitizeError>() {
-        return match e {
-            SanitizeError::VocabLookupFailed(_) => ErrorCode::IoError,
-            SanitizeError::EmptyInput | SanitizeError::NoSearchableTerms => ErrorCode::DataError,
-        };
-    }
-    if err.downcast_ref::<io::Error>().is_some() || err.downcast_ref::<rusqlite::Error>().is_some()
-    {
-        return ErrorCode::IoError;
-    }
-    ErrorCode::Unknown
 }
 
 pub(crate) fn download_error(e: &ModelDownloadError) -> RecallError {

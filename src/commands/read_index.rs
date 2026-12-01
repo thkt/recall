@@ -50,14 +50,14 @@ impl Snapshot {
     #[must_use]
     pub(crate) fn fail(&self, error: anyhow::Error) -> anyhow::Error {
         match &self.stale_note {
-            Some(note) => RecallError::DatabaseRead(format!("{error}; {note}")).into(),
+            Some(note) => RecallError::DataError(format!("{error}; {note}")).into(),
             None => error,
         }
     }
 
     pub(crate) fn refuse(&self) -> Result<()> {
         match &self.stale_note {
-            Some(note) => Err(RecallError::DatabaseRead(note.clone()).into()),
+            Some(note) => Err(RecallError::DataError(note.clone()).into()),
             None => Ok(()),
         }
     }
