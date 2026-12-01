@@ -4,7 +4,7 @@ use std::fs;
 use tempfile::NamedTempFile;
 
 #[test]
-fn a_new_index_opens_with_empty_tables_its_two_indexes_and_the_current_schema() {
+fn opening_a_fresh_index_is_idempotent_and_removes_an_obsolete_project_index() {
     let tmp = NamedTempFile::new().unwrap();
     let conn = open_db(tmp.path()).unwrap();
 
@@ -18,34 +18,22 @@ fn a_new_index_opens_with_empty_tables_its_two_indexes_and_the_current_schema() 
         ),
         ["[0,0,0,0,0]"]
     );
-    assert_eq!(
-        collect_strings(
-            &conn,
-            "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name"
-        ),
-        ["idx_qa_chunks_session", "idx_sessions_timestamp"]
-    );
+    let indexes =
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name";
+    let expected = ["idx_qa_chunks_session", "idx_sessions_timestamp"];
+    assert_eq!(collect_strings(&conn, indexes), expected);
     assert_eq!(schema_state(&conn).unwrap(), SchemaState::Current);
-}
-
-#[test]
-fn opening_an_index_that_still_has_the_unused_project_index_drops_it() {
-    let tmp = NamedTempFile::new().unwrap();
-    drop(open_db(tmp.path()).unwrap());
-    let earlier_release = Connection::open(tmp.path()).unwrap();
-    earlier_release
-        .execute_batch("CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project)")
-        .unwrap();
-    drop(earlier_release);
+    let fresh = schema_snapshot(&conn);
+    drop(conn);
 
     let conn = open_db(tmp.path()).unwrap();
-
+    assert_eq!(schema_snapshot(&conn), fresh);
+    conn.execute_batch("CREATE INDEX idx_sessions_project ON sessions(project)")
+        .unwrap();
+    drop(conn);
     assert_eq!(
-        collect_strings(
-            &conn,
-            "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name"
-        ),
-        ["idx_qa_chunks_session", "idx_sessions_timestamp"]
+        collect_strings(&open_db(tmp.path()).unwrap(), indexes),
+        expected
     );
 }
 
@@ -61,16 +49,6 @@ fn an_opened_database_runs_the_pinned_sqlite_vec() {
         version, "v0.1.9",
         "sqlite-vec version changed — re-verify unsafe transmute ABI in ensure_sqlite_vec()"
     );
-}
-
-#[test]
-fn opening_an_index_a_second_time_leaves_its_schema_unchanged() {
-    let tmp = NamedTempFile::new().unwrap();
-    let first = schema_snapshot(&open_db(tmp.path()).unwrap());
-
-    let second = schema_snapshot(&open_db(tmp.path()).unwrap());
-
-    assert_eq!(second, first);
 }
 
 #[test]
@@ -244,16 +222,19 @@ fn opening_a_v0_13_index_for_writing_is_refused_and_leaves_its_schema_rows_and_j
  {
     let tmp = NamedTempFile::new().unwrap();
     build_v0_13_index(tmp.path());
-    let before = schema_snapshot(&Connection::open(tmp.path()).unwrap());
-
+    let contents = |conn: &Connection| {
+        (
+            schema_snapshot(conn),
+            collect_strings(conn, "SELECT session_id FROM sessions"),
+            collect_strings(conn, "PRAGMA journal_mode"),
+        )
+    };
+    let before = contents(&Connection::open(tmp.path()).unwrap());
+    assert_eq!(before.1, ["s1"]);
+    assert_eq!(before.2, ["delete"]);
     assert!(open_db(tmp.path()).is_err());
-    let conn = Connection::open(tmp.path()).unwrap();
-    assert_eq!(schema_snapshot(&conn), before);
-    assert_eq!(
-        collect_strings(&conn, "SELECT session_id FROM sessions"),
-        ["s1"]
-    );
-    assert_eq!(collect_strings(&conn, "PRAGMA journal_mode"), ["delete"]);
+    assert_eq!(contents(&Connection::open(tmp.path()).unwrap()), before);
+    assert_eq!(contents(&open_existing_db(tmp.path()).unwrap()), before);
 }
 
 fn schema_object_names(conn: &Connection) -> Vec<String> {
@@ -300,39 +281,28 @@ fn opening_a_v0_14_index_for_writing_adds_both_rowid_ranges_and_keeps_its_rows()
 
     let conn = open_db(tmp.path()).unwrap();
 
+    assert_eq!(schema_state(&conn).unwrap(), SchemaState::Current);
     assert_eq!(
-        (
-            schema_state(&conn).unwrap(),
-            collect_strings(
-                &conn,
-                "SELECT name FROM pragma_table_info('sessions') WHERE name LIKE '%rowid%' \
-                 UNION ALL \
-                 SELECT name FROM pragma_table_info('qa_chunks') WHERE name LIKE 'vec_rowid%'"
-            ),
-            collect_strings(&conn, "SELECT session_id FROM sessions"),
-            collect_strings(&conn, "SELECT content FROM qa_chunks"),
+        collect_strings(
+            &conn,
+            "SELECT name FROM pragma_table_info('sessions') WHERE name LIKE '%rowid%' UNION ALL
+             SELECT name FROM pragma_table_info('qa_chunks') WHERE name LIKE 'vec_rowid%'"
         ),
-        (
-            SchemaState::Current,
-            vec![
-                "message_rowid_lo".to_owned(),
-                "message_rowid_hi".to_owned(),
-                "vec_rowid_lo".to_owned(),
-                "vec_rowid_hi".to_owned()
-            ],
-            vec!["s1".to_owned()],
-            vec!["kept chunk".to_owned()]
-        )
+        [
+            "message_rowid_lo",
+            "message_rowid_hi",
+            "vec_rowid_lo",
+            "vec_rowid_hi"
+        ]
     );
-}
-
-#[test]
-fn opening_an_index_that_still_has_the_update_generation_trigger_drops_it() {
-    let tmp = NamedTempFile::new().unwrap();
-    build_v0_14_index(tmp.path());
-
-    let conn = open_db(tmp.path()).unwrap();
-
+    assert_eq!(
+        collect_strings(&conn, "SELECT session_id FROM sessions"),
+        ["s1"]
+    );
+    assert_eq!(
+        collect_strings(&conn, "SELECT content FROM qa_chunks"),
+        ["kept chunk"]
+    );
     assert_eq!(
         collect_strings(
             &conn,
@@ -379,24 +349,6 @@ fn a_database_without_a_sessions_table_has_an_empty_schema() {
     let tmp = NamedTempFile::new().unwrap();
     let conn = Connection::open(tmp.path()).unwrap();
     assert_eq!(schema_state(&conn).unwrap(), SchemaState::Empty);
-}
-
-#[test]
-fn opening_an_existing_index_for_writing_leaves_its_schema_and_journal_mode_as_they_were() {
-    let tmp = NamedTempFile::new().unwrap();
-    build_v0_13_index(tmp.path());
-    let before = schema_snapshot(&Connection::open(tmp.path()).unwrap());
-
-    let conn = open_existing_db(tmp.path()).unwrap();
-
-    assert_eq!(
-        (
-            schema_snapshot(&conn),
-            conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
-                .unwrap()
-        ),
-        (before, "delete".to_owned())
-    );
 }
 
 #[test]
@@ -583,22 +535,17 @@ fn vector_with(components: &[f32]) -> Vec<f32> {
     vector
 }
 
-fn leading_levels(conn: &Connection, rowid: i64, count: usize) -> Vec<i8> {
-    let bytes: Vec<u8> = conn
-        .query_row(
-            "SELECT embedding FROM vec_chunks WHERE rowid = ?1",
-            [rowid],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(bytes.len(), EMBEDDING_DIMS);
-    bytes[..count].iter().map(|b| b.cast_signed()).collect()
-}
-
 #[test]
 fn the_bundled_sqlite_stores_int8_vectors_at_a_given_rowid_and_finds_them_by_nearest_distance() {
     let tmp = NamedTempFile::new().unwrap();
     let conn = open_db(tmp.path()).unwrap();
+    let definition = table_def(&conn, "vec_chunks").unwrap().unwrap();
+
+    assert!(
+        definition.contains("embedding INT8[768]"),
+        "unexpected vec_chunks definition: {definition}"
+    );
+    assert_eq!(vector_storage(&conn).unwrap(), VectorStorage::Int8);
     seed_session(&conn, "s1");
     seed_chunk(&conn, 1, "near");
     seed_chunk(&conn, 2, "far");
@@ -645,20 +592,6 @@ fn the_bundled_sqlite_stores_int8_vectors_at_a_given_rowid_and_finds_them_by_nea
 }
 
 #[test]
-fn a_new_index_stores_embeddings_as_768_int8_components() {
-    let tmp = NamedTempFile::new().unwrap();
-    let conn = open_db(tmp.path()).unwrap();
-
-    let definition = table_def(&conn, "vec_chunks").unwrap().unwrap();
-
-    assert!(
-        definition.contains("embedding INT8[768]"),
-        "unexpected vec_chunks definition: {definition}"
-    );
-    assert_eq!(vector_storage(&conn).unwrap(), VectorStorage::Int8);
-}
-
-#[test]
 fn migrating_float32_embeddings_preserves_ids_ranges_and_bytes_on_reopen() {
     let tmp = NamedTempFile::new().unwrap();
     let conn = open_db(tmp.path()).unwrap();
@@ -667,19 +600,38 @@ fn migrating_float32_embeddings_preserves_ids_ranges_and_bytes_on_reopen() {
         seed_chunk(&conn, id, content);
     }
     replace_with_float32_vectors(&conn);
-    for (rowid, chunk_id, sub_idx, components) in [
-        (5, 1, Some(0), vec![0.1, -0.2, 0.375, -0.375]),
-        (6, 1, Some(1), vec![0.5, -0.5, 0.0, 0.0001]),
-        (9, 2, Some(0), vec![-0.3877, 0.3877, 127.0 / 300.0, -0.001]),
-        (12, 3, None, vec![0.25, 0.0, 0.0, 0.0]),
-    ] {
+    let rows = [
+        (
+            5,
+            1,
+            Some(0),
+            [0.1, -0.2, 0.375, -0.375],
+            [30_i8, -60, 113, -113],
+        ),
+        (6, 1, Some(1), [0.5, -0.5, -0.0, 0.0001], [127, -127, 0, 0]),
+        (
+            9,
+            2,
+            Some(0),
+            [-0.3877, 0.3877, 127.0 / 300.0, -0.001],
+            [-116, 116, 127, 0],
+        ),
+        (
+            12,
+            3,
+            None,
+            [0.25, f32::INFINITY, f32::NEG_INFINITY, f32::NAN],
+            [75, 127, -127, 0],
+        ),
+    ];
+    for (rowid, chunk_id, sub_idx, components, _) in rows {
         conn.execute(
             "INSERT INTO vec_chunks (rowid, chunk_id, sub_idx, embedding) VALUES (?1, ?2, ?3, ?4)",
             rusqlite::params![
                 rowid,
                 chunk_id,
                 sub_idx,
-                f32_as_bytes(&vector_with(&components))
+                f32_as_bytes(&components.repeat(EMBEDDING_DIMS / 4))
             ],
         )
         .unwrap();
@@ -703,10 +655,20 @@ fn migrating_float32_embeddings_preserves_ids_ranges_and_bytes_on_reopen() {
         ),
         ["[5,1,0]", "[6,1,1]", "[9,2,0]", "[12,3,null]"]
     );
-    assert_eq!(leading_levels(&conn, 5, 4), [30, -60, 113, -113]);
-    assert_eq!(leading_levels(&conn, 6, 4), [127, -127, 0, 0]);
-    assert_eq!(leading_levels(&conn, 9, 4), [-116, 116, 127, 0]);
-    assert_eq!(leading_levels(&conn, 12, 4), [75, 0, 0, 0]);
+    for (rowid, _, _, _, levels) in rows {
+        let bytes: Vec<u8> = conn
+            .query_row(
+                "SELECT embedding FROM vec_chunks WHERE rowid = ?",
+                [rowid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            bytes,
+            levels.map(i8::cast_unsigned).repeat(EMBEDDING_DIMS / 4),
+            "row {rowid}"
+        );
+    }
     assert_eq!(
         collect_strings(&conn, VECTOR_RANGES),
         ["[1,5,6]", "[2,9,9]", "[3,12,12]"]
@@ -726,4 +688,49 @@ fn migrating_float32_embeddings_preserves_ids_ranges_and_bytes_on_reopen() {
     tx.commit().unwrap();
     drop(reopened);
     assert!(embeddings(&open_db(tmp.path()).unwrap()).is_empty());
+}
+
+#[test]
+fn failed_vector_migration_preserves_the_original_table_and_all_its_rows() {
+    use rusqlite::types::Value;
+    ensure_sqlite_vec().unwrap();
+    let size = EMBEDDING_DIMS * size_of::<f32>();
+    for (value, conflict) in [
+        (Value::Blob(vec![0; 3]), false),
+        (Value::Text("invalid".into()), false),
+        (Value::Null, false),
+        (Value::Blob(vec![0; size]), true),
+    ] {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE vec_chunks(chunk_id INTEGER, sub_idx INTEGER, embedding BLOB)",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO vec_chunks VALUES (10,NULL,zeroblob(?)), (11,2,?)",
+            rusqlite::params![i64::try_from(size).unwrap(), value],
+        )
+        .unwrap();
+        if conflict {
+            conn.execute_batch("CREATE TABLE vec_chunks_info(kept TEXT)")
+                .unwrap();
+        }
+        let before = (schema_snapshot(&conn), embeddings(&conn));
+        let error = migrate_vectors_to_int8_if_needed(&mut conn).unwrap_err();
+        match value {
+            Value::Blob(_) if conflict => assert!(error.to_string().contains("_info"), "{error}"),
+            Value::Blob(_) => assert_eq!(
+                error.to_string(),
+                "a stored embedding holds 3 bytes, not 768 float32 values"
+            ),
+            _ => assert!(
+                matches!(
+                    error.downcast_ref::<rusqlite::Error>(),
+                    Some(rusqlite::Error::InvalidColumnType(3, _, _))
+                ),
+                "{error}"
+            ),
+        }
+        assert_eq!((schema_snapshot(&conn), embeddings(&conn)), before);
+    }
 }

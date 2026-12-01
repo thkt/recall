@@ -561,10 +561,20 @@ fn index_json_without_sessions_reports_nothing_to_embed_the_missing_model_and_it
             index_envelope_without_the_model(&[], &serde_json::json!([]), &[])
         )
     );
-    assert!(
-        stderr.starts_with("index: total: started (not yet complete)\n"),
-        "only a run of the binary reaches the stage lines the observer writes to stderr: {stderr}"
+    let mut lines = stderr.lines();
+    assert_eq!(
+        lines.next(),
+        Some("index: total: started (not yet complete)")
     );
+    assert_eq!(stderr.matches(MODEL_NOT_INSTALLED_STDERR).count(), 1);
+    assert_eq!(lines.next_back(), Some(MODEL_NOT_INSTALLED_INDEX_NOTE));
+    let summary = lines
+        .next_back()
+        .unwrap()
+        .strip_prefix("index: observations: ")
+        .unwrap();
+    let observations: serde_json::Value = serde_json::from_str(summary).unwrap();
+    assert_eq!(observations["counts"], index_counts(&[]));
 }
 
 #[test]

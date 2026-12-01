@@ -6,9 +6,8 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use crate::db::{collect_strings, open_db, seed_chunk_vector};
-use crate::envelope::render_json_success;
 use crate::output::render_text_notes;
-use crate::test_support::{mock_loader, vec_chunk_count};
+use crate::test_support::{mock_loader, printed_envelope, vec_chunk_count};
 use crate::{parser, search};
 
 use super::*;
@@ -46,11 +45,7 @@ fn seed_claude_source(claude_dir: &Path) {
         .unwrap();
 }
 
-fn printed_envelope(outcome: &IndexOutcome) -> serde_json::Value {
-    serde_json::from_str(&render_json_success(&index_command_output(outcome))).unwrap()
-}
-
-fn printed_json_without_stage_timings(outcome: &IndexOutcome) -> serde_json::Value {
+fn printed_json_without_stage_timings(outcome: &CommandOutput) -> serde_json::Value {
     let mut envelope = printed_envelope(outcome);
     envelope["data"]["observations"]
         .as_object_mut()
@@ -80,7 +75,7 @@ fn index_without_embedding_flags_uses_default_options_and_reports_the_saved_chun
         &index.opts(false),
         || Ok(embedder.clone()),
         embed_options_from_flags(None, None),
-        &index_observer::Observer::stderr(),
+        index_observer::Observer::stderr(),
     )
     .unwrap();
     assert_eq!(
@@ -277,7 +272,7 @@ impl SessionIndex {
         &self,
         force: bool,
         model: impl FnOnce() -> Result<Arc<dyn Embed>, DegradedReason>,
-    ) -> IndexOutcome {
+    ) -> CommandOutput {
         index_and_report_with(&Some(self.db_path()), &self.opts(force), model).unwrap()
     }
 
@@ -325,7 +320,7 @@ fn missing_model() -> Result<Arc<dyn Embed>, DegradedReason> {
 }
 
 fn assert_degraded_index(
-    outcome: &IndexOutcome,
+    outcome: &CommandOutput,
     counts: &[(&str, u64)],
     preserved: u64,
     notes: &[&str],
@@ -348,7 +343,7 @@ fn an_unavailable_model_preserves_saved_vectors_and_indexes_new_text() {
     let index = SessionIndex::new();
     index.embed_first();
     let saved = index.stored_vectors();
-    let assert_preserved = |outcome: IndexOutcome, reason: &str| {
+    let assert_preserved = |outcome: CommandOutput, reason: &str| {
         assert_degraded_index(
             &outcome,
             &[
@@ -445,7 +440,7 @@ fn index_reports_failed_inference_keeps_searchable_text_and_retries_only_the_pen
             &index.opts(false),
             || Ok(embedder.clone()),
             embed_options_from_flags(Some(2048), Some(700)),
-            &index_observer::Observer::default(),
+            index_observer::Observer::default(),
         )
         .unwrap();
         let flags = embedder::EmbedOptions {
@@ -513,23 +508,25 @@ fn index_reports_failed_inference_keeps_searchable_text_and_retries_only_the_pen
 
 #[test]
 fn lone_parse_diagnostic_degrades_and_prints_a_240_character_path_without_control_characters() {
-    let outcome = IndexOutcome {
-        parse_diagnostics: vec![indexer::FileParseDiagnostics {
-            file_path: format!("/logs/\x1b[31mfile\n\t{}", "界".repeat(300)).into(),
-            source: parser::Source::Claude,
-            lines: parser::LineDiagnostics {
-                invalid_json_lines: 2,
-                invalid_utf8_lines: 1,
-                incomplete_tail_lines: 1,
-            },
-            read_error: true,
-        }],
-        ..IndexOutcome::default()
-    };
-
+    let diagnostics = [indexer::FileParseDiagnostics {
+        file_path: format!("/logs/\x1b[31mfile\n\t{}", "界".repeat(300)).into(),
+        source: parser::Source::Claude,
+        lines: parser::LineDiagnostics {
+            invalid_json_lines: 2,
+            invalid_utf8_lines: 1,
+            incomplete_tail_lines: 1,
+        },
+        read_error: true,
+    }];
+    let output = |embed| index_output(embed, &[], 0, &diagnostics, serde_json::Value::Null);
+    let outcome = printed_envelope(&output(Ok(embedder::EmbedResult::default())));
+    assert_eq!(
+        printed_envelope(&output(Err(DegradedReason::Disabled))),
+        outcome
+    );
     let path = format!("/logs/file {}", "界".repeat(229));
     assert_eq!(
-        printed_envelope(&outcome),
+        outcome,
         serde_json::json!({
             "data": {
                 "embedded": 0,
@@ -590,7 +587,7 @@ fn parse_loss_notes_come_after_the_embedding_root_and_preserved_notes_of_the_sam
     .unwrap();
 
     assert_eq!(
-        render_text_notes(&index_command_output(&failed)),
+        render_text_notes(&failed),
         "note: 2 chunk(s) failed to embed (batch inference failed); rerun `recall index` to retry\n"
     );
     let failed = printed_envelope(&failed);
@@ -613,7 +610,7 @@ fn parse_loss_notes_come_after_the_embedding_root_and_preserved_notes_of_the_sam
     })
     .unwrap();
 
-    assert!(render_text_notes(&index_command_output(&rebuilt)).is_empty());
+    assert!(render_text_notes(&rebuilt).is_empty());
     let rebuilt = printed_envelope(&rebuilt);
     assert_eq!(rebuilt["data"]["preserved_embedded"], 2);
     assert_eq!(
@@ -646,8 +643,7 @@ fn skipped_roots_alone_degrade_a_run_with_a_working_model() {
     let mut index = SessionIndex::new();
     index.embed_first();
     index.claude = index.root.path().join("absent");
-    let outcome = index.run(false, mock_loader);
-    let out = index_command_output(&outcome);
+    let out = index.run(false, mock_loader);
     assert!(out.degraded);
     assert_eq!(out.notes.len(), 1);
     assert_eq!(

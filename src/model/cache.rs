@@ -1,4 +1,4 @@
-use super::{ModelSpec, digest_hex, hash_file, install_artifact};
+use super::{ModelSpec, digest_hex, hash_file, install_artifact, publish_artifact};
 use anyhow::{Result, ensure};
 use reqwest::blocking::Client;
 use sha2::{Digest, Sha256};
@@ -113,23 +113,12 @@ fn reuse_artifact(root: &Path, name: &str, expected: &str, legacy: &[PathBuf]) -
         let temporary = root.join(format!(".{name}.{}.reuse", process::id()));
         match fs::hard_link(&source, &temporary) {
             Ok(()) => {
-                let result = (|| -> Result<()> {
-                    ensure!(
-                        hash_file(&temporary)? == expected,
-                        "legacy checksum mismatch"
-                    );
-                    fs::rename(&temporary, root.join(name))?;
-                    Ok(())
-                })();
-                if result.is_err() {
-                    let _ = fs::remove_file(&temporary);
-                }
-                result?;
+                publish_artifact(&temporary, &root.join(name), expected, "legacy", || Ok(()))?
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 return Err(error.into());
             }
-            Err(_) => install_artifact(root, name, expected, &mut fs::File::open(source)?)?,
+            Err(_) => install_artifact(root, name, expected, fs::File::open(source)?)?,
         }
         return Ok(true);
     }
@@ -192,7 +181,7 @@ pub(super) fn download_artifacts_at(
             root,
             name,
             expected,
-            &mut client.get(url).send()?.error_for_status()?,
+            client.get(url).send()?.error_for_status()?,
         )?;
     }
     Ok(())

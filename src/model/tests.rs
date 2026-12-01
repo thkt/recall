@@ -113,58 +113,49 @@ fn public_model_contract_cache_and_loader() {
     assert!(gpu_available().is_ok());
 }
 #[test]
-fn verified_artifact_replaces_only_after_complete_checksum_match() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let dest = dir.path().join("model.gguf");
-    fs::write(&dest, b"old").unwrap();
-    let bytes = b"new verified weights";
-    let digest = digest_hex(&Sha256::digest(bytes));
-    install_artifact(dir.path(), "model.gguf", &digest, &mut bytes.as_slice()).unwrap();
-    assert_eq!(fs::read(dest).unwrap(), bytes);
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-}
-#[test]
-fn bad_checksum_and_partial_stream_preserve_previous_artifact() {
+fn install_retries_after_checksum_and_stream_errors_without_replacing_the_previous_artifact() {
     struct Failed;
     impl Read for Failed {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
             Err(io::Error::other("interrupted download"))
         }
     }
-    let dir = tempfile::TempDir::new().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("model.gguf");
-    fs::write(&dest, b"old").unwrap();
-    assert!(
-        install_artifact(
-            dir.path(),
-            "model.gguf",
-            &"0".repeat(64),
-            &mut b"wrong".as_slice()
-        )
-        .is_err()
-    );
-    assert!(install_artifact(dir.path(), "model.gguf", &"0".repeat(64), &mut Failed).is_err());
-    assert_eq!(fs::read(dest).unwrap(), b"old");
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-}
-#[test]
-fn occupied_temporary_path_is_never_deleted_or_overwritten() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let bytes = b"verified weights";
+    let digest = digest_hex(&Sha256::digest(bytes));
+    let install =
+        |stream: &mut dyn Read| install_artifact(dir.path(), "model.gguf", &digest, stream);
     let temp = dir
         .path()
         .join(format!(".model.gguf.{}.download", process::id()));
     fs::write(&temp, b"someone else").unwrap();
-    assert!(
-        install_artifact(
-            dir.path(),
-            "model.gguf",
-            &"0".repeat(64),
-            &mut b"new".as_slice()
-        )
-        .is_err()
+    let collision = install(&mut bytes.as_slice()).unwrap_err();
+    assert_eq!(
+        collision.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::AlreadyExists
     );
-    assert_eq!(fs::read(temp).unwrap(), b"someone else");
-    assert!(!dir.path().join("model.gguf").exists());
+    assert_eq!(fs::read(&temp).unwrap(), b"someone else");
+    assert!(!dest.exists());
+    fs::remove_file(temp).unwrap();
+
+    fs::write(&dest, b"old").unwrap();
+    let mut interrupted = bytes.as_slice().chain(Failed);
+    for (stream, error) in [
+        (
+            &mut b"wrong".as_slice() as &mut dyn Read,
+            "download checksum mismatch",
+        ),
+        (&mut interrupted, "interrupted download"),
+    ] {
+        assert_eq!(install(stream).unwrap_err().to_string(), error);
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+    install(&mut bytes.as_slice()).unwrap();
+    assert_eq!(fs::read(dest).unwrap(), bytes);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 fn empty_index() -> Connection {
     let c = Connection::open_in_memory().unwrap();

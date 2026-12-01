@@ -5,9 +5,9 @@ use std::thread;
 use std::time::Duration;
 
 use super::*;
-use crate::commands::index::{EmbedPass, index_and_report_observed};
+use crate::commands::index::index_and_report_observed;
 use crate::db::{open_db, open_db_readonly};
-use crate::embedder::{EmbedOptions, EmbedResult, MockEmbedder};
+use crate::embedder::{EmbedOptions, MockEmbedder};
 use crate::embedding::Embed;
 use crate::indexer::IndexOptions;
 use crate::model::DegradedReason;
@@ -33,9 +33,13 @@ fn index_runs_keep_their_stage_order_for_ready_unavailable_legacy_and_failed_bac
             &opts,
             || loader,
             EmbedOptions::default(),
-            &observer,
+            observer,
         );
-        let counts = observer.snapshot()["counts"].clone();
+        let summary = lines.borrow_mut().pop().unwrap();
+        let observations = summary.strip_prefix("index: observations: ").unwrap();
+        if let Ok(output) = &outcome {
+            assert_eq!(observations, output.data["observations"].to_string());
+        }
         let stable: Vec<String> = stable_lines(&lines.borrow())
             .into_iter()
             .map(|line| match line.split_once("embedding counts:") {
@@ -43,7 +47,7 @@ fn index_runs_keep_their_stage_order_for_ready_unavailable_legacy_and_failed_bac
                 None => line,
             })
             .collect();
-        (outcome, stable, counts)
+        (outcome, stable)
     };
     let expected = |probe_state: &str, from_chunking: &[&str]| -> Vec<String> {
         let probe_line = format!("model_load_probe: {probe_state}");
@@ -73,17 +77,11 @@ fn index_runs_keep_their_stage_order_for_ready_unavailable_legacy_and_failed_bac
     };
     let ready = || -> Result<Arc<dyn Embed>, DegradedReason> { Ok(Arc::new(MockEmbedder::new())) };
 
-    let (outcome, first_lines, counts) = run(ready());
+    let (outcome, first_lines) = run(ready());
     let outcome = outcome.unwrap();
-    assert!(matches!(
-        outcome.embed,
-        EmbedPass::Ran(EmbedResult {
-            embedded: 1,
-            failed_count: 0,
-            ..
-        })
-    ));
-    assert_eq!(counts["sessions_stored"], 1);
+    assert_eq!(outcome.data["embedded"], 1);
+    assert_eq!(outcome.data["failed_count"], 0);
+    assert_eq!(outcome.data["observations"]["counts"]["sessions_stored"], 1);
     assert_eq!(
         first_lines,
         expected(
@@ -108,9 +106,9 @@ fn index_runs_keep_their_stage_order_for_ready_unavailable_legacy_and_failed_bac
         )
     );
 
-    let (outcome, unavailable_lines, _) = run(Err(DegradedReason::NotInstalled));
+    let (outcome, unavailable_lines) = run(Err(DegradedReason::NotInstalled));
     let outcome = outcome.unwrap();
-    let note = outcome.degraded_note().unwrap();
+    let note = &outcome.notes[0].text;
     assert!(note.contains("recall model download"), "{note}");
     assert_eq!(
         unavailable_lines,
@@ -128,9 +126,9 @@ fn index_runs_keep_their_stage_order_for_ready_unavailable_legacy_and_failed_bac
         )
     );
 
-    let (outcome, probe_failed_lines, _) = run(Ok(Arc::new(MockEmbedder::failing_after(0))));
+    let (outcome, probe_failed_lines) = run(Ok(Arc::new(MockEmbedder::failing_after(0))));
     let outcome = outcome.unwrap();
-    let note = outcome.degraded_note().unwrap();
+    let note = &outcome.notes[0].text;
     assert!(note.contains("unavailable"), "{note}");
     assert!(!note.contains("download"), "{note}");
     assert_eq!(probe_failed_lines, unavailable_lines);
@@ -141,7 +139,7 @@ fn index_runs_keep_their_stage_order_for_ready_unavailable_legacy_and_failed_bac
          UPDATE qa_chunks SET src_rowid_lo = NULL, src_rowid_hi = NULL;",
     )
     .unwrap();
-    let (outcome, legacy_lines, _) = run(ready());
+    let (outcome, legacy_lines) = run(ready());
     outcome.unwrap();
     assert_eq!(
         legacy_lines,
@@ -174,8 +172,8 @@ fn index_runs_keep_their_stage_order_for_ready_unavailable_legacy_and_failed_bac
          BEGIN SELECT RAISE(ABORT, 'injected backfill failure'); END;",
     )
     .unwrap();
-    let (outcome, failed_lines, _) = run(ready());
-    let error = outcome.err().expect("the backfill must fail");
+    let (outcome, failed_lines) = run(ready());
+    let error = outcome.expect_err("the backfill must fail");
     assert!(error.to_string().contains("injected backfill failure"));
     assert_eq!(
         failed_lines,
@@ -272,11 +270,11 @@ fn slow_loader_is_announced_before_work_and_run_counts_distinguish_changes() {
                 Ok(Arc::new(MockEmbedder::new()))
             },
             EmbedOptions::default(),
-            &observer,
+            observer,
         )
         .unwrap();
         assert_eq!(*checked.borrow(), checked_stages, "run {run}");
-        let observations = &outcome.observations;
+        let observations = &outcome.data["observations"];
         assert!(
             observations["seconds"]["model_load_probe"]
                 .as_f64()

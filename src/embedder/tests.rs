@@ -408,7 +408,7 @@ fn overlapping_index_processes_keep_vectors_for_the_replacement_text() {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use crate::commands::index::{EmbedPass, index_and_report_with};
+    use crate::commands::index::index_and_report_with;
     use crate::indexer::IndexOptions;
 
     fn wait_until(mut ready: impl FnMut() -> bool) {
@@ -466,14 +466,9 @@ fn overlapping_index_processes_keep_vectors_for_the_replacement_text() {
         )
         .unwrap();
         let expected_embedded = if pause { 0 } else { 1 };
-        assert!(matches!(
-            result.embed,
-            EmbedPass::Ran(EmbedResult {
-                embedded,
-                failed_count: 0,
-                ..
-            }) if embedded == expected_embedded
-        ));
+        assert_eq!(result.data["embedded"], expected_embedded);
+        assert_eq!(result.data["failed_count"], 0);
+        assert_eq!(result.data["observations"]["counts"]["inference_chunks"], 1);
         return;
     }
 

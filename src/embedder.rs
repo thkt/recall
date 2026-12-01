@@ -39,13 +39,13 @@ pub(crate) fn f32_as_bytes(v: &[f32]) -> &[u8] {
 pub(crate) const INT8_SCALE: f32 = 300.0;
 
 #[allow(clippy::cast_possible_truncation)]
-pub(crate) fn quantize_int8(v: &[f32]) -> Vec<u8> {
-    v.iter()
-        .map(|x| {
-            let level = (x * INT8_SCALE).round().clamp(-127.0, 127.0) as i8;
-            level.cast_unsigned()
-        })
-        .collect()
+pub(crate) fn int8_level(value: f32) -> u8 {
+    let level = (value * INT8_SCALE).round().clamp(-127.0, 127.0) as i8;
+    level.cast_unsigned()
+}
+
+pub(crate) fn quantize_int8(values: &[f32]) -> Vec<u8> {
+    values.iter().copied().map(int8_level).collect()
 }
 
 struct BatchEmbedder<'a> {

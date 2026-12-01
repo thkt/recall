@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    io::{BufRead, BufReader, Write as _},
+    io::{BufRead, BufReader, Error, Write as _},
     net::TcpListener,
     process::{Command, Stdio},
     thread,
@@ -208,6 +208,17 @@ fn independently_cached_artifacts_can_be_combined_and_invalid_legacy_is_skipped(
     fs::write(tokenizer.join("tokenizer.json"), b"shared tokenizer").unwrap();
     fs::write(corrupt.join("model.gguf"), b"invalid").unwrap();
     let legacy = [corrupt, weights, tokenizer];
+    let temp = root.join(format!(".model.gguf.{}.reuse", process::id()));
+    fs::write(&temp, b"someone else").unwrap();
+    let collision = download_artifacts_at(&root, &spec(), &legacy).unwrap_err();
+    assert_eq!(
+        collision.downcast_ref::<Error>().unwrap().kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&temp).unwrap(), b"someone else");
+    assert!(!root.join("model.gguf").exists());
+    fs::remove_file(temp).unwrap();
+
     download_artifacts_at(&root, &spec(), &legacy).unwrap();
     assert_eq!(validate_at(&root, &spec()).unwrap(), Some(root.clone()));
     #[cfg(unix)]

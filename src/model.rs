@@ -440,28 +440,32 @@ pub enum ModelDownloadError {
     BackendUnavailable,
 }
 
-fn install_artifact(root: &Path, name: &str, expected: &str, reader: &mut impl Read) -> Result<()> {
+fn install_artifact(root: &Path, name: &str, expected: &str, mut reader: impl Read) -> Result<()> {
     let temp = root.join(format!(".{name}.{}.download", process::id()));
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&temp)?;
-    let result = (|| -> Result<()> {
-        io::copy(reader, &mut file)?;
+    let mut file = record::owner_only_new_file().open(&temp)?;
+    publish_artifact(&temp, &root.join(name), expected, "download", || {
+        io::copy(&mut reader, &mut file)?;
         file.flush()?;
-        file.sync_all()?;
-        ensure!(hash_file(&temp)? == expected, "download checksum mismatch");
-        fs::rename(&temp, root.join(name))?;
+        file.sync_all()
+    })
+}
+
+fn publish_artifact(
+    temp: &Path,
+    destination: &Path,
+    expected: &str,
+    source: &str,
+    prepare: impl FnOnce() -> io::Result<()>,
+) -> Result<()> {
+    let result = (|| -> Result<()> {
+        prepare()?;
+        ensure!(hash_file(temp)? == expected, "{source} checksum mismatch");
+        fs::rename(temp, destination)?;
         Ok(())
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    result.inspect_err(|_| {
+        let _ = fs::remove_file(temp);
+    })
 }
 pub fn download_and_verify_model() -> Result<(), ModelDownloadError> {
     let root = cache_dir();

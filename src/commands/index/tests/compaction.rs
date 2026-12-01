@@ -72,14 +72,14 @@ impl SessionIndex {
         &self,
         force: bool,
         model: impl FnOnce() -> Result<Arc<dyn Embed>, DegradedReason>,
-    ) -> (Result<IndexOutcome>, Vec<String>) {
+    ) -> (Result<CommandOutput>, Vec<String>) {
         let (observer, lines) = index_observer::recording();
         let outcome = index_and_report_observed(
             &Some(self.db_path()),
             &self.opts(force),
             model,
             embedder::EmbedOptions::default(),
-            &observer,
+            observer,
         );
         let lines = lines.borrow().clone();
         (outcome, lines)
@@ -95,21 +95,14 @@ fn committed_file_count_and_rebuild_control_compaction() {
         let loader = if rebuild { mock_loader } else { missing_model };
         let (outcome, lines) = index.recorded(rebuild, loader);
         let outcome = outcome.unwrap();
-        assert_eq!(
-            outcome.observations["counts"]["files_updated_committed"],
-            files
-        );
+        let observations = &outcome.data["observations"];
+        assert_eq!(observations["counts"]["files_updated_committed"], files);
         if rebuild {
-            assert!(matches!(
-                outcome.embed,
-                EmbedPass::Ran(embedder::EmbedResult { embedded: 1, .. })
-            ));
+            assert_eq!(outcome.data["embedded"], 1);
         }
         assert_eq!(free_pages(&db) == 0, compacted, "{files} files");
         assert_eq!(
-            outcome.observations["seconds"]["compaction"]
-                .as_f64()
-                .is_some(),
+            observations["seconds"]["compaction"].as_f64().is_some(),
             compacted
         );
         if compacted {
@@ -117,7 +110,7 @@ fn committed_file_count_and_rebuild_control_compaction() {
             assert_eq!(compaction_lines(&lines), COMPACTION_COMPLETE);
         } else {
             assert!(compaction_lines(&lines).is_empty(), "{lines:#?}");
-            assert!(outcome.observations["seconds"].get("compaction").is_none());
+            assert!(observations["seconds"].get("compaction").is_none());
         }
     }
 }
@@ -137,7 +130,7 @@ fn rebuild_that_fails_to_save_embeddings_does_not_compact() {
 
     let (outcome, lines) = index.recorded(true, mock_loader);
 
-    let error = outcome.err().expect("the embedding save must fail");
+    let error = outcome.expect_err("the embedding save must fail");
     assert!(
         format!("{error:#}").contains("injected embedding save failure"),
         "{error:#}"

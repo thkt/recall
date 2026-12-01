@@ -18,14 +18,6 @@ use crate::model::{self, DegradedReason, ModelHost, degrade_with_warn};
 use crate::runtime::{done, home_dir, info as cli_info, warning};
 use crate::{embedder, index_observer, indexer};
 
-fn preserved_embedded_note(count: usize) -> Option<String> {
-    (count > 0).then(|| {
-        format!(
-            "preserved embeddings for {count} session(s) the model could not rebuild this run — semantic search for them stays intact; re-run `recall index` once the model can embed again to refresh any that changed"
-        )
-    })
-}
-
 #[derive(Debug, Args)]
 pub(crate) struct EmbedFlags {
     /// Forward-pass token budget override; smaller values shorten each GPU
@@ -64,63 +56,36 @@ pub(crate) fn index_and_report(
         codex_dir: &roots.codex,
         codex_archived_dir: roots.archive.as_deref(),
     };
-    let outcome = index_and_report_observed(
+    index_and_report_observed(
         db_path,
         &opts,
         || index_embedder(&model::HOST),
         embed_options_from_flags(flags.token_budget, flags.forward_pause_ms),
-        &index_observer::Observer::stderr(),
-    )?;
-    if let Some(note) = outcome.degraded_note() {
-        cli_info(note);
-    }
-    if let Some(note) = preserved_embedded_note(outcome.preserved_embedded) {
-        cli_info(&note);
-    }
-    Ok(index_command_output(&outcome))
+        index_observer::Observer::stderr(),
+    )
 }
 
 pub(crate) fn index_embedder(host: &ModelHost<'_>) -> Result<Arc<dyn Embed>, DegradedReason> {
     try_load_embedder_cached_with_reporter(|| host.load_probing(), |_: &str| {})
 }
 
-pub(crate) enum EmbedPass {
-    Ran(embedder::EmbedResult),
-    Deferred(Option<String>),
-}
-
-impl Default for EmbedPass {
-    fn default() -> Self {
-        Self::Ran(embedder::EmbedResult::default())
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct IndexOutcome {
-    pub(crate) embed: EmbedPass,
-    pub(crate) skipped_roots: Vec<indexer::SkippedRoot>,
-    pub(crate) preserved_embedded: usize,
-    pub(crate) parse_diagnostics: Vec<indexer::FileParseDiagnostics>,
-    pub(crate) observations: serde_json::Value,
-}
-
-impl IndexOutcome {
-    pub(crate) fn degraded_note(&self) -> Option<&str> {
-        match &self.embed {
-            EmbedPass::Deferred(note) => note.as_deref(),
-            EmbedPass::Ran(_) => None,
-        }
-    }
-}
-
-pub(crate) fn index_command_output(outcome: &IndexOutcome) -> CommandOutput {
+fn index_output(
+    embed: Result<embedder::EmbedResult, DegradedReason>,
+    skipped_roots: &[indexer::SkippedRoot],
+    preserved_embedded: usize,
+    diagnostics: &[indexer::FileParseDiagnostics],
+    observations: serde_json::Value,
+) -> CommandOutput {
     let mut notes = Vec::new();
-    let (embedded, failed_count) = match &outcome.embed {
-        EmbedPass::Deferred(note) => {
-            notes.extend(note.clone().map(Note::shown));
+    let (embedded, failed_count) = match embed {
+        Err(reason) => {
+            if let Some(note) = search_degraded_note(reason) {
+                cli_info(&note);
+                notes.push(Note::shown(note));
+            }
             (0, 0)
         }
-        EmbedPass::Ran(result) => {
+        Ok(result) => {
             if result.failed_count > 0 {
                 notes.push(Note::new(format!(
                     "{n} chunk(s) failed to embed (batch inference failed); rerun `recall index` to retry",
@@ -130,22 +95,22 @@ pub(crate) fn index_command_output(outcome: &IndexOutcome) -> CommandOutput {
             (result.embedded, result.failed_count)
         }
     };
-    for skipped in &outcome.skipped_roots {
-        notes.push(Note::shown(skipped.note()));
-    }
-    if let Some(note) = preserved_embedded_note(outcome.preserved_embedded) {
+    notes.extend(skipped_roots.iter().map(|root| Note::shown(root.note())));
+    if preserved_embedded > 0 {
+        let note = format!(
+            "preserved embeddings for {preserved_embedded} session(s) the model could not rebuild this run — semantic search for them stays intact; re-run `recall index` once the model can embed again to refresh any that changed"
+        );
+        cli_info(&note);
         notes.push(Note::shown(note));
     }
     notes.extend(
-        outcome
-            .parse_diagnostics
+        diagnostics
             .iter()
             .flat_map(indexer::FileParseDiagnostics::notes)
             .map(Note::shown),
     );
     let degraded = !notes.is_empty();
-    let skipped_roots: Vec<_> = outcome
-        .skipped_roots
+    let skipped_roots: Vec<_> = skipped_roots
         .iter()
         .map(|s| {
             serde_json::json!({
@@ -155,8 +120,7 @@ pub(crate) fn index_command_output(outcome: &IndexOutcome) -> CommandOutput {
             })
         })
         .collect();
-    let parse_diagnostics: Vec<_> = outcome
-        .parse_diagnostics
+    let parse_diagnostics: Vec<_> = diagnostics
         .iter()
         .map(|diagnostic| {
             serde_json::json!({
@@ -169,14 +133,14 @@ pub(crate) fn index_command_output(outcome: &IndexOutcome) -> CommandOutput {
             })
         })
         .collect();
-    let data = serde_json::json!({
-        "observations": outcome.observations,
+    let mut data = serde_json::json!({
         "parse_diagnostics": parse_diagnostics,
         "embedded": embedded,
         "failed_count": failed_count,
         "skipped_roots": skipped_roots,
-        "preserved_embedded": outcome.preserved_embedded,
+        "preserved_embedded": preserved_embedded,
     });
+    data["observations"] = observations;
     CommandOutput::with_notes(String::new(), data, degraded, notes)
 }
 
@@ -185,7 +149,7 @@ pub(crate) fn index_and_report_with<F>(
     db_path: &Option<PathBuf>,
     opts: &indexer::IndexOptions,
     load_embedder: F,
-) -> Result<IndexOutcome>
+) -> Result<CommandOutput>
 where
     F: FnOnce() -> Result<Arc<dyn Embed>, DegradedReason>,
 {
@@ -194,7 +158,7 @@ where
         opts,
         load_embedder,
         embedder::EmbedOptions::default(),
-        &index_observer::Observer::stderr(),
+        index_observer::Observer::stderr(),
     )
 }
 
@@ -203,8 +167,8 @@ pub(crate) fn index_and_report_observed<F>(
     opts: &indexer::IndexOptions,
     load_embedder: F,
     embed_options: embedder::EmbedOptions,
-    observer: &index_observer::Observer,
-) -> Result<IndexOutcome>
+    observer: index_observer::Observer,
+) -> Result<CommandOutput>
 where
     F: FnOnce() -> Result<Arc<dyn Embed>, DegradedReason>,
 {
@@ -214,14 +178,14 @@ where
     let mut conn = open_or_create_db(&path)?;
     opening.finish("complete");
 
-    let load_result = load_and_probe_embedder(load_embedder, observer);
+    let load_result = load_and_probe_embedder(load_embedder, &observer);
     let embed_capable = load_result.is_ok();
 
-    let stats = indexer::index_from_dirs_observed(&mut conn, opts, embed_capable, observer)?;
+    let stats = indexer::index_from_dirs_observed(&mut conn, opts, embed_capable, &observer)?;
     observer.count("sessions_stored", stats.total_sessions);
     report_indexed_sessions(&stats);
 
-    let settled = indexer::settle(&mut conn, &stats, observer)?;
+    let settled = indexer::settle(&mut conn, &stats, &observer)?;
     for note in settled
         .parse_diagnostics
         .iter()
@@ -239,32 +203,35 @@ where
     }
 
     let embed = match load_result {
-        Ok(embedder) => EmbedPass::Ran(embedder::embed_pending_observed(
+        Ok(embedder) => Ok(embedder::embed_pending_observed(
             &mut conn,
             embedder.as_ref(),
             None,
             &embed_options,
-            observer,
+            &observer,
         )?),
         Err(reason) => {
             let extraction = observer.stage("pending_extraction");
             let pending_total = embedder::pending_count(&conn)?;
             extraction.finish("complete");
             observer.start_embedding(pending_total);
-            EmbedPass::Deferred(search_degraded_note(reason))
+            Err(reason)
         }
     };
     if stats.bulk_run {
-        compact_index(&conn, observer);
+        compact_index(&conn, &observer);
     }
     pipeline.finish("complete; see counts for deferred or failed work");
-    Ok(IndexOutcome {
+    drop(conn);
+    let observations = observer.snapshot();
+    drop(observer); // Emit the final progress line before the model and preservation notes.
+    Ok(index_output(
         embed,
-        skipped_roots: stats.skipped_roots,
-        preserved_embedded: stats.preserved_embedded,
-        parse_diagnostics: settled.parse_diagnostics,
-        observations: observer.snapshot(),
-    })
+        &stats.skipped_roots,
+        stats.preserved_embedded,
+        &settled.parse_diagnostics,
+        observations,
+    ))
 }
 
 fn compact_index(conn: &Connection, observer: &index_observer::Observer) {
