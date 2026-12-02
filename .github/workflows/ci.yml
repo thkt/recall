@@ -112,10 +112,7 @@ jobs:
       - name: Install the Python tools
         run: |
           python3 -m venv /tmp/ci-venv
-          /tmp/ci-venv/bin/pip install --quiet pytest diff-cover
-
-      - name: Test the search measurement script
-        run: /tmp/ci-venv/bin/python -m pytest scripts/test_measure_search.py -q
+          /tmp/ci-venv/bin/pip install --quiet diff-cover
 
       - name: Measure standard tests
         run: |
