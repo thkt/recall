@@ -9,7 +9,12 @@ repository = "https://github.com/thkt/recall"
 
 [[example]]
 name = "measure-search"
-path = "scripts/measure-search/main.rs"
+path = "benchmarks/measure-search/main.rs"
+test = true
+
+[[example]]
+name = "measure-index"
+path = "benchmarks/measure-index/main.rs"
 test = true
 
 [dependencies]

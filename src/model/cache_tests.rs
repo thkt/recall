@@ -347,3 +347,17 @@ fn concurrent_downloads_share_a_lock_and_retry_only_the_damaged_artifact() {
         assert_eq!(fs::metadata(weights).unwrap().mode() & 0o077, 0);
     }
 }
+
+#[test]
+#[ignore = "CI staging step; downloads the pinned public pair into an explicit directory"]
+fn stage_public_gemma_artifacts() {
+    let spec = ModelSpec::default();
+    for (_, url, _) in artifacts(&spec) {
+        assert!(
+            url.starts_with("https://huggingface.co/"),
+            "CI accepts only public Hugging Face URLs"
+        );
+    }
+    let root = env::var_os("RECALL_MODEL_DIR").expect("explicit CI artifact directory");
+    download_artifacts(&spec, Path::new(&root)).unwrap();
+}
