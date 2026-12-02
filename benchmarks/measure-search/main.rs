@@ -144,44 +144,42 @@ impl Args {
         }
         let mut modes = json!({});
         let mut within_limit = true;
-        for cold in [false, true] {
-            if cold && self.drop_from_memory.is_empty() {
-                break;
-            }
-            let files = if cold {
-                self.drop_from_memory.as_slice()
-            } else {
-                &[]
-            };
-            for (name, model) in [("hybrid", None), ("keyword_only", Some(empty.path()))] {
-                let summary = measure(&queries, self.runs, self.limit_seconds, files, |query| {
-                    let mut cmd = self.command(model);
-                    cmd.args(["search", query, "--json"]);
-                    let start = Instant::now();
-                    let output = cmd.output()?;
-                    let elapsed = start.elapsed().as_secs_f64();
-                    let failed = !output.status.success();
-                    let degraded = if failed {
-                        false
-                    } else {
-                        let response: Value = serde_json::from_slice(&output.stdout)?;
-                        response
-                            .as_object()
-                            .context("search response must be a JSON object")?
-                            .get("degraded")
-                            .and_then(Value::as_bool)
-                            == Some(true)
-                    };
-                    Ok((elapsed, failed, degraded))
-                })?;
-                within_limit &= summary.passes(self.limit_seconds);
-                let key = if cold {
-                    format!("{name}_after_drop")
+        let cold = self.drop_from_memory.as_slice();
+        let keyword = Some(empty.path());
+        let scenarios = [
+            ("hybrid", None, &[][..]),
+            ("keyword_only", keyword, &[][..]),
+            ("hybrid_after_drop", None, cold),
+            ("keyword_only_after_drop", keyword, cold),
+        ];
+        let enabled = if cold.is_empty() {
+            &scenarios[..2]
+        } else {
+            &scenarios[..]
+        };
+        for &(name, model, files) in enabled {
+            let summary = measure(&queries, self.runs, self.limit_seconds, files, |query| {
+                let mut cmd = self.command(model);
+                cmd.args(["search", query, "--json"]);
+                let start = Instant::now();
+                let output = cmd.output()?;
+                let elapsed = start.elapsed().as_secs_f64();
+                let failed = !output.status.success();
+                let degraded = if failed {
+                    false
                 } else {
-                    name.to_owned()
+                    let response: Value = serde_json::from_slice(&output.stdout)?;
+                    response
+                        .as_object()
+                        .context("search response must be a JSON object")?
+                        .get("degraded")
+                        .and_then(Value::as_bool)
+                        == Some(true)
                 };
-                modes[key] = serde_json::to_value(summary)?;
-            }
+                Ok((elapsed, failed, degraded))
+            })?;
+            within_limit &= summary.passes(self.limit_seconds);
+            modes[name] = serde_json::to_value(summary)?;
         }
         let report = json!({
             "index": index,

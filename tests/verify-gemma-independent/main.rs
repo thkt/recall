@@ -46,82 +46,73 @@ fn digest(path: &Path) -> Result<String> {
     Ok(text)
 }
 
-struct Run {
-    root: PathBuf,
-    model: PathBuf,
-    calls: Vec<Value>,
+fn command(root: &Path, model: &Path, db: Option<&Path>, manifest: Option<&Path>) -> Command {
+    let mut child = Command::new(root.join("recall"));
+    child.arg("--json");
+    if let Some(path) = db {
+        child.arg("--db-path").arg(path);
+    }
+    if let Some(path) = manifest {
+        child.arg("--model-manifest").arg(path);
+    }
+    for key in [
+        "RECALL_DB",
+        "RECALL_MODEL_MANIFEST",
+        "CLAUDE_CODE_SESSION_ID",
+        "__RECALL_GEMMA_PROBE",
+        "__RECALL_GEMMA_SPEC",
+    ] {
+        child.env_remove(key);
+    }
+    child
+        .env("RECALL_MODEL_DIR", model)
+        .env("RECALL_CLAUDE_DIR", root.join("claude"))
+        .env("RECALL_CODEX_DIR", root.join("codex"))
+        .env("RECALL_CODEX_ARCHIVED_DIR", "")
+        .env("HF_HOME", root.join("empty-hf"))
+        .env("XDG_DATA_HOME", root.join("default-data"));
+    child
 }
-
-impl Run {
-    fn invoke(
-        &mut self,
-        name: &str,
-        cmd: &[&str],
-        db: Option<&Path>,
-        manifest: Option<&Path>,
-        expected: i32,
-        model: Option<&Path>,
-    ) -> Result<Value> {
-        let mut child = Command::new(self.root.join("recall"));
-        child.arg("--json");
-        if let Some(path) = db {
-            child.arg("--db-path").arg(path);
+fn invoke(
+    logs: &Path,
+    calls: &mut Vec<Value>,
+    name: &str,
+    cmd: &mut Command,
+    expected: i32,
+) -> Result<Value> {
+    let out = logs.join(format!("{name}.stdout"));
+    let err = logs.join(format!("{name}.stderr"));
+    let start = Instant::now();
+    let mut child = cmd
+        .stdout(File::create(&out)?)
+        .stderr(File::create(&err)?)
+        .spawn()?;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
         }
-        if let Some(path) = manifest {
-            child.arg("--model-manifest").arg(path);
+        if start.elapsed() >= Duration::from_secs(240) {
+            child.kill()?;
+            child.wait()?;
+            bail!("{name} timed out");
         }
-        for key in [
-            "RECALL_DB",
-            "RECALL_MODEL_MANIFEST",
-            "CLAUDE_CODE_SESSION_ID",
-            "__RECALL_GEMMA_PROBE",
-            "__RECALL_GEMMA_SPEC",
-        ] {
-            child.env_remove(key);
-        }
-        let logs = self.root.join("logs");
-        let out = logs.join(format!("{name}.stdout"));
-        let err = logs.join(format!("{name}.stderr"));
-        let start = Instant::now();
-        let mut child = child
-            .args(cmd)
-            .env("RECALL_MODEL_DIR", model.unwrap_or(&self.model))
-            .env("RECALL_CLAUDE_DIR", self.root.join("claude"))
-            .env("RECALL_CODEX_DIR", self.root.join("codex"))
-            .env("RECALL_CODEX_ARCHIVED_DIR", "")
-            .env("HF_HOME", self.root.join("empty-hf"))
-            .env("XDG_DATA_HOME", self.root.join("default-data"))
-            .stdout(File::create(&out)?)
-            .stderr(File::create(&err)?)
-            .spawn()?;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if start.elapsed() >= Duration::from_secs(240) {
-                child.kill()?;
-                child.wait()?;
-                bail!("{name} timed out");
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
-        ensure!(
-            status.code() == Some(expected),
-            "{name}: {status}; see {}",
-            err.display()
-        );
-        self.calls
-            .push(json!({"name":name,"exit":expected,"seconds":start.elapsed().as_secs_f64()}));
-        if expected == 0 {
-            Ok(serde_json::from_reader(File::open(out)?)?)
-        } else {
-            Ok(serde_json::from_str(
-                fs::read_to_string(err)?
-                    .lines()
-                    .last()
-                    .context("missing error envelope")?,
-            )?)
-        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    ensure!(
+        status.code() == Some(expected),
+        "{name}: {status}; see {}",
+        err.display()
+    );
+    calls.push(json!({"name":name,"exit":expected,"seconds":start.elapsed().as_secs_f64()}));
+    if expected == 0 {
+        Ok(serde_json::from_reader(File::open(out)?)?)
+    } else {
+        Ok(serde_json::from_str(
+            fs::read_to_string(err)?
+                .lines()
+                .last()
+                .context("missing error envelope")?,
+        )?)
     }
 }
 
@@ -204,22 +195,22 @@ fn independent_model_migration_and_rollback() -> Result<()> {
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
     fs::create_dir(root.join("logs"))?;
     fixtures::write(&root)?;
-    let mut run = Run {
-        root: root.clone(),
-        model: model.clone(),
-        calls: Vec::new(),
+    let mut calls = Vec::new();
+    let logs = root.join("logs");
+    let mut invoke = |name: &str, cmd: &mut Command, expected: i32| {
+        invoke(&logs, &mut calls, name, cmd, expected)
     };
     let current = root.join("current.db");
     let candidate = root.join("candidate.db");
     let old = root.join("current-manifest.json");
     let new = root.join("candidate-manifest.json");
-    let spec = run.invoke(
+    let select = |db: Option<&Path>, manifest: Option<&Path>| command(&root, &model, db, manifest);
+    let current_cmd = || select(Some(&current), Some(&old));
+    let mismatched_cmd = || select(Some(&current), Some(&new));
+    let spec = invoke(
         "default-manifest",
-        &["model", "manifest"],
-        Some(&current),
-        None,
+        select(Some(&current), None).args(["model", "manifest"]),
         0,
-        None,
     )?["data"]
         .clone();
     for (name, key) in [
@@ -235,13 +226,9 @@ fn independent_model_migration_and_rollback() -> Result<()> {
     let mut next = spec;
     next["document_prefix"] = json!("title: candidate fixture | text: ");
     fs::write(&new, serde_json::to_vec_pretty(&next)?)?;
-    let db = Some(current.as_path());
-    let manifest = Some(old.as_path());
-    let candidate_manifest = Some(new.as_path());
-    let mut current_call = |name, cmd: &[&str]| run.invoke(name, cmd, db, manifest, 0, None);
-    let first = current_call("current-index", &["index"])?;
+    let first = invoke("current-index", current_cmd().args(["index"]), 0)?;
     ensure!(first["degraded"] == false, "current index degraded");
-    let status = current_call("current-status", &["status"])?;
+    let status = invoke("current-status", current_cmd().args(["status"]), 0)?;
     let stats = &status["data"];
     ensure!(
         stats["sessions"] == 6
@@ -251,19 +238,19 @@ fn independent_model_migration_and_rollback() -> Result<()> {
     );
     let (identity, windows) = inspect_vectors(&current)?;
     let query = ["search", "旧モデルへ戻す手順", "--limit", "5"];
-    let before = current_call("current-search", &query)?;
+    let before = invoke("current-search", current_cmd().args(query), 0)?;
     let hits = results(&before)?;
     ensure!(before["degraded"] == false, "current search degraded");
-    let shorthand = current_call("manifest-shorthand", &query[1..])?;
-    ensure!(results(&shorthand)? == hits, "shorthand results changed");
+    let shorthand = invoke("manifest-shorthand", current_cmd().args(&query[1..]), 0)?;
+    ensure!(
+        shorthand["degraded"] == false && results(&shorthand)? == hits,
+        "shorthand results changed"
+    );
     for src in ["claude", "codex"] {
-        let response = run.invoke(
+        let response = invoke(
             &format!("source-{src}"),
-            &["search", "索引", "--source", src],
-            db,
-            manifest,
+            current_cmd().args(["search", "索引", "--source", src]),
             0,
-            None,
         )?;
         ensure!(
             response["degraded"] == false && results(&response)?.iter().all(|r| r["source"] == src),
@@ -271,13 +258,10 @@ fn independent_model_migration_and_rollback() -> Result<()> {
         );
     }
     let project = "/fixture/storage";
-    let response = run.invoke(
+    let response = invoke(
         "project-filter",
-        &["search", "索引", "--project", project],
-        db,
-        manifest,
+        current_cmd().args(["search", "索引", "--project", project]),
         0,
-        None,
     )?;
     ensure!(
         results(&response)?.iter().all(|r| r["project"]
@@ -285,20 +269,17 @@ fn independent_model_migration_and_rollback() -> Result<()> {
             .is_some_and(|s| s.starts_with(project))),
         "project filter failed"
     );
-    let again = run.invoke("current-no-change", &["index"], db, manifest, 0, None)?;
+    let again = invoke("current-no-change", current_cmd().args(["index"]), 0)?;
     ensure!(
         again["degraded"] == false
             && again["data"]["observations"]["counts"]["inference_chunks"] == 0,
         "unchanged index inferred again"
     );
     let hash = digest(&current)?;
-    let mismatch = run.invoke(
+    let mismatch = invoke(
         "reject-update-into-old",
-        &["index"],
-        db,
-        candidate_manifest,
+        mismatched_cmd().args(["index"]),
         65,
-        None,
     )?;
     ensure!(
         mismatch["error"]["message"]
@@ -311,7 +292,7 @@ fn independent_model_migration_and_rollback() -> Result<()> {
         ("mismatched-read-is-FTS-only", &["search", "manifest"][..]),
         ("mismatched-status", &["status"]),
     ] {
-        let r = run.invoke(name, cmd, db, candidate_manifest, 0, None)?;
+        let r = invoke(name, mismatched_cmd().args(cmd), 0)?;
         ensure!(
             r["degraded"] == true
                 && r["notes"]
@@ -322,25 +303,15 @@ fn independent_model_migration_and_rollback() -> Result<()> {
             "{name}: missing mismatch warning"
         );
     }
-    let doctor = run.invoke(
-        "mismatched-doctor",
-        &["doctor"],
-        db,
-        candidate_manifest,
-        0,
-        None,
-    )?;
+    let doctor = invoke("mismatched-doctor", mismatched_cmd().args(["doctor"]), 0)?;
     ensure!(
         doctor["degraded"] == true && doctor["data"]["healthy"] == false,
         "doctor missed mismatch"
     );
-    let fix = run.invoke(
+    let fix = invoke(
         "mismatched-doctor-fix",
-        &["doctor", "--fix"],
-        db,
-        candidate_manifest,
+        mismatched_cmd().args(["doctor", "--fix"]),
         0,
-        None,
     )?;
     ensure!(
         fix["data"]["healthy"] == false
@@ -354,13 +325,10 @@ fn independent_model_migration_and_rollback() -> Result<()> {
             && digest(&current)? == hash,
         "unsafe mismatch repair"
     );
-    let indexed = run.invoke(
+    let indexed = invoke(
         "candidate-index",
-        &["index"],
-        Some(&candidate),
-        candidate_manifest,
+        select(Some(&candidate), Some(&new)).args(["index"]),
         0,
-        None,
     )?;
     ensure!(indexed["degraded"] == false, "candidate index degraded");
     let candidate_identity: String = Connection::open(&candidate)?.query_row(
@@ -370,14 +338,14 @@ fn independent_model_migration_and_rollback() -> Result<()> {
     )?;
     ensure!(candidate_identity != identity, "identities must differ");
     for (name, spec, id) in [
-        ("current-default-namespace", manifest, &identity),
+        ("current-default-namespace", Some(old.as_path()), &identity),
         (
             "candidate-default-namespace",
-            candidate_manifest,
+            Some(new.as_path()),
             &candidate_identity,
         ),
     ] {
-        run.invoke(name, &["--verbose", "status"], None, spec, 0, None)?;
+        invoke(name, select(None, spec).args(["--verbose", "status"]), 0)?;
         let path = root
             .join("default-data/recall/indexes")
             .join(id)
@@ -390,7 +358,7 @@ fn independent_model_migration_and_rollback() -> Result<()> {
         );
     }
     ensure!(digest(&current)? == hash, "candidate changed old index");
-    let after = run.invoke("rollback-current-search", &query, db, manifest, 0, None)?;
+    let after = invoke("rollback-current-search", current_cmd().args(query), 0)?;
     ensure!(
         after["degraded"] == false && results(&after)? == hits && digest(&current)? == hash,
         "rollback changed results or database"
@@ -399,37 +367,33 @@ fn independent_model_migration_and_rollback() -> Result<()> {
     fs::create_dir(&bad)?;
     fs::copy(model.join("tokenizer.json"), bad.join("tokenizer.json"))?;
     fs::write(bad.join("model.gguf"), b"wrong model identity")?;
-    let fallback = run.invoke(
+    let fallback = invoke(
         "checksum-rejected-FTS-fallback",
-        &["search", "manifest"],
-        db,
-        manifest,
+        current_cmd()
+            .env("RECALL_MODEL_DIR", &bad)
+            .args(["search", "manifest"]),
         0,
-        Some(&bad),
     )?;
     ensure!(
         fallback["degraded"] == true,
         "bad checksum did not degrade search"
     );
-    let healthy = run.invoke("live-probe-doctor", &["doctor"], db, manifest, 0, None)?;
+    let healthy = invoke("live-probe-doctor", current_cmd().args(["doctor"]), 0)?;
     ensure!(
         healthy["data"]["healthy"] == true && healthy["degraded"] == false,
         "live doctor probe failed"
     );
-    run.invoke(
+    invoke(
         "pinned-artifacts-download-no-network",
-        &["model", "download"],
-        db,
-        manifest,
+        current_cmd().args(["model", "download"]),
         0,
-        None,
     )?;
     let mut summary = json!({"status":"complete","binary_sha256":digest(&binary)?,"sessions":6,"QA_documents":stats["qa_chunks"],"windows":windows,"stored_vectors_int8_768_nonzero":true,
         "current_identity":identity,"candidate_identity":candidate_identity,"candidate_is_simulated_prefix_update":true,"default_model_namespaces_separate":true,
         "no_change_new_inference_chunks":0,"old_index_unchanged_by_candidate_and_rollback":true,"rollback_search_exactly_reproduced":true,
         "checksums_rejected_before_native_load":true,"real_CLI_doctor_probe":true,"standalone_relocated_binary_with_embedded_Metal":true,"production_index_accessed":false,"amici_used":false});
     let stdout = summary.to_string();
-    summary["calls"] = json!(run.calls);
+    summary["calls"] = json!(calls);
     fs::write(
         root.join("verification.json"),
         serde_json::to_vec_pretty(&summary)?,

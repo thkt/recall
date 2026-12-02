@@ -39,20 +39,14 @@ extra=''
 case "$RECALL_DB" in
     */bounded/*) extra=',"pending_page_chunks_peak":1,"pending_body_bytes_peak":7,"pending_pages":1' ;;
 esac
-printf '{"degraded":false,"data":{"embedded":1,"observations":{"counts":{"inference_chunks":%s,"embeddings_reused_committed":2,"chunks_pending_snapshot":1,"chunks_remaining_snapshot":0,"chunks_saved":1%s}}}}\n' "$n" "$extra"
+embedded=1
+if [ -f "$root/fault" ]; then . "$root/fault"; fi
+printf '{"degraded":false,"data":{"embedded":%s,"observations":{"counts":{"inference_chunks":%s,"embeddings_reused_committed":2,"chunks_pending_snapshot":1,"chunks_remaining_snapshot":0,"chunks_saved":1%s}}}}\n' "$embedded" "$n" "$extra"
 "#,
     )?;
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
-    for (name, flag) in [
-        ("bounded", "--verify-bounded-pending"),
-        ("legacy", "--all-body-baseline"),
-        ("old", "--baseline"),
-    ] {
-        let output = root.path().join(name);
-        let mut args = Args::try_parse_from([
-            "measure-index",
-            binary.to_str().unwrap(),
-            output.to_str().unwrap(),
+    let arguments = |output: &Path, flags: &[&str]| {
+        let required = [
             "--model",
             "test",
             "--conditions",
@@ -61,10 +55,19 @@ printf '{"degraded":false,"data":{"embedded":1,"observations":{"counts":{"infere
             "256",
             "--long-session-turns",
             "2",
-            "--body-profile",
-            "mixed",
-            flag,
-        ])?;
+        ];
+        let argv = [Path::new("measure-index"), &binary, output]
+            .into_iter()
+            .chain(required.iter().chain(flags).map(Path::new));
+        Args::try_parse_from(argv)
+    };
+    for (name, flag) in [
+        ("bounded", "--verify-bounded-pending"),
+        ("legacy", "--all-body-baseline"),
+        ("old", "--baseline"),
+    ] {
+        let output = root.path().join(name);
+        let mut args = arguments(&output, &["--body-profile", "mixed", flag])?;
         args.verify_reuse = name == "bounded";
         benchmark(args)?;
         let reports: Vec<Value> =
@@ -106,7 +109,6 @@ printf '{"degraded":false,"data":{"embedded":1,"observations":{"counts":{"infere
     let altered = root.path().join("altered.db");
     fs::copy(&template, &altered)?;
     Connection::open(altered)?.execute("UPDATE messages SET text='wrong body'", [])?;
-    let original = fs::read_to_string(&binary)?;
     for (stage, mutation, reason) in [
         (
             "mtime-only",
@@ -128,28 +130,13 @@ printf '{"degraded":false,"data":{"embedded":1,"observations":{"counts":{"infere
         ("resume", "embedded=0", "preserved partial save"),
     ] {
         let output = root.path().join(stage).join("bounded");
-        let inject = format!(
-            "embedded=1\nif [ -e \"$(dirname \"$RECALL_DB\")/{stage}.stdout\" ]; then {mutation}; fi\nprintf"
-        );
-        let script = original
-            .replace("printf", &inject)
-            .replace("\"embedded\":1", "\"embedded\":%s")
-            .replace("\"$n\" \"$extra\"", "\"$embedded\" \"$n\" \"$extra\"");
-        fs::write(&binary, script)?;
-        let args = Args::try_parse_from([
-            "measure-index",
-            binary.to_str().unwrap(),
-            output.to_str().unwrap(),
-            "--model",
-            "test",
-            "--conditions",
-            "fixture",
-            "--sessions",
-            "256",
-            "--long-session-turns",
-            "2",
-            "--verify-reuse",
-        ])?;
+        fs::write(
+            root.path().join("fault"),
+            format!(
+                "if [ -e \"$(dirname \"$RECALL_DB\")/{stage}.stdout\" ]; then {mutation}; fi\n"
+            ),
+        )?;
+        let args = arguments(&output, &["--verify-reuse"])?;
         assert!(
             benchmark(args).unwrap_err().to_string().contains(reason),
             "{stage}: {reason}"
@@ -158,19 +145,17 @@ printf '{"degraded":false,"data":{"embedded":1,"observations":{"counts":{"infere
     }
     // Recheck reports that look successful but would invalidate a timing sample.
     let output = root.path().join("bounded");
-    let mut args = Args::try_parse_from([
-        "measure-index",
-        binary.to_str().unwrap(),
-        output.to_str().unwrap(),
-        "--model",
-        "test",
-        "--conditions",
-        "fixture",
-        "--verify-bounded-pending",
-    ])?;
+    let mut args = arguments(&output, &["--verify-bounded-pending"])?;
     let db = template;
     fs::write(&binary, "#!/bin/sh\ncat \"$(dirname \"$0\")/response\"\n")?;
     let good: Value = serde_json::from_reader(File::open(output.join("initial.stdout"))?)?;
+    let rejects = |args: &Args, stage: &str, reason: &str| {
+        let err = args.run(stage, &db).unwrap_err();
+        assert!(
+            err.to_string().contains(reason),
+            "{stage}: expected {reason}, got {err}"
+        );
+    };
     for (key, value, reason) in [
         ("chunks_saved", json!(0), "completely embedded"),
         ("chunks_pending_snapshot", Value::Null, "missing count"),
@@ -179,55 +164,25 @@ printf '{"degraded":false,"data":{"embedded":1,"observations":{"counts":{"infere
         let mut response = good.clone();
         response["data"]["observations"]["counts"][key] = value;
         record(&root.path().join("response"), &response)?;
-        assert!(
-            args.run("initial", &db)
-                .unwrap_err()
-                .to_string()
-                .contains(reason)
-        );
+        rejects(&args, "initial", reason);
     }
     let mut response = good.clone();
     let counts = &mut response["data"]["observations"]["counts"];
     counts["chunks_pending_snapshot"] = json!(1025);
     counts["chunks_saved"] = json!(1025);
     record(&root.path().join("response"), &response)?;
-    assert!(
-        args.run("initial", &db)
-            .unwrap_err()
-            .to_string()
-            .contains("multiple pages")
-    );
+    rejects(&args, "initial", "multiple pages");
     args.verify_bounded_pending = false;
     args.all_body_baseline = true;
-    assert!(
-        args.run("initial", &db)
-            .unwrap_err()
-            .to_string()
-            .contains("pre-#326")
-    );
+    rejects(&args, "initial", "pre-#326");
     args.all_body_baseline = false;
     response["degraded"] = json!(true);
     record(&root.path().join("response"), &response)?;
-    assert!(
-        args.run("initial", &db)
-            .unwrap_err()
-            .to_string()
-            .contains("degraded")
-    );
+    rejects(&args, "initial", "degraded");
     record(&root.path().join("response"), &good)?;
-    assert!(
-        args.run("interrupted", &db)
-            .unwrap_err()
-            .to_string()
-            .contains("partial run")
-    );
+    rejects(&args, "interrupted", "partial run");
     fs::write(&binary, "#!/bin/sh\nexit 23\n")?;
-    assert!(
-        args.run("initial", &db)
-            .unwrap_err()
-            .to_string()
-            .contains("initial failed")
-    );
+    rejects(&args, "initial", "initial failed");
     fs::write(
         &binary,
         "#!/bin/sh\necho 'index: embedding counts: {' >&2\nexec sleep 10\n",
