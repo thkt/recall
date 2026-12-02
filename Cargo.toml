@@ -7,6 +7,11 @@ description = "Full-text search CLI for past Claude Code and Codex sessions"
 license = "MIT"
 repository = "https://github.com/thkt/recall"
 
+[[example]]
+name = "measure-search"
+path = "scripts/measure-search/main.rs"
+test = true
+
 [dependencies]
 anyhow = "1.0.102"
 bytemuck = "1"
