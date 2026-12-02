@@ -112,6 +112,7 @@ def main():
         last_counts = None
         with (output / f"{name}.stdout").open("w") as stdout, (output / f"{name}.stderr").open("w") as stderr:
             process = subprocess.Popen([str(binary), "rebuild" if rebuild else "index", "--json"], env=env, stdout=stdout, stderr=subprocess.PIPE, text=True)
+            assert process.stderr is not None  # Popen was given stderr=PIPE.
             try:
                 for line in process.stderr:
                     stderr.write(line)

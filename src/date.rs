@@ -37,6 +37,48 @@ pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (y, m, d)
 }
 
+fn parse_fractional_millis_before_z(fraction_and_zone: &str) -> Option<i64> {
+    let fraction = fraction_and_zone.strip_suffix('Z')?;
+    let digits = if fraction.is_empty() {
+        ""
+    } else {
+        fraction.strip_prefix('.')?
+    };
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(
+        digits
+            .bytes()
+            .zip([100, 10, 1])
+            .map(|(digit, place)| i64::from(digit - b'0') * place)
+            .sum(),
+    )
+}
+
+pub(crate) fn parse_iso_timestamp(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.len() < 20 || !s.is_ascii() {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: i64 = s[5..7].parse().ok()?;
+    let day: i64 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let min: i64 = s[14..16].parse().ok()?;
+    let sec: i64 = s[17..19].parse().ok()?;
+    if !(0..24).contains(&hour) || !(0..60).contains(&min) || !(0..60).contains(&sec) {
+        return None;
+    }
+    let millis = parse_fractional_millis_before_z(&s[19..])?;
+    let days = days_from_civil(year, month, day)?;
+    Some(days * MS_PER_DAY + hour * 3_600_000 + min * 60_000 + sec * 1000 + millis)
+}
+
 pub fn format_timestamp(ts_ms: Option<i64>) -> String {
     let Some(ts) = ts_ms else {
         return "unknown".to_owned();

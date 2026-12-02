@@ -7,8 +7,8 @@ use super::{SessionOrigin, is_uuid};
 use crate::date::days_from_civil;
 
 use super::{
-    Message, ParseResult, Role, SessionData, Source, extract_text, parse_iso_timestamp,
-    parse_jsonl_entries, read_first_string, session_id_from_path, update_earliest,
+    Message, ParseResult, Role, SessionData, Source, extract_text, parse_jsonl_entries,
+    read_first_string, session_id_from_path, update_earliest,
 };
 
 const CODEX_SKIP_MARKERS: &[&str] = &[
@@ -118,9 +118,7 @@ pub fn parse_codex_session(path: &Path) -> Result<Option<ParseResult>> {
     let mut earliest_ts = None;
 
     let (messages, diagnostics) = parse_jsonl_entries(path, |entry| {
-        if let Some(ts) = entry.get("timestamp").and_then(parse_iso_timestamp) {
-            update_earliest(&mut earliest_ts, ts);
-        }
+        update_earliest(&mut earliest_ts, entry);
         match log.observe(entry)? {
             CodexEntry::Metadata(payload) => {
                 read_first_string(&mut project, payload, "cwd");

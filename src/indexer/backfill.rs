@@ -6,10 +6,10 @@ use anyhow::Result;
 use rusqlite::Connection;
 use tracing::debug;
 
+use super::chunker;
 use super::chunks::read_chunk_message;
 use super::diagnostics::{LogRead, read_log};
 use super::insert_session_files;
-use crate::chunker;
 use crate::parser::{Source, parse_session_including_empty};
 
 pub(super) fn backfill_rowid_ranges(conn: &mut Connection) -> Result<usize> {

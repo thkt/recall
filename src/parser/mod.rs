@@ -264,48 +264,6 @@ fn extract_text(content: &Value, mut files: Option<&mut Vec<String>>) -> String 
     strip_noise_tags(raw)
 }
 
-fn parse_fractional_millis_before_z(fraction_and_zone: &str) -> Option<i64> {
-    let fraction = fraction_and_zone.strip_suffix('Z')?;
-    let digits = if fraction.is_empty() {
-        ""
-    } else {
-        fraction.strip_prefix('.')?
-    };
-    if !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some(
-        digits
-            .bytes()
-            .zip([100, 10, 1])
-            .map(|(digit, place)| i64::from(digit - b'0') * place)
-            .sum(),
-    )
-}
-
-pub(super) fn parse_iso_timestamp(val: &Value) -> Option<i64> {
-    let s = val.as_str()?.trim();
-    if s.len() < 20 || !s.is_ascii() {
-        return None;
-    }
-    let b = s.as_bytes();
-    if b[4] != b'-' || b[7] != b'-' || b[13] != b':' || b[16] != b':' {
-        return None;
-    }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: i64 = s[5..7].parse().ok()?;
-    let day: i64 = s[8..10].parse().ok()?;
-    let hour: i64 = s[11..13].parse().ok()?;
-    let min: i64 = s[14..16].parse().ok()?;
-    let sec: i64 = s[17..19].parse().ok()?;
-    if !(0..24).contains(&hour) || !(0..60).contains(&min) || !(0..60).contains(&sec) {
-        return None;
-    }
-    let millis = parse_fractional_millis_before_z(&s[19..])?;
-    let days = date::days_from_civil(year, month, day)?;
-    Some(days * date::MS_PER_DAY + hour * 3_600_000 + min * 60_000 + sec * 1000 + millis)
-}
-
 pub(super) fn parse_jsonl_entries(
     path: &Path,
     mut process: impl FnMut(&Value) -> Option<Message>,
@@ -380,11 +338,14 @@ fn read_first_string(field: &mut String, record: &Value, key: &str) {
     }
 }
 
-pub(super) fn update_earliest(earliest: &mut Option<i64>, ts: i64) {
-    *earliest = Some(match *earliest {
-        Some(prev) => prev.min(ts),
-        None => ts,
-    });
+fn update_earliest(earliest: &mut Option<i64>, entry: &Value) {
+    if let Some(ts) = entry
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(date::parse_iso_timestamp)
+    {
+        *earliest = Some(earliest.map_or(ts, |prev| prev.min(ts)));
+    }
 }
 
 #[cfg(test)]
