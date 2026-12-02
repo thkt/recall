@@ -123,7 +123,7 @@ jobs:
         id: model
         env:
           EVENT_NAME: ${{ github.event_name }}
-          MODEL_PATHS: '^(src/(native|model|embedder|embedding)|vendor/|Cargo\.(toml|lock)$|scripts/fetch-gemma-test-artifacts\.py$|\.github/(workflows/ci\.yml|scripts/only-gemma-test-names-changed\.py)$)'
+          MODEL_PATHS: '^(src/(native|model|embedder|embedding)|vendor/|Cargo\.(toml|lock)$|\.github/(workflows/ci\.yml|scripts/only-gemma-test-names-changed\.py)$)'
         run: |
           needed=false
           if [ "$EVENT_NAME" != pull_request ]; then
@@ -148,10 +148,11 @@ jobs:
 
       - name: Stage checksum-pinned public Gemma artifacts
         if: steps.model.outputs.needed == 'true'
+        env:
+          RECALL_MODEL_DIR: ${{ runner.temp }}/gemma-public-model
         run: |
-          target/llvm-cov-target/debug/recall model manifest > "$RUNNER_TEMP/gemma-manifest.json"
-          python3 scripts/fetch-gemma-test-artifacts.py \
-            "$RUNNER_TEMP/gemma-manifest.json" "$RUNNER_TEMP/gemma-public-model"
+          cargo llvm-cov --locked --no-report --bin recall -- \
+            --ignored --exact model::cache::tests::stage_public_gemma_artifacts
 
       - name: Measure public model inference contracts
         if: steps.model.outputs.needed == 'true'
