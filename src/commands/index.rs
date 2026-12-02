@@ -68,7 +68,7 @@ pub(crate) fn index_and_report(
 }
 
 pub(crate) fn index_embedder(host: &ModelHost<'_>) -> Result<Arc<dyn Embed>, DegradedReason> {
-    try_load_embedder_cached_with_reporter(|| host.load_probing(), |_: &str| {})
+    try_load_embedder_cached_with_reporter(|| host.load_cached(), |_: &str| {})
 }
 
 #[derive(Default)]

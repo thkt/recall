@@ -169,20 +169,20 @@ fn command_loads_recheck_or_reuse_artifacts_and_probe() {
     assert_eq!(counts(), (1, 0, 0, 0), "status before verification");
 
     for loads in 1..=2 {
-        let out = call(&["recall", "search", "healthy chunk"]);
-        assert_healthy_chunk_result(&out);
-        assert_eq!(counts(), (2, 1, 1, loads), "search {loads}");
+        model.serve(&host, index_embedder).unwrap();
+        assert_eq!(counts(), (2, 1, 1, loads), "index {loads}");
     }
-    model.serve(&host, index_embedder).unwrap();
-    assert_eq!(counts(), (3, 1, 2, 3), "index");
+    let out = call(&["recall", "search", "healthy chunk"]);
+    assert_healthy_chunk_result(&out);
+    assert_eq!(counts(), (2, 1, 1, 3), "search after index");
 
     let doctor = call(&["recall", "doctor"]);
     assert_eq!(doctor.data["healthy"], true);
     assert!(!doctor.degraded);
-    assert_eq!(counts(), (4, 1, 3, 4), "doctor");
+    assert_eq!(counts(), (3, 1, 2, 4), "doctor");
 
     assert_eq!(status().data["model_ready"], true);
-    assert_eq!(counts(), (5, 1, 3, 4), "status after verification");
+    assert_eq!(counts(), (4, 1, 2, 4), "status after verification");
 }
 
 #[test]
@@ -288,7 +288,7 @@ fn failed_loads_invalidate_only_the_records_they_trusted() {
                 if forced {
                     h.load_probing()
                 } else {
-                    h.load_for_search()
+                    h.load_cached()
                 }
             });
             // Only an isolated child has already checked the embedding in its own process.
