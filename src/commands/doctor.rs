@@ -4,15 +4,14 @@ use std::path::PathBuf;
 use anyhow::Result;
 use rusqlite::Connection;
 
-use crate::commands::{
-    ReadIndex, report_missing_index, resolve_db_path, try_load_embedder_cached_with,
-};
+use crate::commands::{ReadIndex, report_missing_index, report_model_load, resolve_db_path};
 use crate::db;
 use crate::db::fix_orphan_embeddings;
 use crate::embedding::EMBEDDING_DIMS;
 use crate::envelope::{CommandOutput, Note};
 use crate::error::RecallError;
 use crate::model::{self, DegradedReason, IndexIdentityError};
+use crate::runtime::info;
 
 mod report;
 use report::{CheckStatus, DoctorCheck, render_doctor_report};
@@ -80,7 +79,7 @@ fn open_failure_checks(e: impl Display) -> Vec<DoctorCheck> {
 }
 
 fn check_model(host: &model::ModelHost<'_>) -> CheckStatus {
-    let embedder = match try_load_embedder_cached_with(|| host.load_probing()) {
+    let embedder = match report_model_load(host.load_probing(), info) {
         Ok(e) => e,
         Err(reason @ DegradedReason::NotInstalled) => {
             return CheckStatus::Info(format!("{reason}; search runs FTS-only"));

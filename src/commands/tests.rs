@@ -63,7 +63,7 @@ fn opening_an_index_for_another_model_for_writing_fails_before_changing_its_sche
 }
 
 #[test]
-fn try_load_embedder_cached_reports_reason_aware_notes_once() {
+fn model_load_reports_reason_aware_notes_once() {
     for (reason, expected) in [
         (
             DegradedReason::NotInstalled,
@@ -82,10 +82,7 @@ fn try_load_embedder_cached_reports_reason_aware_notes_once() {
         (DegradedReason::Disabled, vec![]),
     ] {
         let mut notes = Vec::new();
-        let result = try_load_embedder_cached_with_reporter(
-            || Err(reason),
-            |msg| notes.push(msg.to_owned()),
-        );
+        let result = report_model_load(Err(reason), |msg| notes.push(msg.to_owned()));
 
         assert_eq!(result.err(), Some(reason));
         assert_eq!(notes, expected, "reason: {reason:?}");
@@ -93,9 +90,9 @@ fn try_load_embedder_cached_reports_reason_aware_notes_once() {
 }
 
 #[test]
-fn try_load_embedder_cached_returns_loaded_embedder() {
+fn successful_load_returns_the_same_embedder_without_a_note() {
     let loaded: Arc<dyn Embed> = Arc::new(embedder::MockEmbedder::new());
-    let returned = try_load_embedder_cached_with(|| Ok(Arc::clone(&loaded)))
+    let returned = report_model_load(Ok(Arc::clone(&loaded)), |_| panic!("unexpected note"))
         .expect("a loaded embedder must be returned");
     assert!(
         Arc::ptr_eq(&returned, &loaded),
