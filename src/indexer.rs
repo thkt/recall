@@ -1,5 +1,6 @@
 mod backfill;
 mod chunk_state;
+mod chunker;
 mod chunks;
 mod diagnostics;
 mod scan;

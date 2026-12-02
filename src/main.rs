@@ -1,6 +1,5 @@
 mod ansi;
 mod batch;
-mod chunker;
 mod classify;
 mod commands;
 mod date;
@@ -10,7 +9,6 @@ mod embedding;
 mod envelope;
 mod error;
 mod fts_query;
-mod hybrid;
 mod index_observer;
 mod indexer;
 mod model;

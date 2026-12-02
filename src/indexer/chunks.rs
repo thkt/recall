@@ -7,8 +7,8 @@ use tracing::{debug, info};
 
 use super::ReuseStats;
 use super::chunk_state::{self, chunks_pending};
+use super::chunker;
 use crate::batch::split_batch;
-use crate::chunker;
 use crate::db::ChunkRemoval;
 use crate::index_observer::Observer;
 use crate::parser::{Message, Role};

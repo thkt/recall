@@ -12,16 +12,17 @@ use tracing::warn;
 use crate::db::{VectorStorage, table_def, vector_storage};
 use crate::embedder::{f32_as_bytes, quantize_int8};
 use crate::error::RecallError;
-use crate::hybrid::{self, MAX_RECENCY_FACTOR, rrf_merge_sessions};
 use crate::model;
 use crate::parser::{SessionData, Source};
 
 pub(crate) mod filter;
 
 mod excerpt;
+mod hybrid;
 mod message_sessions;
 
 use filter::{FilteredSessions, Scope, anon_placeholders};
+use hybrid::{MAX_RECENCY_FACTOR, rrf_merge_sessions};
 use message_sessions::{MessageSessions, TextHits};
 
 pub(crate) const MAX_LIMIT: u16 = 100;

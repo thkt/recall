@@ -5,8 +5,7 @@ use serde_json::Value;
 
 use super::{
     Message, ParseResult, Role, SessionData, SessionOrigin, Source, extract_text, is_uuid,
-    parse_iso_timestamp, parse_jsonl_entries, read_first_string, session_id_from_path,
-    update_earliest,
+    parse_jsonl_entries, read_first_string, session_id_from_path, update_earliest,
 };
 
 fn subagent_parent(path: &Path) -> Option<&str> {
@@ -80,9 +79,7 @@ pub fn parse_claude_session(path: &Path) -> Result<Option<ParseResult>> {
         let record = log.observe(entry)?;
         read_first_string(&mut project, entry, "cwd");
         read_first_string(&mut slug, entry, "slug");
-        if let Some(ts) = entry.get("timestamp").and_then(parse_iso_timestamp) {
-            update_earliest(&mut earliest_ts, ts);
-        }
+        update_earliest(&mut earliest_ts, entry);
         let ClaudeEntry::Turn(role) = record else {
             return None;
         };

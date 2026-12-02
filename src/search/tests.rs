@@ -8,13 +8,13 @@ use std::path::Path;
 use std::sync::Mutex;
 use tracing::subscriber::with_default;
 
+use super::hybrid::RECENCY_BOOST_WEIGHT;
 use super::*;
 use crate::date::MS_PER_DAY;
 use crate::db::{
     open_db, open_db_readonly, replace_with_float32_vectors, seed_session_file, setup_test_db,
 };
 use crate::embedder::MockEmbedder;
-use crate::hybrid::RECENCY_BOOST_WEIGHT;
 use crate::indexer::{IndexOptions, index_chunks, index_from_dirs};
 
 const NOW_MS: i64 = 1_750_000_000_000;
