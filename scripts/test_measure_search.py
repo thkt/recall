@@ -11,6 +11,8 @@ import pytest
 SCRIPT = Path(__file__).with_name("measure-search.py")
 
 spec = importlib.util.spec_from_file_location("measure_search", SCRIPT)
+if spec is None or spec.loader is None:
+    raise ImportError(f"Cannot load measurement script: {SCRIPT}")
 measure_search = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(measure_search)
 
