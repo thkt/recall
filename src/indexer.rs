@@ -39,8 +39,7 @@ use crate::parser::{ParseResult, Role, Source, parse_session_including_empty};
 struct SessionEntry {
     session_id: String,
     source: Option<Source>,
-    mtime: Option<f64>,
-    file_size: Option<u64>,
+    stored_stamp: Option<(f64, u64)>,
     chunks_indexed: Option<i64>,
 }
 
@@ -52,7 +51,7 @@ pub struct IndexStats {
     pub elapsed_secs: f64,
     pub skipped_roots: Vec<SkippedRoot>,
     pub preserved_embedded: usize,
-    backfill_sources: HashSet<PathBuf>,
+    backfill_sources: Vec<(PathBuf, Source)>,
 }
 
 #[derive(Default)]
@@ -125,13 +124,11 @@ fn resolve_file_stamp(fpath: &Path) -> Option<FileStamp> {
 }
 
 fn delete_session_messages(tx: &Transaction, session_id: &str) -> Result<()> {
-    let stored = tx
+    let stored: Option<(Option<i64>, Option<i64>)> = tx
         .prepare_cached(
             "SELECT message_rowid_lo, message_rowid_hi FROM sessions WHERE session_id = ?1",
         )?
-        .query_row([session_id], |r| {
-            Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
-        })
+        .query_row([session_id], |r| r.try_into())
         .optional()?;
     match stored {
         None => {}
@@ -162,11 +159,9 @@ fn clear_session_content(tx: &Transaction, session_id: &str, reuse_chunks: bool)
 }
 
 fn session_row_names_log(tx: &Transaction, session_id: &str, log: &str) -> Result<bool> {
-    tx.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id = ?1 AND file_path = ?2)",
-    )?
-    .query_row([session_id, log], |r| r.get(0))
-    .map_err(Into::into)
+    tx.prepare_cached("SELECT 1 FROM sessions WHERE session_id = ?1 AND file_path = ?2")?
+        .exists([session_id, log])
+        .map_err(Into::into)
 }
 
 fn delete_session(tx: &Transaction, session_id: &str, owner_log: &str) -> Result<()> {
@@ -234,7 +229,7 @@ fn upsert_session(
     let mut msg_stmt = ctx
         .tx
         .prepare_cached("INSERT INTO messages (session_id, role, text) VALUES (?1, ?2, ?3)")?;
-    let mut messages = Vec::new();
+    let mut messages = Vec::with_capacity(if reuse { parsed.messages.len() } else { 0 });
     let mut rowids: Option<(i64, i64)> = None;
     for msg in parsed.messages {
         msg_stmt.execute(rusqlite::params![
@@ -285,8 +280,9 @@ fn index_file_with_parser(
     if let Some(entry) = previous {
         if !ctx.force
             && chunk_state::is_current(entry.chunks_indexed)
-            && entry.file_size == Some(before.size)
-            && entry.mtime.zip(before.mtime_secs()).is_some_and(|(old, new)| (old - new).abs() < 0.001)
+            && let Some((mtime, size)) = entry.stored_stamp
+            && size == before.size
+            && before.mtime_secs().is_some_and(|new| (mtime - new).abs() < 0.001)
             && !ctx.tx.prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM parse_diagnostics WHERE file_path = ? AND read_error = 1)",
             )?.query_row([fpath_str], |row| row.get::<_, bool>(0))?
@@ -484,7 +480,7 @@ pub(crate) fn index_from_dirs_observed(
         elapsed_secs: start.elapsed().as_secs_f64(),
         skipped_roots,
         preserved_embedded: totals.preserved_embedded,
-        backfill_sources: scan.inputs.into_iter().map(|(path, _)| path).collect(),
+        backfill_sources: scan.inputs,
     })
 }
 
@@ -495,7 +491,7 @@ pub(crate) struct Settled {
 
 pub(crate) fn settle(
     conn: &mut Connection,
-    scanned: &IndexStats,
+    scanned: IndexStats,
     observer: &Observer,
 ) -> Result<Settled> {
     let chunk_stats = index_chunks_observed(conn, observer)?;
@@ -508,11 +504,11 @@ pub(crate) fn settle(
             "linked legacy chunks to rowid ranges"
         );
     }
-    let on_backfill_progress = |done: usize, total: usize| {
-        backfill.progress(done, total);
-    };
+    let sources = scanned.backfill_sources;
+    let paths = sources.iter().map(|(path, _)| path.as_path());
     let scanned_backfilled =
-        backfill_session_files(conn, &scanned.backfill_sources, Some(&on_backfill_progress))?;
+        backfill_session_files(conn, paths, |done, total| backfill.progress(done, total))?;
+    drop(sources);
     let parse_diagnostics = load_parse_diagnostics(conn)?;
     if scanned_backfilled > 0 {
         debug!(
@@ -529,19 +525,15 @@ pub(crate) fn settle(
 }
 
 fn embedded_session_ids(conn: &Connection) -> Result<HashSet<String>> {
-    let embedded: HashSet<i64> = {
-        let mut stmt = conn.prepare("SELECT DISTINCT chunk_id FROM vec_chunks")?;
-        let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
-        rows.collect::<StdResult<_, _>>()?
-    };
-
+    // SQLite DISTINCT groups numerically equal IDs before their Rust type is checked.
+    let embedded: HashSet<i64> = conn
+        .prepare("SELECT DISTINCT chunk_id FROM vec_chunks")?
+        .query_map([], |row| row.get(0))?
+        .collect::<StdResult<_, _>>()?;
     let mut stmt = conn.prepare("SELECT id, session_id FROM qa_chunks")?;
     let rows = stmt.query_map([], |row| {
         let id: i64 = row.get(0)?;
-        if embedded.contains(&id) {
-            return Ok(Some(row.get::<_, String>(1)?));
-        }
-        Ok(None)
+        embedded.contains(&id).then(|| row.get(1)).transpose()
     })?;
     rows.filter_map(StdResult::transpose)
         .collect::<StdResult<_, _>>()
@@ -577,14 +569,15 @@ fn load_existing_sessions(conn: &Connection) -> Result<HashMap<String, SessionEn
     )?;
     let rows = stmt.query_map([], |row| {
         let source: String = row.get(2)?;
-        let size: Option<i64> = row.get(4)?;
+        let size = row
+            .get::<_, Option<i64>>(4)?
+            .and_then(|n| n.try_into().ok());
         Ok((
             row.get(0)?,
             SessionEntry {
                 session_id: row.get(1)?,
                 source: Source::from_db(&source),
-                mtime: row.get(3)?,
-                file_size: size.and_then(|n| n.try_into().ok()),
+                stored_stamp: row.get::<_, Option<f64>>(3)?.zip(size),
                 chunks_indexed: row.get(5)?,
             },
         ))

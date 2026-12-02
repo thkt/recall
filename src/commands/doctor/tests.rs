@@ -1,8 +1,10 @@
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use crate::db::collect_strings;
 use crate::embedder;
 use crate::embedding::{ChunkedEmbedding, Embed, EmbedError, EmbedOptions};
 use crate::model::tests::{CachedArtifacts, FakeHost, SharedCell};
@@ -55,7 +57,7 @@ impl FakeHost {
     ) -> CommandOutput {
         let root = path.parent().unwrap();
         self.serve(root, &root.join("probe"), |host| {
-            run_doctor_in(false, fix, &Some(path.to_path_buf()), host, recover)
+            run_doctor(false, fix, &Some(path.to_path_buf()), host, recover)
         })
         .unwrap()
     }
@@ -134,39 +136,17 @@ fn doctor_reports_both_orphans_but_repairs_only_embeddings() {
             &expected,
         );
     }
+    let (reader, _) = db::open_db_readonly(&path).unwrap();
     assert_eq!(
-        stored_rows(&path, "SELECT chunk_id, sub_idx FROM vec_chunks", |r| Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, i64>(1)?
-        ))),
-        [(1, 0)]
+        collect_strings(
+            &reader,
+            "SELECT json_array(chunk_id, sub_idx) FROM vec_chunks"
+        ),
+        ["[1,0]"]
     );
     assert_eq!(
-        stored_rows(&path, "SELECT session_id FROM qa_chunks WHERE id=2", |r| {
-            r.get::<_, String>(0)
-        }),
+        collect_strings(&reader, "SELECT session_id FROM qa_chunks WHERE id=2"),
         ["ghost"]
-    );
-}
-
-#[test]
-fn repairing_the_only_failing_check_restores_health() {
-    let (_dir, path) = command_index(|conn| {
-        seed_healthy_index(conn);
-        db::seed_chunk_vector(
-            conn,
-            999,
-            0,
-            &embedder::MockEmbedder::deterministic_vector("orphan"),
-        );
-    });
-    let out = FakeHost::healthy().diagnose(&path, true, no_recover);
-    let mut expected = healthy_report();
-    expected["data"]["repaired"] = json!({"orphan_embeddings": 1});
-    assert_report(
-        &out,
-        "Health: healthy\nRepaired orphan_embeddings: 1 row(s)\n",
-        &expected,
     );
 }
 
@@ -206,27 +186,51 @@ fn doctor_reports_model_probe_failures() {
 }
 
 #[test]
-fn doctor_recovers_missing_and_corrupt_models() {
+fn a_fix_preserves_valid_vectors_and_reports_each_repair_it_performs() {
     let (_dir, path) = command_index(seed_healthy_index);
-    for host in [
-        FakeHost::not_installed(),
-        FakeHost {
-            artifacts: SharedCell::new(CachedArtifacts::Corrupt),
-            ..FakeHost::healthy()
-        },
+    let (reader, _) = db::open_db_readonly(&path).unwrap();
+    let vectors = || {
+        collect_strings(
+            &reader,
+            "SELECT json_array(rowid, chunk_id, sub_idx, hex(embedding)) FROM vec_chunks ORDER BY rowid",
+        )
+    };
+    let original = vectors();
+    let orphan_vector = embedder::MockEmbedder::deterministic_vector("orphan");
+    let corrupt = || FakeHost {
+        artifacts: SharedCell::new(CachedArtifacts::Corrupt),
+        ..FakeHost::healthy()
+    };
+    for (host, orphan, recover) in [
+        (FakeHost::healthy(), 1, false),
+        (FakeHost::not_installed(), 0, true),
+        (corrupt(), 0, true),
+        (FakeHost::not_installed(), 1, true),
     ] {
+        if orphan == 1 {
+            let writer = db::open_existing_db(&path).unwrap();
+            db::seed_chunk_vector(&writer, 999, 0, &orphan_vector);
+        }
         let out = host.diagnose(&path, true, || {
+            assert!(recover, "a healthy model must not be fetched");
+            assert_eq!(
+                vectors(),
+                original,
+                "database repair must commit before model recovery"
+            );
             host.install();
             Ok(())
         });
         let mut expected = healthy_report();
-        expected["data"]["model_recovered"] = json!(true);
-        expected["data"]["repaired"] = json!({"orphan_embeddings": 0});
+        expected["data"]["model_recovered"] = json!(recover.then_some(true));
+        expected["data"]["repaired"] = json!({"orphan_embeddings": orphan});
+        let model_line = if recover { "Recovered model\n" } else { "" };
         assert_report(
             &out,
-            "Health: healthy\nRepaired orphan_embeddings: 0 row(s)\nRecovered model\n",
+            &format!("Health: healthy\nRepaired orphan_embeddings: {orphan} row(s)\n{model_line}"),
             &expected,
         );
+        assert_eq!(vectors(), original);
     }
 }
 
@@ -318,7 +322,7 @@ fn verbose_doctor_of_a_healthy_index_prints_the_database_path() {
 
     let out = FakeHost::healthy()
         .serve(db_dir.path(), &db_dir.path().join("probe"), |host| {
-            run_doctor_in(true, false, &Some(db_path.clone()), host, no_recover)
+            run_doctor(true, false, &Some(db_path.clone()), host, no_recover)
         })
         .unwrap();
 
@@ -388,107 +392,98 @@ fn doctor_checks_unusable_schemas_without_modifying_them() {
     }
 }
 
-fn stored_rows<T>(
-    db_path: &Path,
-    sql: &str,
-    row: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
-) -> Vec<T> {
-    let (conn, _) = db::open_db_readonly(db_path).unwrap();
-    let mut stmt = conn.prepare(sql).unwrap();
-    stmt.query_map([], row)
-        .unwrap()
-        .map(Result::unwrap)
-        .collect()
-}
-
 #[test]
-fn doctor_fix_of_an_index_built_for_another_model_reports_the_mismatch_once_and_changes_neither_its_identity_nor_the_model()
- {
-    let (_dir, db_path) = command_index(|conn| {
-        seed_healthy_index(conn);
-        conn.execute(
-            "UPDATE embedding_identity SET fingerprint = 'other-model'",
-            [],
-        )
-        .unwrap();
-    });
-    let host = FakeHost::not_installed();
-
-    let out = host.diagnose(&db_path, true, no_recover);
-
-    let mut expected = unhealthy_report(&[
-        "model_identity: select the matching --model-manifest and index, or build this model in a separate --db-path",
-    ]);
-    expected["data"]["checks"][3] = failed_check(
-        "model_identity",
-        "index embedding identity mismatch; use a separate --db-path for this model or select the matching --model-manifest",
-        "select the matching --model-manifest and index, or build this model in a separate --db-path",
-    );
-    expected["data"]["checks"][4]["detail"] = json!("model not installed; search runs FTS-only");
-    assert_report(&out, "Health: degraded\n", &expected);
-    assert_eq!(
-        stored_rows(
-            &db_path,
-            "SELECT fingerprint FROM embedding_identity",
-            |r| r.get::<_, String>(0)
-        ),
-        vec!["other-model".to_owned()]
-    );
-}
-
-#[test]
-fn doctor_fix_that_cannot_write_the_index_is_degraded_and_says_why() {
+fn a_failed_repair_reports_each_error_in_order_and_preserves_the_health_of_the_checks() {
     use std::os::unix::fs::PermissionsExt;
 
-    let (_db_dir, db_path) = command_index(seed_healthy_index);
-    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).unwrap();
-
-    let out = FakeHost::healthy().diagnose(&db_path, true, no_recover);
-
-    assert_eq!(
-        render_text_notes(&out),
-        "",
-        "the report already shows its note, so a text run adds no stderr line for it"
-    );
+    let (_dir, path) = command_index(seed_healthy_index);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
     let mut expected = healthy_report();
     expected["data"]["repaired"] = json!({"orphan_embeddings": null});
     expected["degraded"] = json!(true);
     expected["notes"] =
         json!(["fix: orphan_embeddings: repair failed: attempt to write a readonly database"]);
-    assert_report(
-        &out,
-        "Health: healthy\nRepair failed orphan_embeddings: attempt to write a readonly database\n",
-        &expected,
-    );
+    let mut header =
+        "Health: healthy\nRepair failed orphan_embeddings: attempt to write a readonly database\n"
+            .to_owned();
+    let out = FakeHost::healthy().diagnose(&path, true, no_recover);
+    assert_report(&out, &header, &expected);
+    assert_eq!(render_text_notes(&out), "");
+
+    let out = FakeHost::not_installed().diagnose(&path, true, || {
+        Err(RecallError::TempFailure("download interrupted".into()))
+    });
+    expected["data"]["checks"][4]["detail"] = json!("model not installed; search runs FTS-only");
+    expected["data"]["model_recovered"] = json!(false);
+    expected["data"]["model_recovery_retryable"] = json!(true);
+    expected["notes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("fix: model: recovery failed: download interrupted"));
+    header.push_str("Model recovery failed: download interrupted\n");
+    assert_report(&out, &header, &expected);
+    assert_eq!(render_text_notes(&out), "");
 }
 
 #[test]
-fn doctor_fix_of_an_index_whose_model_identity_cannot_be_read_reports_it_and_still_installs_a_missing_model()
- {
-    let (_dir, db_path) = command_index(|conn| {
-        seed_healthy_index(conn);
-        conn.execute_batch(
-            "DROP TABLE embedding_identity;
-         CREATE TABLE embedding_identity (singleton INTEGER PRIMARY KEY, manifest TEXT);",
-        )
-        .unwrap();
-    });
-    let host = FakeHost::not_installed();
-
-    let out = host.diagnose(&db_path, true, || {
-        host.install();
-        Ok(())
-    });
-
-    let mut expected =
-        unhealthy_report(&["model_identity: build this model in a separate --db-path"]);
-    expected["data"]["checks"][3] = failed_check(
-        "model_identity",
-        "check could not run: no such column: fingerprint in SELECT fingerprint FROM embedding_identity WHERE singleton=1 at offset 7",
-        "build this model in a separate --db-path",
-    );
-    expected["data"]["model_recovered"] = json!(true);
-    assert_report(&out, "Health: degraded\nRecovered model\n", &expected);
+fn a_broken_identity_blocks_orphan_repair_and_only_a_model_mismatch_blocks_recovery() {
+    for (change, detail, remedy, recover) in [
+        (
+            "UPDATE embedding_identity SET fingerprint='other-model'",
+            "index embedding identity mismatch; use a separate --db-path for this model or select the matching --model-manifest",
+            "select the matching --model-manifest and index, or build this model in a separate --db-path",
+            false,
+        ),
+        (
+            "ALTER TABLE embedding_identity RENAME COLUMN fingerprint TO broken",
+            "check could not run: no such column: fingerprint in SELECT fingerprint FROM embedding_identity WHERE singleton=1 at offset 7",
+            "build this model in a separate --db-path",
+            true,
+        ),
+    ] {
+        let (_dir, path) = command_index(|conn| {
+            seed_healthy_index(conn);
+            conn.execute_batch(change).unwrap();
+        });
+        let mut expected = unhealthy_report(&[&format!("model_identity: {remedy}")]);
+        expected["data"]["checks"][3] = failed_check("model_identity", detail, remedy);
+        let header = if recover {
+            expected["data"]["model_recovered"] = json!(true);
+            "Health: degraded\nRecovered model\n"
+        } else {
+            expected["data"]["checks"][4]["detail"] =
+                json!("model not installed; search runs FTS-only");
+            "Health: degraded\n"
+        };
+        for orphan in [false, true] {
+            if orphan {
+                let writer = db::open_existing_db(&path).unwrap();
+                let vector = embedder::MockEmbedder::deterministic_vector("orphan");
+                db::seed_chunk_vector(&writer, 999, 0, &vector);
+                expected["data"]["checks"][1] = failed_check(
+                    "orphan_embeddings",
+                    "1 embedding(s) reference a missing chunk",
+                    "recall doctor --fix",
+                );
+                expected["notes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .insert(0, json!("orphan_embeddings: recall doctor --fix"));
+            }
+            let original = fs::read(&path).unwrap();
+            let host = FakeHost::not_installed();
+            let out = host.diagnose(&path, true, || {
+                assert!(recover, "a mismatching index must not change the model");
+                host.install();
+                Ok(())
+            });
+            assert_report(&out, header, &expected);
+            assert!(
+                fs::read(&path).unwrap() == original,
+                "identity and vectors must stay intact"
+            );
+        }
+    }
 }
 
 #[test]

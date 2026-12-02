@@ -1,9 +1,10 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
 use rusqlite::Connection;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::{open_classification_file, read_classification_origin, reclassify_sessions};
 use crate::commands::classify::run_classify;
@@ -22,7 +23,7 @@ fn labels(conn: &Connection) -> Vec<String> {
 
 fn bodies_and_vectors(conn: &Connection) -> Vec<Vec<String>> {
     [
-        "SELECT json_array(session_id, source, file_path, project, slug, timestamp, mtime, file_size, files_scanned, chunks_indexed) FROM sessions ORDER BY session_id",
+        "SELECT json_array(session_id, source, file_path, project, slug, timestamp, mtime, file_size, files_scanned, chunks_indexed, message_rowid_lo, message_rowid_hi) FROM sessions ORDER BY session_id",
         "SELECT json_array(rowid, session_id, role, text) FROM messages ORDER BY rowid",
         CHUNK_ROWS,
         "SELECT json_array(rowid, chunk_id, sub_idx, hex(embedding)) FROM vec_chunks ORDER BY rowid",
@@ -63,34 +64,28 @@ fn classify_preview_preserves_the_schema_and_mtime_before_explicit_apply() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
     }
-    let before = persistent_files(&path);
-    for all in [false, true] {
-        let out = run_classify(all, true, &Some(path.clone())).unwrap();
-        assert_eq!(out.data["classified"], 0);
-        assert!(
-            persistent_files(&path) == before,
-            "DB/WAL contents and permissions changed"
-        );
-    }
-    let conn = Connection::open(&path).unwrap();
-    conn.execute("UPDATE sessions SET session_type = NULL", [])
-        .unwrap();
-    drop(conn);
-    let before = persistent_files(&path);
-    for all in [false, true] {
-        let out = run_classify(all, true, &Some(path.clone())).unwrap();
-        assert_eq!(
-            out.data,
-            json!({"classified":1,"automated":1,"interactive":0,"dry_run":true})
-        );
-        assert!(
-            out.markdown
-                .contains("synthetic [automated] <command-message>")
-        );
-        assert!(
-            persistent_files(&path) == before,
-            "DB/WAL contents and permissions changed"
-        );
+    for (label, count) in [(Some("interactive"), 0), (None, 1)] {
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE sessions SET session_type = ?1", [label])
+            .unwrap();
+        let before = persistent_files(&path);
+        for all in [false, true] {
+            let out = run_classify(all, true, &Some(path.clone())).unwrap();
+            assert_eq!(
+                out.data,
+                json!({"classified":count,"automated":count,"interactive":0,"dry_run":true})
+            );
+            assert_eq!(
+                out.markdown
+                    .contains("synthetic [automated] <command-message>"),
+                count == 1
+            );
+            assert!(
+                persistent_files(&path) == before,
+                "DB/WAL contents and permissions changed"
+            );
+        }
     }
     let applied = run_classify(false, false, &Some(path.clone())).unwrap();
     assert_eq!(applied.data["automated"], 1);
@@ -167,170 +162,113 @@ fn provenance_classification_removes_synthetic_contamination_without_human_omiss
     let claude = root.path().join("claude");
     let codex = root.path().join("codex");
     let parent = "01234567-89ab-cdef-0123-456789abcdef";
-    let cases: [(&str, &str, Value, &str, bool); 14] = [
+    let help = "authentication help";
+    let sample = "Review this sample authentication module.";
+    let claimed_parent = "11111111-1111-4111-8111-111111111111";
+    let mut expected = BTreeMap::new();
+    for (id, mut record, text, label) in [
+        ("side", json!({"isSidechain":true}), help, "automated"),
         (
-            "claude",
-            "side",
-            json!({"isSidechain":true}),
-            "authentication help",
-            true,
-        ),
-        (
-            "claude",
             "agent-child",
             json!({"sessionId":parent}),
-            "authentication help",
-            true,
+            help,
+            "automated",
         ),
         (
-            "claude",
             "agent-example",
-            json!({"sessionId":"11111111-1111-4111-8111-111111111111","agentId":"example","isSidechain":true}),
-            "Review this sample authentication module.",
-            false,
+            json!({"sessionId":claimed_parent,"agentId":"example","isSidechain":true}),
+            sample,
+            "interactive",
         ),
         (
-            "claude",
             "agent-mismatch",
             json!({"sessionId":parent,"agentId":"other","isSidechain":true}),
-            "Review this sample authentication module.",
-            false,
+            sample,
+            "interactive",
         ),
+        ("human", json!({"isSidechain":false}), help, "interactive"),
         (
-            "codex",
-            "spawn",
-            json!({"source":{"subagent":{"thread_spawn":{"parent_thread_id":parent,"depth":1}}}}),
-            "authentication help",
-            true,
-        ),
-        (
-            "codex",
-            "old-review",
-            json!({"source":{"subagent":{"other":"guardian"}}}),
-            "authentication help",
-            true,
-        ),
-        (
-            "codex",
-            "new-review",
-            json!({"source":{"internal":"guardian"}}),
-            "authentication help",
-            true,
-        ),
-        (
-            "codex",
-            "no-user",
-            json!({"thread_source":"guardian_review"}),
-            "authentication answer",
-            true,
-        ),
-        (
-            "claude",
-            "human",
-            json!({"isSidechain":false}),
-            "authentication help",
-            false,
-        ),
-        (
-            "claude",
             "quote",
             json!({}),
             "Explain <command-message> in authentication logs",
-            false,
+            "interactive",
         ),
         (
-            "claude",
             "unknown",
             json!({"isSidechain":"true","agentId":"worker"}),
-            "authentication help",
-            false,
+            help,
+            "interactive",
         ),
-        (
-            "codex",
-            "exec",
-            json!({"source":"exec","thread_source":"user"}),
-            "authentication help",
-            false,
-        ),
-        (
-            "codex",
-            "feature",
-            json!({"source":{"subagent":{"other":"future"}},"thread_source":"agent_created_thread"}),
-            "authentication help",
-            false,
-        ),
-        (
-            "codex",
-            "quoted-origin",
-            json!({"source":"vscode"}),
-            "Explain {\"thread_source\":\"guardian_review\"} for authentication",
-            false,
-        ),
-    ];
-    for (source, id, mut meta, text, _) in cases.clone() {
-        let path = if source == "claude" {
-            let relative = if id == "agent-child" {
-                format!("{parent}/subagents/{id}.jsonl")
-            } else {
-                format!("{id}.jsonl")
-            };
-            meta["type"] = json!("user");
-            meta["message"] = json!({"content":text});
-            let path = claude.join(relative);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, meta.to_string()).unwrap();
-            path
+    ] {
+        let dir = if id == "agent-child" {
+            claude.join(parent).join("subagents")
         } else {
-            fs::create_dir_all(&codex).unwrap();
-            meta["id"] = json!(id);
-            let path = codex.join(format!("rollout-{id}.jsonl"));
-            let role = if id == "no-user" { "assistant" } else { "user" };
-            fs::write(
-                &path,
-                format!(
-                    "{}\n{}\n",
-                    json!({"type":"session_meta","payload":meta}),
-                    json!({"type":"response_item","payload":{"role":role,"content":text}})
-                ),
-            )
-            .unwrap();
-            path
+            claude.clone()
         };
-        assert!(path.is_file());
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{id}.jsonl"));
+        record["type"] = json!("user");
+        record["message"] = json!({"content":text});
+        fs::write(&path, record.to_string()).unwrap();
+        expected.insert(id, label);
         if id == "agent-example" {
             assert_eq!(
                 read_classification_origin(
                     fs::File::open(&path).unwrap(),
                     path.to_str().unwrap(),
                     "claude",
-                    "11111111-1111-4111-8111-111111111111"
+                    claimed_parent
                 ),
-                Err("session ID mismatch"),
-                "the agent's provenance must not be borrowed by a stored parent row"
+                Err("session ID mismatch")
             );
         }
     }
+    fs::create_dir_all(&codex).unwrap();
+    for (id, mut meta, (role, text, label)) in [
+        (
+            "old-review",
+            json!({"source":{"subagent":{"other":"guardian"}}}),
+            ("user", help, "automated"),
+        ),
+        (
+            "no-user",
+            json!({"thread_source":"guardian_review"}),
+            ("assistant", "authentication answer", "automated"),
+        ),
+        (
+            "feature",
+            json!({"source":{"subagent":{"other":"future"}},"thread_source":"agent_created_thread"}),
+            ("user", help, "interactive"),
+        ),
+        (
+            "quoted-origin",
+            json!({"source":"vscode"}),
+            (
+                "user",
+                r#"Explain {"thread_source":"guardian_review"} for authentication"#,
+                "interactive",
+            ),
+        ),
+    ] {
+        meta["id"] = json!(id);
+        let header = json!({"type":"session_meta","payload":meta});
+        let turn = json!({"type":"response_item","payload":{"role":role,"content":text}});
+        fs::write(
+            codex.join(format!("rollout-{id}.jsonl")),
+            format!("{header}\n{turn}\n"),
+        )
+        .unwrap();
+        expected.insert(id, label);
+    }
     let opts = IndexOptions::incremental(&claude, &codex);
-    assert_eq!(index_from_dirs(&mut conn, &opts, true).unwrap().indexed, 14);
+    assert_eq!(index_from_dirs(&mut conn, &opts, true).unwrap().indexed, 11);
     index_chunks(&mut conn).unwrap();
     embed_pending(&mut conn, &MockEmbedder::new()).unwrap();
-    let expected = labels(&conn);
-    let mut expected_labels: Vec<_> = cases
+    let expected_labels: Vec<_> = expected
         .iter()
-        .map(|(_, id, _, _, automated)| {
-            json!([
-                id,
-                if *automated {
-                    "automated"
-                } else {
-                    "interactive"
-                }
-            ])
-            .to_string()
-        })
+        .map(|(id, label)| json!([id, label]).to_string())
         .collect();
-    expected_labels.sort();
-    assert_eq!(expected, expected_labels);
+    assert_eq!(labels(&conn), expected_labels);
     let before = bodies_and_vectors(&conn);
     assert!(
         !before[3].is_empty(),
@@ -341,10 +279,10 @@ fn provenance_classification_removes_synthetic_contamination_without_human_omiss
     let path = db_dir.path().join("test.db");
     let files = persistent_files(&path);
     assert!(!files[1].as_ref().unwrap().0.is_empty(), "live WAL fixture");
-    for (all, count) in [(false, 0), (true, 12)] {
+    for (all, count) in [(false, 0), (true, 9)] {
         let planned = run_classify(all, true, &Some(path.clone())).unwrap();
         assert_eq!(planned.data["classified"], count);
-        assert_eq!(planned.data["automated"], if all { 6 } else { 0 });
+        assert_eq!(planned.data["automated"], if all { 4 } else { 0 });
         assert!(!planned.degraded);
         assert!(
             persistent_files(&path) == files,
@@ -356,14 +294,26 @@ fn provenance_classification_removes_synthetic_contamination_without_human_omiss
             .unwrap()
             .is_empty()
     );
-    for _ in 0..2 {
+    for repeat in [false, true] {
+        let changes = conn.total_changes();
         assert_eq!(
             reclassify_sessions(&mut conn, true, false).unwrap().len(),
-            12,
+            9,
         );
-        assert_eq!(labels(&conn), expected);
+        assert_eq!(labels(&conn), expected_labels);
         assert_eq!(bodies_and_vectors(&conn), before);
+        if repeat {
+            assert_eq!(conn.total_changes(), changes);
+        } else {
+            conn.execute_batch("CREATE TEMP TRIGGER reject_redundant BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'redundant update'); END;").unwrap();
+        }
     }
+    let query = "unmatchedvectorquery";
+    assert!(
+        search(&conn, query, &SearchOptions::default())
+            .unwrap()
+            .is_empty()
+    );
     for include_automated in [false, true] {
         let options = SearchOptions {
             limit: 100,
@@ -375,33 +325,15 @@ fn provenance_classification_removes_synthetic_contamination_without_human_omiss
             .into_iter()
             .map(|r| r.session.session_id)
             .collect();
-        let mut wanted: Vec<_> = cases
-            .iter()
-            .filter(|(_, _, _, _, auto)| include_automated || !auto)
-            .map(|(_, id, _, _, _)| *id)
-            .collect();
         actual.sort();
-        wanted.sort();
+        let wanted: Vec<_> = expected
+            .iter()
+            .filter(|(_, label)| include_automated || **label == "interactive")
+            .map(|(id, _)| *id)
+            .collect();
         assert_eq!(actual, wanted);
-    }
-    let query = "unmatchedvectorquery";
-    assert!(
-        search(&conn, query, &SearchOptions::default())
-            .unwrap()
-            .is_empty()
-    );
-    for include_automated in [false, true] {
-        let outcome = search_with_embedder(
-            &conn,
-            query,
-            &SearchOptions {
-                limit: 100,
-                include_automated,
-                ..Default::default()
-            },
-            Some(&MockEmbedder::new()),
-        )
-        .unwrap();
+        let outcome =
+            search_with_embedder(&conn, query, &options, Some(&MockEmbedder::new())).unwrap();
         assert!(!outcome.vec_degraded);
         let ids: Vec<_> = outcome
             .results

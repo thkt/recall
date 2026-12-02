@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
 
 fn snapshot() -> Snapshot {
@@ -99,6 +101,10 @@ fn running_marker_held_for_more_than_thirty_seconds_is_reported_as_a_hang() {
     env.record_success();
     let marker = env.begin_skipped_load().unwrap();
 
+    #[cfg(unix)]
+    for path in [env.path("ok"), marker.path.clone()] {
+        assert_eq!(fs::metadata(path).unwrap().mode() & 0o077, 0);
+    }
     assert!(
         env.may_skip(),
         "a concurrent search may skip while another skipped load is running"

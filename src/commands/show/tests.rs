@@ -26,178 +26,87 @@ fn an_unknown_stored_source_is_shown_as_claude() {
     assert_eq!(out.data["messages"], serde_json::json!([]));
 }
 
-fn assert_window(
-    out: &CommandOutput,
-    session: &str,
-    chunk: i64,
-    window: i64,
-    file_line: &str,
-    rows: &[(i64, &str, &str, bool)],
-) {
-    let mut markdown = format!(
-        "# slug\n- session_id: {session}\n- date: 1970-01-01\n- project: /p\n- source: claude\n- chunk: {chunk}\n- window: {window}\n{file_line}\n"
-    );
-    let mut messages = Vec::new();
-    for &(rowid, role, text, in_chunk) in rows {
-        let marker = if in_chunk { " (chunk)" } else { "" };
-        writeln!(markdown, "## [{role}]{marker}\n{text}\n").unwrap();
-        messages.push(
-            serde_json::json!({ "rowid": rowid, "role": role, "text": text, "in_chunk": in_chunk }),
+#[test]
+fn windowed_show_uses_session_neighbors_and_marks_the_inclusive_chunk_range() {
+    let prefix = "a".repeat(3990);
+    let exact = format!("{prefix}{}", "界".repeat(10));
+    let over = format!("{prefix}\x1b[31m{}", "界".repeat(11));
+    let clipped = format!("{exact}…");
+    let turns = [
+        ("user", "first"),
+        ("assistant", "before"),
+        ("user", &exact),
+        ("assistant", &over),
+        ("user", "last match"),
+        ("assistant", "after"),
+        ("user", "last"),
+    ];
+    let (_dir, path) = command_index(|conn| {
+        db::seed_session(conn, "a");
+        db::seed_session(conn, "b");
+        for (role, text) in turns {
+            conn.execute(
+                "INSERT INTO messages (session_id, role, text)
+                 VALUES ('a', ?1, ?2), ('b', 'user', 'other session')",
+                [role, text],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO qa_chunks (id, session_id, content, src_rowid_lo, src_rowid_hi) VALUES
+             (1, 'a', 'multi', 7, 9), (2, 'a', 'single', 7, 7), (3, 'a', 'only in b', 4, 4),
+             (4, 'a', 'past end', 100, 101), (5, 'a', 'reversed', 11, 5);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO qa_chunks (id, session_id, content) VALUES (6, 'a', ?1)",
+            [&over],
+        )
+        .unwrap();
+    });
+    let path = Some(path);
+    let multi = [(5, false), (7, true), (9, true), (11, false)];
+    let single = [(3, false), (5, false), (7, true), (9, false), (11, false)];
+    for (chunk, window, verbose, rows) in [
+        (1, 1, true, multi.as_slice()),
+        (2, 2, false, single.as_slice()),
+        (3, 2, false, &[]),
+        (4, 2, false, &[]),
+        (5, 50, false, &[]),
+    ] {
+        let out = run_show("a", verbose, Some(chunk), window, &path).unwrap();
+        let file = if verbose { "- file: /f\n" } else { "" };
+        let mut markdown = format!(
+            "# slug\n- session_id: a\n- date: 1970-01-01\n- project: /p\n- source: claude\n- chunk: {chunk}\n- window: {window}\n{file}\n"
+        );
+        let mut messages = Vec::new();
+        for &(rowid, in_chunk) in rows {
+            let (role, stored) = turns[rowid / 2];
+            let text = if rowid == 7 { &clipped } else { stored };
+            let marker = if in_chunk { " (chunk)" } else { "" };
+            writeln!(markdown, "## [{role}]{marker}\n{text}\n").unwrap();
+            messages.push(json!({"rowid":rowid, "role":role, "text":text, "in_chunk":in_chunk}));
+        }
+        assert_eq!(out.markdown, markdown, "chunk {chunk}");
+        assert_eq!(
+            printed_envelope(&out),
+            json!({
+                "data": {"chunk":chunk, "window":window, "messages":messages, "project":"/p",
+                         "session_id":"a", "slug":"slug", "source":"claude", "timestamp":0},
+                "degraded": false, "notes": [],
+            }),
+            "chunk {chunk}"
         );
     }
-    assert_eq!(out.markdown, markdown);
-    assert_eq!(
-        printed_envelope(out),
-        serde_json::json!({
-            "data": {
-                "chunk": chunk, "window": window, "messages": messages,
-                "project": "/p", "session_id": session, "slug": "slug", "source": "claude", "timestamp": 0,
-            },
-            "degraded": false, "notes": [],
-        })
-    );
-}
-
-#[test]
-fn windowed_show_prints_only_same_session_messages_within_the_window() {
-    let (_dir, db_path) = command_index(|conn| {
-        db::seed_session(conn, "sessA");
-        db::seed_session(conn, "sessB");
-        conn.execute_batch(
-            "INSERT INTO messages (rowid, session_id, role, text) VALUES
-             (1, 'sessA', 'user', 'AMSG0'), (2, 'sessB', 'user', 'BMSG0'),
-             (3, 'sessA', 'user', 'AMSG1'), (4, 'sessB', 'user', 'BMSG1'),
-             (5, 'sessA', 'user', 'AMSG2'), (6, 'sessB', 'user', 'BMSG2'),
-             (7, 'sessA', 'user', 'AMSG3_BODY'), (8, 'sessB', 'user', 'BMSG3'),
-             (9, 'sessA', 'user', 'AMSG4'), (10, 'sessB', 'user', 'BMSG4'),
-             (11, 'sessA', 'user', 'AMSG5'), (12, 'sessB', 'user', 'BMSG5'),
-             (13, 'sessA', 'user', 'AMSG6'), (14, 'sessB', 'user', 'BMSG6');
-         INSERT INTO qa_chunks (id, session_id, content, timestamp, src_rowid_lo, src_rowid_hi)
-             VALUES (100, 'sessA', 'AMSG3_BODY', 0, 7, 7);",
-        )
-        .unwrap();
-    });
-
-    let out = run_show("sessA", false, Some(100), 2, &Some(db_path)).unwrap();
-
-    assert_window(
-        &out,
-        "sessA",
-        100,
-        2,
-        "",
-        &[
-            (3, "user", "AMSG1", false),
-            (5, "user", "AMSG2", false),
-            (7, "user", "AMSG3_BODY", true),
-            (9, "user", "AMSG4", false),
-            (11, "user", "AMSG5", false),
-        ],
-    );
-}
-
-#[test]
-fn windowed_show_cuts_a_message_at_4000_characters_and_marks_the_cut() {
-    let three_bytes_in_utf8 = "界";
-    let (_dir, db_path) = command_index(|conn| {
-        db::seed_session(conn, "w1");
-        conn.execute(
-            "INSERT INTO messages (rowid, session_id, role, text) VALUES
-             (1, 'w1', 'user', ?1),
-             (2, 'w1', 'user', ?2)",
-            [
-                format!("{}{}", "a".repeat(3990), three_bytes_in_utf8.repeat(10)),
-                format!(
-                    "{}\x1b[31m{}",
-                    "a".repeat(3990),
-                    three_bytes_in_utf8.repeat(11)
-                ),
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO qa_chunks (id, session_id, content, timestamp, src_rowid_lo, src_rowid_hi)
-             VALUES (60, 'w1', 'body', 0, 2, 2)",
-            [],
-        )
-        .unwrap();
-    });
-
-    let out = run_show("w1", false, Some(60), 1, &Some(db_path)).unwrap();
-
-    assert_window(
-        &out,
-        "w1",
-        60,
-        1,
-        "",
-        &[
-            (
-                1,
-                "user",
-                &format!("{}{}", "a".repeat(3990), three_bytes_in_utf8.repeat(10)),
-                false,
-            ),
-            (
-                2,
-                "user",
-                &format!("{}{}…", "a".repeat(3990), three_bytes_in_utf8.repeat(10)),
-                true,
-            ),
-        ],
-    );
-}
-
-#[test]
-fn windowed_show_renders_metadata_only_when_range_matches_no_message() {
-    let (_dir, db_path) = command_index(|conn| {
-        db::seed_session(conn, "w1");
-        conn.execute_batch(
-            "INSERT INTO messages (rowid, session_id, role, text) VALUES
-             (1, 'w1', 'user', 'M0'),
-             (2, 'w1', 'user', 'M1');
-         INSERT INTO qa_chunks (id, session_id, content, timestamp, src_rowid_lo, src_rowid_hi)
-             VALUES (70, 'w1', 'orphan-range', 0, 100000, 100001);",
-        )
-        .unwrap();
-    });
-
-    let out = run_show("w1", false, Some(70), 2, &Some(db_path)).unwrap();
-
-    assert_window(&out, "w1", 70, 2, "", &[]);
-}
-
-#[test]
-fn verbose_windowed_show_prints_the_file_and_flags_the_chunk_messages() {
-    let (_dir, db_path) = command_index(|conn| {
-        db::seed_session(conn, "s1");
-        conn.execute_batch(
-            "INSERT INTO messages (rowid, session_id, role, text) VALUES
-             (1, 's1', 'user', 'm0'),
-             (2, 's1', 'assistant', 'm1'),
-             (3, 's1', 'user', 'm2'),
-             (4, 's1', 'assistant', 'm3'),
-             (5, 's1', 'user', 'm4');
-         INSERT INTO qa_chunks (id, session_id, content, timestamp, src_rowid_lo, src_rowid_hi)
-             VALUES (1, 's1', 'm1 m2', 0, 2, 3);",
-        )
-        .unwrap();
-    });
-
-    let out = run_show("s1", true, Some(1), 1, &Some(db_path)).unwrap();
-
-    assert_window(
-        &out,
-        "s1",
-        1,
-        1,
-        "- file: /f\n",
-        &[
-            (1, "user", "m0", false),
-            (2, "assistant", "m1", true),
-            (3, "user", "m2", true),
-            (4, "assistant", "m3", false),
-        ],
+    let legacy = run_show("a", false, Some(6), 0, &path).unwrap();
+    assert_eq!(legacy.data["content"], clipped);
+    assert!(legacy.markdown.contains(&format!("\n{clipped}\n\n")));
+    let full = run_show("a", false, None, DEFAULT_WINDOW, &path).unwrap();
+    let full_text = format!("{exact}界");
+    assert_eq!(full.data["messages"][3]["text"], full_text);
+    assert!(
+        full.markdown
+            .contains(&format!("## [assistant]\n{full_text}\n"))
     );
 }
 
@@ -232,6 +141,7 @@ fn index_with_control_characters() -> (tempfile::TempDir, PathBuf) {
 #[test]
 fn full_window_and_legacy_outputs_keep_their_fields_and_strip_controls() {
     let (_dir, path) = index_with_control_characters();
+    let conn = open_or_create_db(&path).unwrap();
     let path = Some(path);
     let header = "# fix-login\n- session_id: abc-123\n- date: 2024-03-01\n- project: /work/app\n- source: claude\n";
     let hint = "This chunk predates message-range tracking; run `recall show abc-123` for the full conversation.";
@@ -279,21 +189,9 @@ fn full_window_and_legacy_outputs_keep_their_fields_and_strip_controls() {
             );
         }
     }
-}
-
-#[test]
-fn a_partial_saved_range_uses_the_legacy_body_and_the_radius_is_bounded() {
-    let (_dir, path) = index_with_control_characters();
-    let conn = open_or_create_db(&path).unwrap();
     for (requested, expected) in [(-1, 0), (51, 50)] {
-        let (_, content) = read::load(&conn, "abc", Some(1), requested).unwrap();
-        let Content::Messages {
-            window: Some(w), ..
-        } = content
-        else {
-            panic!("expected a message window")
-        };
-        assert_eq!(w.radius, expected);
+        let out = run_show("abc", false, Some(1), requested, &path).unwrap();
+        assert_eq!(out.data["window"], expected);
     }
     for (lo, hi) in [(Some(1), None), (None, Some(2))] {
         conn.execute(
@@ -307,57 +205,66 @@ fn a_partial_saved_range_uses_the_legacy_body_and_the_radius_is_bounded() {
 }
 
 #[test]
-fn missing_session_or_chunk_reports_which_id_failed() {
+fn show_reports_missing_ambiguous_and_wrong_owner_in_lookup_order() {
     let (_dir, path) = index_with_control_characters();
+    let conn = open_or_create_db(&path).unwrap();
+    for id in ["abc-789", "abc\x07-456", "%_\\", "w1"] {
+        db::seed_session(&conn, id);
+    }
+    conn.execute(
+        "UPDATE sessions SET slug=char(27)||']0;TITLE'||char(7)||'other' WHERE session_id=?1",
+        ["abc\x07-456"],
+    )
+    .unwrap();
     let path = Some(path);
+    assert_eq!(
+        run_show("%_\\", false, None, 0, &path).unwrap().data["session_id"],
+        "%_\\"
+    );
     for (id, chunk, expected) in [
         ("zzz", None, "No session found matching 'zzz'"),
-        ("abc", Some(999), "No chunk found with id 999"),
+        ("abc-789", Some(999), "No chunk found with id 999"),
+        (
+            "w1",
+            Some(1),
+            "chunk 1 belongs to session 'abc-123', not 'w1'",
+        ),
+        (
+            "abc",
+            Some(999),
+            "Multiple sessions match 'abc':\n  abc-123  fix-login\n  abc-456  other\n  abc-789  slug\nNarrow the session ID prefix to match exactly one session",
+        ),
     ] {
         assert_usage_error(&run_show(id, false, chunk, 0, &path).unwrap_err(), expected);
     }
-}
-
-#[test]
-fn show_of_a_prefix_shared_by_two_sessions_strips_control_characters_from_the_listed_candidates() {
-    let (_dir, db_path) = index_with_control_characters();
-    open_or_create_db(&db_path)
-        .unwrap()
-        .execute(
-            "INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime)
-                 VALUES ('abc' || char(7) || '-456', 'claude', '/f', '/p',
-                         char(27) || ']0;TITLE' || char(7) || 'other', 0, 0.0)",
-            [],
-        )
-        .unwrap();
-
-    let err = run_show("abc", false, None, DEFAULT_WINDOW, &Some(db_path)).unwrap_err();
-
-    assert_usage_error(
-        &err,
-        "Multiple sessions match 'abc':\n  abc-123  fix-login\n  abc-456  other\nNarrow the session ID prefix to match exactly one session",
+    conn.execute(
+        "UPDATE sessions SET project=NULL WHERE session_id='abc-789'",
+        [],
+    )
+    .unwrap();
+    let err = run_show("abc", false, None, 0, &path).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Invalid column type Null at index: 3, name: project"
     );
-}
-
-#[test]
-fn windowed_show_of_another_sessions_chunk_strips_control_characters_from_the_owner_id() {
-    let (_dir, db_path) = index_with_control_characters();
-    db::seed_session(&open_or_create_db(&db_path).unwrap(), "w1");
-
-    let err = run_show("w1", false, Some(1), 2, &Some(db_path)).unwrap_err();
-
-    assert_usage_error(&err, "chunk 1 belongs to session 'abc-123', not 'w1'");
 }
 
 #[test]
 fn unreadable_saved_messages_keep_the_full_and_windowed_column_diagnostics() {
     let (_dir, conn) = db::setup_test_db();
     db::seed_session(&conn, "s1");
-    conn.execute_batch("INSERT INTO messages (rowid, session_id, role, text) VALUES (1, 's1', 'user', 'q');
+    conn.execute_batch("INSERT INTO messages (rowid, session_id, role, text) VALUES (1, 's1', 'user', 'q'), (2, 's1', 'assistant', 'outside');
         INSERT INTO qa_chunks (id, session_id, content, src_rowid_lo, src_rowid_hi) VALUES (1, 's1', 'q', 1, 1);").unwrap();
-    for (column, position) in [("role", 0), ("text", 1)] {
-        conn.execute_batch(&format!("UPDATE messages SET {column} = NULL"))
-            .unwrap();
+    for (bad_row, column, position) in [(2, "role", 0), (2, "text", 1), (0, "text", 1)] {
+        conn.execute(
+            "UPDATE messages SET rowid=?1 WHERE text='outside'",
+            [bad_row],
+        )
+        .unwrap();
+        conn.execute_batch(&format!(
+            "UPDATE messages SET {column} = NULL WHERE rowid={bad_row}"
+        ))
+        .unwrap();
         for (chunk, index) in [(None, position), (Some(1), position + 1)] {
             let error = read::load(&conn, "s1", chunk, 0)
                 .err()
@@ -367,7 +274,9 @@ fn unreadable_saved_messages_keep_the_full_and_windowed_column_diagnostics() {
                 format!("Invalid column type Null at index: {index}, name: {column}")
             );
         }
-        conn.execute_batch(&format!("UPDATE messages SET {column} = 'value'"))
-            .unwrap();
+        conn.execute_batch(&format!(
+            "UPDATE messages SET {column} = 'outside' WHERE rowid={bad_row}"
+        ))
+        .unwrap();
     }
 }

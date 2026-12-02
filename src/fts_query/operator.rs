@@ -1,76 +1,44 @@
-use std::iter::{Peekable, repeat_n};
-use std::vec::IntoIter;
+use std::iter::Peekable;
 
-use super::{KeywordQuery, MIN_TRIGRAM_TERM_CHARS, Piece, fts_quote, join_group, scan_tokens};
+use super::{
+    FTS5_OPERATORS, KeywordQuery, MIN_TRIGRAM_TERM_CHARS, Piece, fts_quote, join_group, scan_pieces,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct QuerySyntaxError(String);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Token {
+enum Token<'q> {
     Open,
     Close,
     And,
     Or,
     Not,
-    Term(String),
+    Term(&'q str),
 }
 
-fn tokenize_operator_query(query: &str) -> Vec<Token> {
-    let mut tokens = Vec::new();
-    let mut depth: usize = 0;
-    let pieces = scan_tokens(query, |c| matches!(c, '(' | ')'));
-    for piece in pieces.into_iter().flatten() {
-        match piece {
-            Piece::Phrase("") => {}
-            Piece::Phrase(text) => tokens.push(Token::Term(text.to_owned())),
-            Piece::Word("(") => {
-                depth += 1;
-                tokens.push(Token::Open);
-            }
-            Piece::Word(")") => {
-                if depth > 0 {
-                    depth -= 1;
-                    tokens.push(Token::Close);
-                }
-            }
-            Piece::Word("AND") => tokens.push(Token::And),
-            Piece::Word("OR") => tokens.push(Token::Or),
-            Piece::Word("NOT") => tokens.push(Token::Not),
-            Piece::Word(word) => {
-                let term = word.trim_start_matches(['^', '+', '-']);
-                if !term.is_empty() {
-                    tokens.push(Token::Term(term.to_owned()));
-                }
-            }
-        }
-    }
-    tokens.extend(repeat_n(Token::Close, depth));
-    tokens
-}
-
-enum Node {
-    Term(String),
-    And(Vec<Node>),
-    Or(Vec<Node>),
-    Not(Box<Node>, Vec<Node>),
+enum Node<'q> {
+    Term(&'q str),
+    And(Vec<Node<'q>>),
+    Or(Vec<Node<'q>>),
+    Not(Box<Node<'q>>, Vec<Node<'q>>),
 }
 
 const MAX_PAREN_DEPTH: usize = 32;
 
-struct Parser {
-    tokens: Peekable<IntoIter<Token>>,
+struct Parser<I: Iterator> {
+    tokens: Peekable<I>,
     depth: usize,
 }
 
-impl Parser {
+impl<'q, I: Iterator<Item = Token<'q>>> Parser<I> {
     fn list(
         &mut self,
-        separator: &Token,
-        item: fn(&mut Self) -> Result<Option<Node>, QuerySyntaxError>,
-        join: fn(Vec<Node>) -> Node,
-    ) -> Result<Option<Node>, QuerySyntaxError> {
+        separator: &Token<'q>,
+        item: fn(&mut Self) -> Result<Option<Node<'q>>, QuerySyntaxError>,
+        join: fn(Vec<Node<'q>>) -> Node<'q>,
+    ) -> Result<Option<Node<'q>>, QuerySyntaxError> {
         let mut items = Vec::new();
         loop {
             if self.tokens.next_if_eq(separator).is_some() {
@@ -88,15 +56,15 @@ impl Parser {
         })
     }
 
-    fn or(&mut self) -> Result<Option<Node>, QuerySyntaxError> {
+    fn or(&mut self) -> Result<Option<Node<'q>>, QuerySyntaxError> {
         self.list(&Token::Or, Self::and, Node::Or)
     }
 
-    fn and(&mut self) -> Result<Option<Node>, QuerySyntaxError> {
+    fn and(&mut self) -> Result<Option<Node<'q>>, QuerySyntaxError> {
         self.list(&Token::And, Self::not, Node::And)
     }
 
-    fn not(&mut self) -> Result<Option<Node>, QuerySyntaxError> {
+    fn not(&mut self) -> Result<Option<Node<'q>>, QuerySyntaxError> {
         let Some(left) = self.primary()? else {
             if self.tokens.peek() == Some(&Token::Not) {
                 return Err(QuerySyntaxError("NOT needs a term on its left".to_owned()));
@@ -114,7 +82,7 @@ impl Parser {
         }))
     }
 
-    fn primary(&mut self) -> Result<Option<Node>, QuerySyntaxError> {
+    fn primary(&mut self) -> Result<Option<Node<'q>>, QuerySyntaxError> {
         loop {
             match self
                 .tokens
@@ -148,7 +116,7 @@ enum Scope {
     Excluded,
 }
 
-impl Node {
+impl Node<'_> {
     fn render(
         &self,
         scope: Scope,
@@ -212,15 +180,34 @@ impl Node {
 pub fn prepare_operator_query(
     query: &str,
 ) -> Result<Option<KeywordQuery<'static>>, QuerySyntaxError> {
-    let tokens = tokenize_operator_query(query);
-    if !tokens
-        .iter()
-        .any(|t| matches!(t, Token::And | Token::Or | Token::Not))
+    let pieces = scan_pieces(query, |c| matches!(c, '(' | ')')).map(|(_, piece)| piece);
+    if !pieces
+        .clone()
+        .any(|piece| matches!(piece, Piece::Word(word) if FTS5_OPERATORS.contains(&word)))
     {
         return Ok(None);
     }
+    let mut depth = 0usize;
+    let tokens = pieces.filter_map(move |piece| {
+        let token = match piece {
+            Piece::Word("(") => {
+                depth += 1;
+                Token::Open
+            }
+            Piece::Word(")") => {
+                depth = depth.checked_sub(1)?;
+                Token::Close
+            }
+            Piece::Word("AND") => Token::And,
+            Piece::Word("OR") => Token::Or,
+            Piece::Word("NOT") => Token::Not,
+            Piece::Word(word) => Token::Term(word.trim_start_matches(['^', '+', '-'])),
+            Piece::Phrase(text) => Token::Term(text),
+        };
+        (token != Token::Term("")).then_some(token)
+    });
     let mut parser = Parser {
-        tokens: tokens.into_iter().peekable(),
+        tokens: tokens.peekable(),
         depth: 0,
     };
     let mut plan = KeywordQuery::default();

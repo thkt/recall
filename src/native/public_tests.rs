@@ -9,12 +9,10 @@ fn unit_vector(v: &[f32]) {
     assert!((norm - 1.).abs() < 1e-5);
 }
 
-#[test]
-#[ignore = "requires the pinned public model and tokenizer, explicitly staged by CI"]
-fn public_model_contract() {
+pub(super) fn verified_model() -> (Gemma, PathBuf) {
     let root =
         env::var_os("RECALL_GEMMA_TEST_ARTIFACT_DIR").expect("explicit public model directory");
-    let root = Path::new(&root);
+    let root = PathBuf::from(root);
     let spec = ModelSpec::default();
     assert_eq!(
         hash_file(&root.join("model.gguf")).unwrap(),
@@ -25,6 +23,58 @@ fn public_model_contract() {
         spec.tokenizer_sha256
     );
     let gemma = Gemma::load(&root.join("model.gguf"), &root.join("tokenizer.json"), spec).unwrap();
+    (gemma, root)
+}
+
+pub(super) fn query_boundary(gemma: &Gemma, model: &LlamaModel, target: usize) -> Vec<LlamaToken> {
+    let (text, expected) = (target - 40..=target)
+        .map(|n| "a ".repeat(n))
+        .find_map(|text| {
+            let raw = model.vocab().tokenize(
+                format!("{}{text}", gemma.spec.query_prefix).as_bytes(),
+                true,
+                false,
+            );
+            (raw.len() == target).then_some((text, raw))
+        })
+        .expect("exact tokenizer boundary");
+    let tokens = gemma.query_tokens(model, &text).unwrap();
+    if target > MAX_TOKENS {
+        let (last, prefix) = tokens.split_last().unwrap();
+        assert_eq!(prefix, &expected[..MAX_TOKENS - 1]);
+        assert_eq!(*last, model.vocab().eos());
+    } else {
+        assert_eq!(tokens, expected);
+    }
+    tokens
+}
+
+pub(super) fn check_document_windows(gemma: &Gemma, model: &LlamaModel, text: &str) -> usize {
+    let windows = gemma.document_tokens(model, text).unwrap();
+    assert!(windows.len() > 1);
+    let mut end = 0;
+    for window in &windows {
+        assert!(window.byte_range.start <= end && !window.byte_range.is_empty());
+        let slice = text.get(window.byte_range.clone()).unwrap();
+        assert_eq!(
+            window.tokens,
+            model.vocab().tokenize(
+                format!("{}{slice}", gemma.spec.document_prefix).as_bytes(),
+                true,
+                false
+            )
+        );
+        assert!(window.tokens.len() <= MAX_TOKENS);
+        end = end.max(window.byte_range.end);
+    }
+    assert_eq!(end, text.len());
+    windows.len()
+}
+
+#[test]
+#[ignore = "requires the pinned public model and tokenizer, explicitly staged by CI"]
+fn public_model_contract() {
+    let (gemma, root) = verified_model();
     let query = gemma
         .embed_query("Find the database rollback instructions")
         .unwrap();
@@ -32,6 +82,7 @@ fn public_model_contract() {
     let samples = [
         "Keep the previous database for rollback.",
         "A watercolor landscape with an orange sunset.",
+        "",
     ];
     let references = samples.map(|text| gemma.embed_document(text).unwrap());
     for reference in &references {
@@ -42,13 +93,8 @@ fn public_model_contract() {
         "short inputs must not load the offset tokenizer"
     );
 
-    let texts: Vec<_> = (0..33).map(|i| samples[i % samples.len()]).collect();
-    for budget in [None, Some(1)] {
-        let inputs = if budget.is_some() {
-            &texts[..3]
-        } else {
-            &texts[..]
-        };
+    let texts: Vec<_> = samples.into_iter().cycle().take(33).collect();
+    for (inputs, budget) in [(&texts[..], None), (&texts[..3], Some(1)), (&[], None)] {
         let out = gemma
             .embed_documents_batch(
                 inputs,
@@ -73,61 +119,20 @@ fn public_model_contract() {
             );
         }
     }
-    assert!(
-        gemma
-            .embed_documents_batch(&[], &EmbedOptions::default())
-            .unwrap()
-            .is_empty()
-    );
     {
         let model = gemma.model.lock().unwrap();
         assert!(Gemma::encode(&model, &[], &EmbedOptions::default()).is_err());
         for target in [511, 512, 513, 8192, 8193] {
-            let text = (target - 40..=target)
-                .map(|n| "a ".repeat(n))
-                .find(|s| {
-                    model
-                        .vocab()
-                        .tokenize(
-                            format!("{}{s}", gemma.spec.query_prefix).as_bytes(),
-                            true,
-                            false,
-                        )
-                        .len()
-                        == target
-                })
-                .expect("exact tokenizer boundary");
-            let tokens = gemma.query_tokens(&model, &text).unwrap();
-            assert_eq!(tokens.len(), target.min(MAX_TOKENS));
-            if target > MAX_TOKENS {
-                assert_eq!(tokens.last(), Some(&model.vocab().eos()));
-            }
+            let tokens = query_boundary(&gemma, &model, target);
             if target == 513 {
                 // why-not: no inference at the other lengths; it is quadratic on CPU CI, and M3 measures full length
                 unit_vector(
-                    &Gemma::encode(&model, &[tokens], &EmbedOptions::default()).unwrap()[0],
+                    &Gemma::encode(&model, &[(0, tokens)], &EmbedOptions::default()).unwrap()[0],
                 );
             }
         }
         let long = format!("  {} 終端TAIL\n", "日本語🙂 e\u{301} token ".repeat(2500));
-        let windows = gemma.document_tokens(&model, &long).unwrap();
-        assert!(windows.len() > 1);
-        let mut end = 0;
-        for window in windows {
-            assert!(window.byte_range.start <= end && !window.byte_range.is_empty());
-            let text = long.get(window.byte_range.clone()).unwrap();
-            assert_eq!(
-                window.tokens,
-                model.vocab().tokenize(
-                    format!("{}{text}", gemma.spec.document_prefix).as_bytes(),
-                    true,
-                    false
-                )
-            );
-            assert!(window.tokens.len() <= MAX_TOKENS);
-            end = end.max(window.byte_range.end);
-        }
-        assert_eq!(end, long.len());
+        check_document_windows(&gemma, &model, &long);
     }
     assert!(gemma.tokenizer.get().unwrap().is_ok());
     let broken = Gemma {

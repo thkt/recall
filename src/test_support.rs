@@ -13,6 +13,13 @@ use crate::envelope::{CommandOutput, render_json_success};
 use crate::model::DegradedReason;
 use crate::{db, embedder};
 
+pub(crate) const LOG_THAT_EDITS_A_FILE: &str = concat!(
+    r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"edit it"}}"#,
+    "\n",
+    r#"{"type":"assistant","cwd":"/proj","message":{"role":"assistant","content":[{"type":"text","text":"editing"},{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"/proj/edited.rs","old_string":"x","new_string":"y"}}]}}"#,
+    "\n",
+);
+
 pub(crate) fn vec_chunk_count(conn: &Connection) -> i64 {
     conn.query_row("SELECT COUNT(*) FROM vec_chunks", [], |r| r.get(0))
         .unwrap()

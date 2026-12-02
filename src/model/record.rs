@@ -1,9 +1,8 @@
-use super::digest_hex;
+use super::{cache::cache_bases, digest_hex};
+use crate::runtime::create_private_file;
 use sha2::{Digest, Sha256};
 use std::{
-    env,
-    ffi::OsStr,
-    fs::{self, OpenOptions},
+    env, fs,
     io::{self, Write},
     path::{Path, PathBuf},
     process,
@@ -20,28 +19,7 @@ pub(super) fn record_key<'a>(fields: impl IntoIterator<Item = &'a [u8]>) -> Stri
 }
 
 pub(super) fn host_state_dir(leaf: &str) -> Option<PathBuf> {
-    state_dir(
-        env::var_os("HF_HOME").as_deref(),
-        env::var_os("XDG_CACHE_HOME").as_deref(),
-        env::var_os("HOME").as_deref(),
-        leaf,
-    )
-}
-
-fn state_dir(
-    hf_home: Option<&OsStr>,
-    xdg_cache_home: Option<&OsStr>,
-    home: Option<&OsStr>,
-    leaf: &str,
-) -> Option<PathBuf> {
-    let base = hf_home
-        .map(PathBuf::from)
-        .or_else(|| {
-            xdg_cache_home
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-        })
-        .or_else(|| home.map(|home| Path::new(home).join(".cache")))?;
+    let base = cache_bases(env::var_os("HOME")).next()?;
     Some(base.join("recall").join(leaf))
 }
 
@@ -50,21 +28,10 @@ pub(super) fn next_nonce() -> u64 {
     NONCE.fetch_add(1, Ordering::Relaxed)
 }
 
-pub(super) fn owner_only_new_file() -> OpenOptions {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
-}
-
 pub(super) fn write_atomically(target: &Path, contents: &str) -> io::Result<()> {
     target.parent().map_or(Ok(()), fs::create_dir_all)?;
     let temp = target.with_file_name(format!(".{}.{}.tmp", process::id(), next_nonce()));
-    let mut file = owner_only_new_file().open(&temp)?;
+    let mut file = create_private_file(&temp)?;
     let result = file
         .write_all(contents.as_bytes())
         .and_then(|()| fs::rename(&temp, target));
@@ -73,7 +40,3 @@ pub(super) fn write_atomically(target: &Path, contents: &str) -> io::Result<()> 
     }
     result
 }
-
-#[cfg(test)]
-#[path = "record_tests.rs"]
-mod tests;

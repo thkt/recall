@@ -1,6 +1,7 @@
 use crate::{
     embedding::{EMBEDDING_DIMS, Embed},
     native::{Gemma, MAX_TOKENS, gpu_available},
+    runtime::create_private_file,
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension};
@@ -335,55 +336,56 @@ impl ModelHost<'_> {
     fn load(&self, check: ArtifactCheck) -> Result<Arc<dyn Embed>, DegradedReason> {
         let artifacts = (self.resolve_when_needed)(check)?;
         let records = (self.probe_records)();
-        let records = records.as_ref();
-        let invalidate = |records: Option<&ProbeRecords>| {
-            if let Some(record) = records {
+        let mut record = records.as_ref();
+        let marker = match check {
+            ArtifactCheck::TrustRecord => record.and_then(ProbeRecords::try_skipping),
+            _ => None,
+        };
+        let available = if marker.is_some() {
+            tracing::debug!("isolated model probe skipped: this environment already passed it");
+            timed("gpu check", self.steps.gpu_available)
+                .map_err(degrade_with_warn("gpu check", DegradedReason::ProbeFailed))
+        } else {
+            record = record.filter(|record| !record.no_skip());
+            tracing::debug!("starting the isolated model probe");
+            timed("isolated probe", || (self.steps.probe)(&artifacts.root)).map_err(
+                degrade_with_warn("model probe", DegradedReason::ProbeFailed),
+            )
+        };
+        let invalidate = || {
+            if let Some(record) = record {
                 record.clear();
             }
             if let Some(record) = &artifacts.trusted_record {
                 record.clear();
             }
         };
-
-        if check == ArtifactCheck::TrustRecord
-            && let Some(record) = records
-            && let Some(marker) = record.try_skipping()
-        {
-            tracing::debug!("isolated model probe skipped: this environment already passed it");
-            let gpu = timed("gpu check", self.steps.gpu_available)
-                .map_err(degrade_with_warn("gpu check", DegradedReason::ProbeFailed));
-            let loaded = self
-                .steps
-                .load_if_available(&artifacts.root, gpu)
-                .and_then(|model| {
-                    timed("self-check embedding", || self_check(model.as_ref())).map_err(
-                        degrade_with_warn("model self-check", DegradedReason::ProbeFailed),
-                    )?;
-                    Ok(model)
-                });
-            marker.finish();
-            return loaded.inspect_err(|_| invalidate(Some(record)));
-        }
-
-        let writable_record = records.filter(|record| !record.no_skip());
-        tracing::debug!("starting the isolated model probe");
-        let probe = timed("isolated probe", || (self.steps.probe)(&artifacts.root)).map_err(
-            degrade_with_warn("model probe", DegradedReason::ProbeFailed),
-        );
-        let model = self
-            .steps
-            .load_if_available(&artifacts.root, probe)
-            .inspect_err(|_| invalidate(writable_record))?;
-        if let Some(record) = writable_record {
-            match timed("self-check embedding", || self_check(model.as_ref())) {
-                Ok(()) => record.record_success(),
-                Err(error) => {
+        let loaded = available.and_then(|available| {
+            if !available {
+                return Err(DegradedReason::BackendUnavailable);
+            }
+            let model = timed("model load", || (self.steps.load)(&artifacts.root))
+                .map_err(degrade_with_warn("model load", DegradedReason::ProbeFailed))?;
+            if let Some(record) = record {
+                let checked = timed("self-check embedding", || self_check(model.as_ref()));
+                if marker.is_some() {
+                    checked.map_err(degrade_with_warn(
+                        "model self-check",
+                        DegradedReason::ProbeFailed,
+                    ))?;
+                } else if let Err(error) = checked {
                     tracing::warn!(%error, "parent model self-check failed");
-                    invalidate(Some(record));
+                    invalidate();
+                } else {
+                    record.record_success();
                 }
             }
+            Ok(model)
+        });
+        if let Some(marker) = marker {
+            marker.finish();
         }
-        Ok(model)
+        loaded.inspect_err(|_| invalidate())
     }
 
     pub(crate) fn artifacts_ready(&self) -> bool {
@@ -416,20 +418,6 @@ pub(crate) const HOST: ModelHost<'static> = ModelHost {
     steps: &HOST_STEPS,
 };
 
-impl LoadSteps<'_> {
-    fn load_if_available(
-        &self,
-        root: &Path,
-        available: Result<bool, DegradedReason>,
-    ) -> Result<Arc<dyn Embed>, DegradedReason> {
-        if !available? {
-            return Err(DegradedReason::BackendUnavailable);
-        }
-        timed("model load", || (self.load)(root))
-            .map_err(degrade_with_warn("model load", DegradedReason::ProbeFailed))
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum ModelDownloadError {
     #[error("model download failed: {0}")]
@@ -440,28 +428,32 @@ pub enum ModelDownloadError {
     BackendUnavailable,
 }
 
-fn install_artifact(root: &Path, name: &str, expected: &str, reader: &mut impl Read) -> Result<()> {
+fn install_artifact(root: &Path, name: &str, expected: &str, mut reader: impl Read) -> Result<()> {
     let temp = root.join(format!(".{name}.{}.download", process::id()));
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&temp)?;
-    let result = (|| -> Result<()> {
-        io::copy(reader, &mut file)?;
+    let mut file = create_private_file(&temp)?;
+    publish_artifact(&temp, &root.join(name), expected, "download", || {
+        io::copy(&mut reader, &mut file)?;
         file.flush()?;
-        file.sync_all()?;
-        ensure!(hash_file(&temp)? == expected, "download checksum mismatch");
-        fs::rename(&temp, root.join(name))?;
+        file.sync_all()
+    })
+}
+
+fn publish_artifact(
+    temp: &Path,
+    destination: &Path,
+    expected: &str,
+    source: &str,
+    prepare: impl FnOnce() -> io::Result<()>,
+) -> Result<()> {
+    let result = (|| -> Result<()> {
+        prepare()?;
+        ensure!(hash_file(temp)? == expected, "{source} checksum mismatch");
+        fs::rename(temp, destination)?;
         Ok(())
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    result.inspect_err(|_| {
+        let _ = fs::remove_file(temp);
+    })
 }
 pub fn download_and_verify_model() -> Result<(), ModelDownloadError> {
     let root = cache_dir();

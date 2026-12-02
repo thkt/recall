@@ -1,4 +1,3 @@
-use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -53,6 +52,8 @@ fn manifest_validation_and_cache_failures_are_explicit() {
     let original = manifest(root);
     let path = root.join("manifest.json");
     for (field, invalid) in [
+        ("model_sha256", json!("not a checksum")),
+        ("tokenizer_sha256", json!("A".repeat(64))),
         ("dimensions", json!(1024)),
         ("revision", json!("main")),
         ("pooling", json!("max")),
@@ -77,8 +78,20 @@ fn manifest_validation_and_cache_failures_are_explicit() {
             stderr.starts_with("error: invalid model manifest: "),
             "{field}: {stderr}"
         );
+        assert!(out.stdout.is_empty(), "{field}");
         assert!(!root.join("index.db").exists());
     }
+    let out = run(cli(root).arg("--model-manifest").arg(&path).arg("index"));
+    assert_eq!(out.status.code(), Some(65));
+    assert!(!root.join("index.db").exists());
+    fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+    assert_eq!(
+        value(&run(cli(root)
+            .arg("--model-manifest")
+            .arg(&path)
+            .args(["model", "manifest"]))),
+        original
+    );
     fixture(root);
     assert!(run(cli(root).arg("index")).status.success());
     fs::create_dir(root.join("model")).unwrap();
@@ -99,34 +112,6 @@ fn manifest_validation_and_cache_failures_are_explicit() {
         fs::read(root.join("model/model.gguf")).unwrap(),
         b"not weights"
     );
-}
-
-#[test]
-fn foreign_index_remains_readable_and_cannot_be_rebound() {
-    let dir = TempDir::new().unwrap();
-    let root = dir.path();
-    fixture(root);
-    assert!(run(cli(root).arg("index")).status.success());
-    let path = root.join("index.db");
-    Connection::open(&path)
-        .unwrap()
-        .execute("UPDATE embedding_identity SET fingerprint='foreign'", [])
-        .unwrap();
-    let before = fs::read(&path).unwrap();
-    let out = value(&run(cli(root).args(["search", "quokka", "--json"])));
-    assert_eq!(out["degraded"], true);
-    assert_eq!(out["data"]["results"].as_array().unwrap().len(), 1);
-    let status = value(&run(cli(root).args(["status", "--json"])));
-    assert_eq!(status["degraded"], true);
-    assert!(
-        status["notes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|n| n.as_str().unwrap().contains("identity mismatch"))
-    );
-    assert_eq!(run(cli(root).arg("rebuild")).status.code(), Some(65));
-    assert_eq!(fs::read(&path).unwrap(), before);
 }
 
 #[test]

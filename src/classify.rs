@@ -125,7 +125,7 @@ pub(crate) fn reclassify_sessions(
     reclassify_sessions_observed(conn, all, dry_run, read_classification_origin, |_| {})
 }
 
-type ClassifyRow = (String, String, String, Option<String>, Option<String>);
+type ClassifyRow = (String, String, bool, ClassifyOutcome);
 
 fn read_classify_rows(conn: &Connection, all: bool, dry_run: bool) -> Result<Vec<ClassifyRow>> {
     let mut stmt = conn.prepare(
@@ -144,13 +144,26 @@ fn read_classify_rows(conn: &Connection, all: bool, dry_run: bool) -> Result<Vec
         }
     })?;
     let rows = stmt.query_map([all], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-            row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-            row.get::<_, Option<String>>(3)?,
-            row.get::<_, Option<String>>(4)?,
-        ))
+        let session_id = row.get(0)?;
+        let source = row.get::<_, Option<String>>(1)?.unwrap_or_default();
+        let path = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+        let labeled = row.get::<_, Option<String>>(3)?.is_some();
+        let first_turn = row.get::<_, Option<String>>(4)?.unwrap_or_default();
+        let outcome = ClassifyOutcome {
+            session_id,
+            session_type: classify_session(&first_turn, false),
+            excerpt: if dry_run {
+                ansi::strip_control_chars(&first_turn)
+                    .trim_start()
+                    .chars()
+                    .take(80)
+                    .map(|c| if c == '\n' { ' ' } else { c })
+                    .collect()
+            } else {
+                String::new()
+            },
+        };
+        Ok((source, path, labeled, outcome))
     })?;
 
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -170,47 +183,28 @@ fn reclassify_sessions_observed(
         let mut outcomes = Vec::new();
         let mut files = Vec::new();
         let mut unavailable = BTreeMap::<&str, usize>::new();
-        for (session_id, source, path, previous, first_turn) in rows {
+        for (source, path, already_labeled, mut outcome) in rows {
             let (before, file) = open_classification_file(&path);
-            let origin = match file {
-                Ok(file) => {
-                    let origin = read_origin(file, &path, &source, &session_id);
-                    if before != open_classification_file(&path).0 {
-                        observe(ClassifyPhase::Retry);
-                        continue 'attempt;
-                    }
-                    origin
-                }
-                Err(reason) => Err(reason),
-            };
+            let origin =
+                file.and_then(|file| read_origin(file, &path, &source, &outcome.session_id));
+            if before.readable && before != open_classification_file(&path).0 {
+                observe(ClassifyPhase::Retry);
+                continue 'attempt;
+            }
             if !dry_run {
                 files.push((path, before));
             }
-            let origin = match origin {
-                Ok(origin) => origin,
+            match origin {
+                Ok(true) => outcome.session_type = SessionType::Automated,
+                Ok(false) => {}
                 Err(reason) => {
                     *unavailable.entry(reason).or_default() += 1;
-                    if previous.is_some() {
+                    if already_labeled {
                         continue;
                     }
-                    false
                 }
-            };
-            let first_turn = first_turn.unwrap_or_default();
-            outcomes.push(ClassifyOutcome {
-                session_id,
-                session_type: classify_session(&first_turn, origin),
-                excerpt: if dry_run {
-                    ansi::strip_control_chars(&first_turn)
-                        .trim_start()
-                        .chars()
-                        .take(80)
-                        .map(|c| if c == '\n' { ' ' } else { c })
-                        .collect()
-                } else {
-                    String::new()
-                },
-            });
+            }
+            outcomes.push(outcome);
         }
         observe(ClassifyPhase::Prepared);
         if !dry_run {

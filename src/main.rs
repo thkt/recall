@@ -27,7 +27,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::model::{download_and_verify_model, handle_probe_if_needed};
+use crate::commands::try_load_embedder_cached_with;
+use crate::model::{ModelHost, download_and_verify_model, handle_probe_if_needed};
 use crate::runtime::init_subscriber;
 use anyhow::Result;
 use clap::error::ErrorKind as ClapErrorKind;
@@ -168,16 +169,25 @@ fn run(cli: Cli) -> Result<CommandOutput> {
         LOG_FILTER_DEFAULT
     };
     init_subscriber(default_filter);
+    dispatch(cli, &model::HOST, || {
+        download_and_verify_model().map_err(|e| download_error(&e))
+    })
+}
 
+fn dispatch(
+    cli: Cli,
+    host: &ModelHost<'_>,
+    download: impl FnOnce() -> Result<(), RecallError>,
+) -> Result<CommandOutput> {
     match cli.command {
         Some(Command::Index { embed_flags }) => {
-            commands::index::index_and_report(&cli.db_path, false, &embed_flags)
+            commands::index::index_and_report(&cli.db_path, false, &embed_flags, host)
         }
         Some(Command::Rebuild { embed_flags }) => {
-            commands::index::index_and_report(&cli.db_path, true, &embed_flags)
+            commands::index::index_and_report(&cli.db_path, true, &embed_flags, host)
         }
         Some(Command::Model(ModelCommand::Download)) => {
-            download_and_verify_model().map_err(|e| download_error(&e))?;
+            download()?;
             Ok(CommandOutput::ok(String::new(), serde_json::Value::Null))
         }
         Some(Command::Model(ModelCommand::Manifest)) => {
@@ -187,7 +197,11 @@ fn run(cli: Cli) -> Result<CommandOutput> {
                 data,
             ))
         }
-        Some(Command::Search(args)) => commands::search::run_search(args, &cli.db_path),
+        Some(Command::Search(args)) => {
+            commands::search::run_search_with(args, &cli.db_path, || {
+                try_load_embedder_cached_with(|| host.load_for_search())
+            })
+        }
         Some(Command::Show {
             session_id,
             chunk,
@@ -196,9 +210,11 @@ fn run(cli: Cli) -> Result<CommandOutput> {
         Some(Command::Classify { all, dry_run }) => {
             commands::classify::run_classify(all, dry_run, &cli.db_path)
         }
-        Some(Command::Status) => commands::status::run_status(cli.verbose, &cli.db_path),
+        Some(Command::Status) => {
+            commands::status::run_status_with(cli.verbose, &cli.db_path, || host.artifacts_ready())
+        }
         Some(Command::Doctor { fix }) => {
-            commands::doctor::run_doctor(cli.verbose, fix, &cli.db_path)
+            commands::doctor::run_doctor(cli.verbose, fix, &cli.db_path, host, download)
         }
         None => Err(RecallError::Usage(
             "A search query is required. Usage: recall search \"query\" or recall index".to_owned(),

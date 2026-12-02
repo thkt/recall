@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 #[cfg(test)]
@@ -43,8 +43,10 @@ impl Observer {
         self.counts.borrow_mut().insert(key, value);
     }
 
-    pub(crate) fn increment(&self, key: &'static str, amount: usize) {
-        *self.counts.borrow_mut().entry(key).or_default() += amount;
+    pub(crate) fn update_count(&self, key: &'static str, update: impl FnOnce(usize) -> usize) {
+        let mut counts = self.counts.borrow_mut();
+        let value = counts.entry(key).or_default();
+        *value = update(*value);
     }
 
     pub(crate) fn add_seconds(&self, key: &'static str, seconds: f64) {
@@ -61,8 +63,8 @@ impl Observer {
             observer: self,
             name,
             start: Instant::now(),
-            last: RefCell::new(Instant::now()),
-            finished: false,
+            last: Cell::new(Instant::now()),
+            state: "unfinished; only earlier commit notifications confirm saves",
         }
     }
 
@@ -75,19 +77,27 @@ impl Observer {
         self.count("chunks_stale", 0);
         self.count("chunks_save_failed", 0);
         self.count("chunks_unattempted", pending);
-        self.count("chunks_remaining_snapshot", pending);
         self.embedding_progress();
+    }
+
+    fn observed_counts(&self) -> serde_json::Value {
+        let counts = self.counts.borrow();
+        let mut observed = serde_json::json!(*counts);
+        if let Some(total) = counts.get("chunks_pending_snapshot") {
+            observed["chunks_remaining_snapshot"] = (total - counts["chunks_saved"]).into();
+        }
+        observed
     }
 
     pub(crate) fn embedding_progress(&self) {
         self.emit(&format!(
             "index: embedding counts: {}",
-            serde_json::json!(*self.counts.borrow())
+            self.observed_counts()
         ));
     }
 
     pub(crate) fn snapshot(&self) -> serde_json::Value {
-        serde_json::json!({ "seconds": *self.seconds.borrow(), "counts": *self.counts.borrow() })
+        serde_json::json!({ "seconds": *self.seconds.borrow(), "counts": self.observed_counts() })
     }
 }
 
@@ -95,16 +105,16 @@ pub(crate) struct Stage<'a> {
     observer: &'a Observer,
     name: &'static str,
     start: Instant,
-    last: RefCell<Instant>,
-    finished: bool,
+    last: Cell<Instant>,
+    state: &'static str,
 }
 
 impl Stage<'_> {
     pub(crate) fn progress(&self, processed: usize, total: usize) {
-        if processed != total && self.last.borrow().elapsed() < Duration::from_secs(1) {
+        if processed != total && self.last.get().elapsed() < Duration::from_secs(1) {
             return;
         }
-        *self.last.borrow_mut() = Instant::now();
+        self.last.set(Instant::now());
         self.observer.emit(&format!(
             "index: {}: processed={processed}/{total} unprocessed={} committed=0",
             self.name,
@@ -113,21 +123,18 @@ impl Stage<'_> {
     }
 
     pub(crate) fn finish(mut self, state: &'static str) {
-        let seconds = self.start.elapsed().as_secs_f64();
-        self.observer.add_seconds(self.name, seconds);
-        self.finished = true;
-        self.observer
-            .emit(&format!("index: {}: {state} ({seconds:.6}s)", self.name));
+        self.state = state;
     }
 }
 
 impl Drop for Stage<'_> {
     fn drop(&mut self) {
-        if !self.finished {
-            let seconds = self.start.elapsed().as_secs_f64();
-            self.observer.add_seconds(self.name, seconds);
-            self.observer.emit(&format!("index: {}: unfinished; only earlier commit notifications confirm saves ({seconds:.6}s)", self.name));
-        }
+        let seconds = self.start.elapsed().as_secs_f64();
+        self.observer.add_seconds(self.name, seconds);
+        self.observer.emit(&format!(
+            "index: {}: {} ({seconds:.6}s)",
+            self.name, self.state
+        ));
     }
 }
 

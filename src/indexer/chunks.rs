@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::result::Result as StdResult;
 
 use anyhow::Result;
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, Row, Transaction, TransactionBehavior};
 use tracing::{debug, info};
 
 use super::ReuseStats;
@@ -18,8 +18,13 @@ use std::time::Instant;
 pub(crate) struct ChunkStats {
     pub chunks_created: usize,
     pub message_batches: usize,
-    pub message_scans: usize,
     pub messages_read: usize,
+}
+
+impl ChunkStats {
+    pub(super) fn message_scans(&self) -> usize {
+        usize::from(self.message_batches > 0)
+    }
 }
 
 const CHUNK_BATCH_SESSIONS: usize = 64;
@@ -57,34 +62,19 @@ pub(super) fn index_chunks_observed(
     observer.count("sessions_chunked_committed", 0);
     observer.count("chunks_created_committed", 0);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let pending: bool = tx.query_row(
-        concat!(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE ",
-            chunks_pending!(),
-            ")"
-        ),
-        [],
-        |row| row.get(0),
-    )?;
-    if !pending {
-        observer.count("sessions_chunk_pending", 0);
-        observer.count("sessions_chunk_remaining", 0);
-        observer.count("sessions_chunked_empty", 0);
-        stage.finish("no pending sessions");
-        return Ok(ChunkStats::default());
-    }
-
     let sessions = stage_pending_sessions(&tx)?;
     let total = sessions.len();
     observer.count("sessions_chunk_pending", total);
     observer.count("sessions_chunk_remaining", total);
+    if sessions.is_empty() {
+        observer.count("sessions_chunked_empty", 0);
+        stage.finish("no pending sessions");
+        return Ok(ChunkStats::default());
+    }
     let mut empty = 0;
     info!(count = total, "Chunking sessions");
 
-    let mut stats = ChunkStats {
-        message_scans: 1,
-        ..ChunkStats::default()
-    };
+    let mut stats = ChunkStats::default();
     let mut remaining = sessions.as_slice();
     while !remaining.is_empty() {
         let (batch, rest) = split_batch(remaining, CHUNK_BATCH_SESSIONS, |session| session.2);
@@ -116,7 +106,7 @@ pub(super) fn index_chunks_observed(
     debug!(
         sessions = total,
         batches = stats.message_batches,
-        scans = stats.message_scans,
+        scans = stats.message_scans(),
         messages = stats.messages_read,
         "Chunking complete"
     );
@@ -124,6 +114,12 @@ pub(super) fn index_chunks_observed(
 }
 
 fn stage_pending_sessions(tx: &Transaction) -> Result<Vec<PendingChunkSession>> {
+    if !tx
+        .prepare(concat!("SELECT 1 FROM sessions WHERE ", chunks_pending!()))?
+        .exists([])?
+    {
+        return Ok(Vec::new());
+    }
     tx.execute_batch(CREATE_CHUNK_MESSAGE_ROWS)?;
     tx.execute(STAGE_CHUNK_MESSAGES, [])?;
     let mut stmt = tx.prepare(concat!(
@@ -133,8 +129,23 @@ fn stage_pending_sessions(tx: &Transaction) -> Result<Vec<PendingChunkSession>> 
         chunks_pending!(),
         " GROUP BY s.session_id ORDER BY s.session_id"
     ))?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let rows = stmt.query_map([], |r| r.try_into())?;
     Ok(rows.collect::<StdResult<_, _>>()?)
+}
+
+pub(super) fn read_chunk_message(
+    row: &Row<'_>,
+    start: usize,
+    unknown_role: impl FnOnce(&str),
+) -> rusqlite::Result<Option<(i64, Message)>> {
+    let rowid = row.get(start)?;
+    let role_str: String = row.get(start + 1)?;
+    let text = row.get(start + 2)?;
+    let Some(role) = Role::from_db(&role_str) else {
+        unknown_role(&role_str);
+        return Ok(None);
+    };
+    Ok(Some((rowid, Message { role, text })))
 }
 
 fn read_chunk_batch(
@@ -143,23 +154,14 @@ fn read_chunk_batch(
     stats: &mut ChunkStats,
 ) -> Result<HashMap<String, Vec<(i64, Message)>>> {
     let mut messages: HashMap<String, Vec<(i64, Message)>> = HashMap::new();
-    {
-        let mut stmt = tx.prepare_cached(READ_CHUNK_BATCH)?;
-        let mut rows = stmt.query(rusqlite::params![batch[0].0, batch[batch.len() - 1].0])?;
-        while let Some(row) = rows.next()? {
-            let session_id: String = row.get(0)?;
-            let rowid = row.get(1)?;
-            let role_str: String = row.get(2)?;
-            let text = row.get(3)?;
-            stats.messages_read += 1;
-            let Some(role) = Role::from_db(&role_str) else {
-                debug!(role = %role_str, session_id, "unknown role");
-                continue;
-            };
-            messages
-                .entry(session_id)
-                .or_default()
-                .push((rowid, Message { role, text }));
+    let mut stmt = tx.prepare_cached(READ_CHUNK_BATCH)?;
+    let mut rows = stmt.query(rusqlite::params![batch[0].0, batch[batch.len() - 1].0])?;
+    while let Some(row) = rows.next()? {
+        let session_id: String = row.get(0)?;
+        let message = read_chunk_message(row, 1, |role| debug!(%role, session_id, "unknown role"))?;
+        stats.messages_read += 1;
+        if let Some(message) = message {
+            messages.entry(session_id).or_default().push(message);
         }
     }
     Ok(messages)

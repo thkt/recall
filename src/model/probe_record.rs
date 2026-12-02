@@ -1,6 +1,5 @@
-use super::record::{
-    host_state_dir, next_nonce, owner_only_new_file, record_key, write_atomically,
-};
+use super::record::{host_state_dir, next_nonce, record_key, write_atomically};
+use crate::runtime::create_private_file;
 use std::{
     env,
     ffi::{CStr, OsString},
@@ -224,7 +223,7 @@ impl ProbeRecords {
         fs::create_dir_all(&self.dir)?;
         let id = format!("{}.{}", process::id(), next_nonce());
         let staging = self.dir.join(format!(".{}.{id}.starting", self.key));
-        let file = owner_only_new_file().open(&staging)?;
+        let file = create_private_file(&staging)?;
         let path = self.path(&format!("{id}.running"));
         match file.lock().and_then(|()| fs::rename(&staging, &path)) {
             Ok(()) => Ok(RunningMarker { path, _lock: file }),

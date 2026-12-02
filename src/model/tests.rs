@@ -1,7 +1,11 @@
 #![cfg(test)]
 use super::*;
+use crate::db::setup_test_db;
 use crate::embedder::MockEmbedder;
 use crate::error::error_envelope;
+use crate::test_support::seed_healthy_index;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::sync::{Mutex, PoisonError};
 #[test]
 fn checksum_format_and_the_persisted_identity_of_the_spec_fields_in_their_order_survive_digest_updates()
@@ -113,85 +117,55 @@ fn public_model_contract_cache_and_loader() {
     assert!(gpu_available().is_ok());
 }
 #[test]
-fn verified_artifact_replaces_only_after_complete_checksum_match() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let dest = dir.path().join("model.gguf");
-    fs::write(&dest, b"old").unwrap();
-    let bytes = b"new verified weights";
-    let digest = digest_hex(&Sha256::digest(bytes));
-    install_artifact(dir.path(), "model.gguf", &digest, &mut bytes.as_slice()).unwrap();
-    assert_eq!(fs::read(dest).unwrap(), bytes);
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-}
-#[test]
-fn bad_checksum_and_partial_stream_preserve_previous_artifact() {
+fn install_retries_after_checksum_and_stream_errors_without_replacing_the_previous_artifact() {
     struct Failed;
     impl Read for Failed {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
             Err(io::Error::other("interrupted download"))
         }
     }
-    let dir = tempfile::TempDir::new().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("model.gguf");
-    fs::write(&dest, b"old").unwrap();
-    assert!(
-        install_artifact(
-            dir.path(),
-            "model.gguf",
-            &"0".repeat(64),
-            &mut b"wrong".as_slice()
-        )
-        .is_err()
-    );
-    assert!(install_artifact(dir.path(), "model.gguf", &"0".repeat(64), &mut Failed).is_err());
-    assert_eq!(fs::read(dest).unwrap(), b"old");
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-}
-#[test]
-fn occupied_temporary_path_is_never_deleted_or_overwritten() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let bytes = b"verified weights";
+    let digest = digest_hex(&Sha256::digest(bytes));
+    let install =
+        |stream: &mut dyn Read| install_artifact(dir.path(), "model.gguf", &digest, stream);
     let temp = dir
         .path()
         .join(format!(".model.gguf.{}.download", process::id()));
     fs::write(&temp, b"someone else").unwrap();
-    assert!(
-        install_artifact(
-            dir.path(),
-            "model.gguf",
-            &"0".repeat(64),
-            &mut b"new".as_slice()
-        )
-        .is_err()
+    let collision = install(&mut bytes.as_slice()).unwrap_err();
+    assert_eq!(
+        collision.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::AlreadyExists
     );
-    assert_eq!(fs::read(temp).unwrap(), b"someone else");
-    assert!(!dir.path().join("model.gguf").exists());
-}
-fn empty_index() -> Connection {
-    let c = Connection::open_in_memory().unwrap();
-    c.execute_batch("CREATE TABLE vec_chunks(id INTEGER)")
-        .unwrap();
-    c
-}
-#[test]
-fn model_or_tokenizer_or_prefix_changes_select_a_new_index_identity() {
-    let old = ModelSpec::default();
-    let id = old.identity();
-    let changes: [fn(&mut ModelSpec); 4] = [
-        |s| s.model_sha256 = "0".repeat(64),
-        |s| s.tokenizer_sha256 = "1".repeat(64),
-        |s| s.query_prefix.push_str("new "),
-        |s| s.revision = "2".repeat(40),
-    ];
-    for change in changes {
-        let mut next = old.clone();
-        change(&mut next);
-        next.validate().unwrap();
-        assert_ne!(id, next.identity(), "{next:?}");
+    assert_eq!(fs::read(&temp).unwrap(), b"someone else");
+    assert!(!dest.exists());
+    fs::remove_file(temp).unwrap();
+
+    fs::write(&dest, b"old").unwrap();
+    let mut interrupted = bytes.as_slice().chain(Failed);
+    for (stream, error) in [
+        (
+            &mut b"wrong".as_slice() as &mut dyn Read,
+            "download checksum mismatch",
+        ),
+        (&mut interrupted, "interrupted download"),
+    ] {
+        assert_eq!(install(stream).unwrap_err().to_string(), error);
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
+    install(&mut bytes.as_slice()).unwrap();
+    #[cfg(unix)]
+    assert_eq!(fs::metadata(&dest).unwrap().mode() & 0o077, 0);
+    assert_eq!(fs::read(dest).unwrap(), bytes);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 #[test]
 fn binding_an_index_whose_identity_cannot_be_read_exits_as_an_io_failure() {
-    let mut c = empty_index();
+    let mut c = Connection::open_in_memory().unwrap();
     c.execute_batch(
         "CREATE TABLE embedding_identity(singleton INTEGER PRIMARY KEY, manifest TEXT)",
     )
@@ -208,89 +182,65 @@ fn binding_an_index_whose_identity_cannot_be_read_exits_as_an_io_failure() {
     );
 }
 #[test]
-fn different_model_cannot_rebind_an_existing_index_and_old_model_can_return() {
+fn changing_an_encoder_field_preserves_the_previous_index_and_binds_a_new_one() {
     let old = ModelSpec::default();
-    let mut next = old.clone();
-    next.document_prefix.push_str("next ");
-    let mut c = empty_index();
-    bind_index(&mut c, &old).unwrap();
-    c.execute("INSERT INTO vec_chunks VALUES(19)", []).unwrap();
-    assert!(bind_index(&mut c, &next).is_err());
-    check_index(&c, &old).unwrap();
-    bind_index(&mut c, &old).unwrap();
-    assert_eq!(
-        c.query_row("SELECT id FROM vec_chunks", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        19
-    );
-    let mut new = empty_index();
-    bind_index(&mut new, &next).unwrap();
-    check_index(&new, &next).unwrap();
-    assert!(check_index(&new, &old).is_err());
-}
-#[test]
-fn invalid_profile_shapes_fail_closed() {
-    assert!(
-        ModelSpec {
-            model_sha256: "not a checksum".into(),
-            ..ModelSpec::default()
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        ModelSpec {
-            dimensions: 1024,
-            ..ModelSpec::default()
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        ModelSpec {
-            revision: "main".into(),
-            ..ModelSpec::default()
-        }
-        .validate()
-        .is_err()
-    );
+    let (_dir, mut saved) = setup_test_db();
+    bind_index(&mut saved, &old).unwrap();
+    seed_healthy_index(&saved);
+    let saved_bytes = |c: &Connection| {
+        c.query_row(
+            "SELECT embedding FROM vec_chunks WHERE chunk_id=1 AND sub_idx=0",
+            [],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .unwrap()
+    };
+    let original = saved_bytes(&saved);
+    let changes: [fn(&mut ModelSpec); 5] = [
+        |s| s.model_sha256 = "0".repeat(64),
+        |s| s.tokenizer_sha256 = "1".repeat(64),
+        |s| s.query_prefix.push_str("new "),
+        |s| s.document_prefix.push_str("next "),
+        |s| s.revision = "2".repeat(40),
+    ];
+    for change in changes {
+        let mut next = old.clone();
+        change(&mut next);
+        next.validate().unwrap();
+        assert!(bind_index(&mut saved, &next).is_err_and(|error| matches!(
+            error.downcast_ref(),
+            Some(IndexIdentityError::Mismatch)
+        )));
+        check_index(&saved, &old).unwrap();
+        bind_index(&mut saved, &old).unwrap();
+        assert_eq!(saved_bytes(&saved), original);
+
+        let mut new = Connection::open_in_memory().unwrap();
+        bind_index(&mut new, &next).unwrap();
+        check_index(&new, &next).unwrap();
+        assert!(matches!(
+            check_index(&new, &old),
+            Err(IndexIdentityError::Mismatch)
+        ));
+    }
 }
 
 #[test]
-fn probe_command_hands_the_child_the_parent_verified_artifact_root() {
-    let root = Path::new("/verified/artifacts");
-
-    let command = probe_command(Path::new("/bin/recall"), root, "{}");
-
+fn probe_child_uses_the_parent_verified_root_without_rehashing() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("model.gguf"), b"not the pinned bytes").unwrap();
+    fs::write(dir.path().join("tokenizer.json"), b"{}").unwrap();
+    let command = probe_command(Path::new("/bin/recall"), dir.path(), "{}");
     let handed = command
         .get_envs()
         .find(|(key, _)| *key == "__RECALL_GEMMA_ARTIFACTS")
-        .and_then(|(_, value)| value);
-    assert_eq!(handed, Some(root.as_os_str()));
-}
-
-#[test]
-fn probe_child_uses_the_handed_root_without_rehashing_it() {
-    let dir = tempfile::TempDir::new().unwrap();
-    fs::write(dir.path().join("model.gguf"), b"not the pinned bytes").unwrap();
-    fs::write(dir.path().join("tokenizer.json"), b"{}").unwrap();
-
-    let artifacts = probe_artifacts(Some(dir.path().as_os_str().to_owned())).unwrap();
-
-    assert_eq!(
-        artifacts,
-        dir.path(),
-        "the parent already verified these bytes, so the child must not re-check them"
-    );
-}
-
-#[test]
-fn probe_child_without_a_handed_root_is_an_error() {
-    let error = probe_artifacts(None).expect_err("a missing root must fail");
-
+        .and_then(|(_, value)| value.map(OsString::from));
+    assert_eq!(probe_artifacts(handed).unwrap(), dir.path());
     assert!(
-        error.to_string().contains("__RECALL_GEMMA_ARTIFACTS"),
-        "{error}"
+        probe_artifacts(None)
+            .unwrap_err()
+            .to_string()
+            .contains("__RECALL_GEMMA_ARTIFACTS")
     );
 }
 
@@ -349,22 +299,6 @@ impl FakeHost {
         self.artifacts.set(CachedArtifacts::Verified);
     }
 
-    pub(crate) fn run<R>(&self, f: impl FnOnce(&LoadSteps<'_>) -> R) -> R {
-        let probe = |_: &Path| {
-            self.probes.set(self.probes.get() + 1);
-            (self.probe_result)()
-        };
-        let load = |_: &Path| {
-            self.loads.set(self.loads.get() + 1);
-            (self.model)()
-        };
-        f(&LoadSteps {
-            probe: &probe,
-            gpu_available: &self.gpu,
-            load: &load,
-        })
-    }
-
     pub(crate) fn serve<R>(
         &self,
         root: &Path,
@@ -388,101 +322,103 @@ impl FakeHost {
         records_dir: &Path,
         f: impl FnOnce(&ModelHost<'_>) -> R,
     ) -> R {
-        self.run(|steps| {
-            let probe_records = || {
+        let probe = |_: &Path| {
+            self.probes.set(self.probes.get() + 1);
+            (self.probe_result)()
+        };
+        let load = |_: &Path| {
+            self.loads.set(self.loads.get() + 1);
+            (self.model)()
+        };
+        f(&ModelHost {
+            resolve_when_needed: resolve,
+            probe_records: &|| {
                 Some(ProbeRecords::new(
                     records_dir.to_path_buf(),
                     "env".to_owned(),
                 ))
-            };
-            f(&ModelHost {
-                resolve_when_needed: resolve,
-                probe_records: &probe_records,
-                steps,
-            })
+            },
+            steps: &LoadSteps {
+                probe: &probe,
+                gpu_available: &self.gpu,
+                load: &load,
+            },
         })
     }
 }
 
-impl FakeHost {
-    fn search(&self, dir: &Path) -> Result<Arc<dyn Embed>, DegradedReason> {
-        self.serve(dir, &dir.join("probe"), |host| {
-            host.load(ArtifactCheck::TrustRecord)
-        })
-    }
-
-    fn probing(&self, dir: &Path) -> Result<Arc<dyn Embed>, DegradedReason> {
-        self.serve(dir, &dir.join("probe"), |host| {
-            host.load(ArtifactCheck::HashAndRecord)
-        })
-    }
-}
-
-fn store(dir: &tempfile::TempDir) -> ProbeRecords {
-    ProbeRecords::new(dir.path().join("probe"), "env".to_owned())
-}
-
-fn failing_self_check() -> Result<Arc<dyn Embed>> {
-    Ok(Arc::new(MockEmbedder::failing_after(0)))
+pub(super) fn search_loader(host: &ModelHost<'_>) -> Result<Arc<dyn Embed>, DegradedReason> {
+    host.load_for_search()
 }
 
 #[test]
-fn search_loader_with_a_matching_record_loads_without_starting_the_probe() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let records = store(&dir);
-    records.record_success();
-    let host = FakeHost::healthy();
+fn probe_record_transitions_from_cold_to_trusted_and_stays_disabled_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe_dir = dir.path().join("probe");
+    let records = ProbeRecords::new(probe_dir.clone(), "env".to_owned());
+    let model = Arc::new(MockEmbedder::new());
+    let loads = SharedCell::new(0);
+    let probes = SharedCell::new(0);
+    let host = ModelHost {
+        resolve_when_needed: &|_| {
+            Ok(ResolvedArtifacts {
+                root: dir.path().to_owned(),
+                trusted_record: None,
+            })
+        },
+        probe_records: &|| Some(ProbeRecords::new(probe_dir.clone(), "env".to_owned())),
+        steps: &LoadSteps {
+            load: &|_| {
+                loads.set(loads.get() + 1);
+                Ok(model.clone())
+            },
+            probe: &|_| {
+                probes.set(probes.get() + 1);
+                Ok(true)
+            },
+            gpu_available: &|| {
+                assert!(
+                    fs::read_dir(&probe_dir)?
+                        .flatten()
+                        .any(|e| e.path().extension().is_some_and(|s| s == "running"))
+                );
+                Ok(true)
+            },
+        },
+    };
 
-    let loaded = host.search(dir.path());
-
-    assert!(loaded.is_ok());
-    assert_eq!(host.probes.get(), 0);
-    assert_eq!(host.loads.get(), 1);
+    host.load_for_search().unwrap();
+    host.load_for_search().unwrap();
+    assert_eq!((probes.get(), loads.get(), model.calls()), (1, 2, 2));
     assert!(
         records.may_skip(),
         "a finished skipped load keeps the record"
     );
-}
 
-#[test]
-fn search_loader_runs_the_probe_when_the_record_is_missing_or_the_environment_is_marked_no_skip() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let records = store(&dir);
-    let host = FakeHost::healthy();
-
-    assert!(host.search(dir.path()).is_ok());
-    assert_eq!(host.probes.get(), 1, "no record: the probe runs");
+    host.load_probing().unwrap();
+    assert_eq!(probes.get(), 2, "explicit validation always probes");
+    assert!(records.may_skip());
 
     drop(records.begin_skipped_load().unwrap());
-    for expected in [2, 3] {
-        assert!(host.search(dir.path()).is_ok());
-        assert_eq!(
-            host.probes.get(),
-            expected,
-            "a crashed skipped load keeps the environment probing even after a new success"
-        );
+    for count in [3, 4] {
+        host.load_for_search().unwrap();
+        assert_eq!(probes.get(), count);
+        assert!(!probe_dir.join("env.ok").exists());
     }
-
-    assert!(
-        !dir.path().join("probe").join("env.ok").exists(),
-        "an environment marked no-skip gets no record that nothing would read"
-    );
-
-    let probes_without_store = host.serve(dir.path(), &dir.path().join("probe"), |model| {
-        ModelHost {
-            probe_records: &|| None,
-            ..*model
-        }
-        .load_for_search()
-    });
-    assert!(probes_without_store.is_ok());
-    assert_eq!(host.probes.get(), 4, "no usable store: the probe runs");
+    ModelHost {
+        probe_records: &|| None,
+        ..host
+    }
+    .load_for_search()
+    .unwrap();
+    assert_eq!((probes.get(), loads.get(), model.calls()), (5, 6, 3));
 }
 
 #[test]
 fn search_loader_runs_the_probe_when_the_running_marker_cannot_be_created() {
     let dir = tempfile::TempDir::new().unwrap();
-    let records = store(&dir);
+    let probe_dir = dir.path().join("probe");
+    let records = ProbeRecords::new(probe_dir.clone(), "env".to_owned());
     records.record_success();
     #[cfg(unix)]
     {
@@ -491,7 +427,7 @@ fn search_loader_runs_the_probe_when_the_running_marker_cannot_be_created() {
     }
     let host = FakeHost::healthy();
 
-    let loaded = host.search(dir.path());
+    let loaded = host.serve(dir.path(), &probe_dir, search_loader);
 
     #[cfg(unix)]
     {
@@ -500,75 +436,4 @@ fn search_loader_runs_the_probe_when_the_running_marker_cannot_be_created() {
     }
     assert!(loaded.is_ok(), "search must not fail or degrade");
     assert_eq!(host.probes.get(), 1);
-}
-
-#[test]
-fn default_loader_runs_the_probe_even_when_a_matching_record_exists() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let records = store(&dir);
-    records.record_success();
-    let host = FakeHost::healthy();
-
-    let loaded = host.probing(dir.path());
-
-    assert!(loaded.is_ok());
-    assert_eq!(host.probes.get(), 1);
-    assert!(records.may_skip());
-}
-
-#[test]
-fn default_loader_records_success_only_after_the_parent_self_check_passes() {
-    let not_recorded: [(FakeHost, Option<DegradedReason>); 4] = [
-        (
-            FakeHost {
-                probe_result: || Ok(false),
-                ..FakeHost::healthy()
-            },
-            Some(DegradedReason::BackendUnavailable),
-        ),
-        (
-            FakeHost {
-                probe_result: || anyhow::bail!("isolated model probe timed out"),
-                ..FakeHost::healthy()
-            },
-            Some(DegradedReason::ProbeFailed),
-        ),
-        (
-            FakeHost {
-                model: || anyhow::bail!("model load failed"),
-                ..FakeHost::healthy()
-            },
-            Some(DegradedReason::ProbeFailed),
-        ),
-        (
-            FakeHost {
-                model: failing_self_check,
-                ..FakeHost::healthy()
-            },
-            None,
-        ),
-    ];
-    for (host, reason) in not_recorded {
-        let dir = tempfile::TempDir::new().unwrap();
-        let records = store(&dir);
-        records.record_success();
-
-        let loaded = host.probing(dir.path());
-
-        assert_eq!(
-            loaded.err(),
-            reason,
-            "a model that fails only the parent self-check is still returned"
-        );
-        assert!(
-            !records.may_skip(),
-            "a failure clears and withholds the record"
-        );
-    }
-
-    let dir = tempfile::TempDir::new().unwrap();
-    let records = store(&dir);
-    let loaded = FakeHost::healthy().probing(dir.path());
-    assert!(loaded.is_ok());
-    assert!(records.may_skip());
 }

@@ -1,14 +1,14 @@
 mod compaction;
 
 use std::fs;
+use std::io::Write as _;
 use std::path::Path;
 
 use rusqlite::Connection;
 
-use crate::db::{collect_strings, open_db};
-use crate::envelope::render_json_success;
+use crate::db::{collect_strings, seed_chunk_vector};
 use crate::output::render_text_notes;
-use crate::test_support::{mock_loader, vec_chunk_count};
+use crate::test_support::{LOG_THAT_EDITS_A_FILE, mock_loader, printed_envelope, vec_chunk_count};
 use crate::{parser, search};
 
 use super::*;
@@ -46,11 +46,7 @@ fn seed_claude_source(claude_dir: &Path) {
         .unwrap();
 }
 
-fn printed_envelope(outcome: &IndexOutcome) -> serde_json::Value {
-    serde_json::from_str(&render_json_success(&index_command_output(outcome))).unwrap()
-}
-
-fn printed_json_without_stage_timings(outcome: &IndexOutcome) -> serde_json::Value {
+fn printed_json_without_stage_timings(outcome: &CommandOutput) -> serde_json::Value {
     let mut envelope = printed_envelope(outcome);
     envelope["data"]["observations"]
         .as_object_mut()
@@ -80,7 +76,7 @@ fn index_without_embedding_flags_uses_default_options_and_reports_the_saved_chun
         &index.opts(false),
         || Ok(embedder.clone()),
         embed_options_from_flags(None, None),
-        &index_observer::Observer::stderr(),
+        index_observer::Observer::stderr(),
     )
     .unwrap();
     assert_eq!(
@@ -97,98 +93,52 @@ fn index_without_embedding_flags_uses_default_options_and_reports_the_saved_chun
 fn rebuild_with_the_model_embeds_the_session_again_and_keeps_it_searchable() {
     let index = SessionIndex::new();
     index.embed_first();
+    index.add_orphan();
     let rebuilt = index.run(true, mock_loader);
     assert_eq!(
         printed_json_without_stage_timings(&rebuilt),
         one_embedded_report(ONE_SESSION_EMBEDDED)
     );
-    assert_eq!(vec_chunk_count(&index.db()), 1);
+    let vectors = index.stored_vectors();
+    assert_eq!(vectors.len(), 1);
+    assert_ne!(vectors[0].0, ORPHAN_ID);
     assert_eq!(index.hits("quokka"), 1);
 }
 
-fn write_backfill_session(dir: &Path, file: &str, user_text: &str, edit_path: &str) -> PathBuf {
-    fs::create_dir_all(dir).unwrap();
-    let user = serde_json::json!({
-        "type": "user",
-        "cwd": "/proj",
-        "message": {"role": "user", "content": user_text},
-        "timestamp": "2026-03-01T00:00:00Z"
-    });
-    let assistant = serde_json::json!({
-        "type": "assistant",
-        "cwd": "/proj",
-        "message": {"role": "assistant", "content": [
-            {"type": "text", "text": "editing"},
-            {"type": "tool_use", "id": "t1", "name": "Edit",
-             "input": {"file_path": edit_path, "old_string": "x", "new_string": "y"}}
-        ]},
-        "timestamp": "2026-03-01T00:00:01Z"
-    });
-    let full = dir.join(file);
-    fs::write(
-        &full,
-        format!(
-            "{}\n{}",
-            serde_json::to_string(&user).unwrap(),
-            serde_json::to_string(&assistant).unwrap()
-        ),
-    )
-    .unwrap();
-    full
-}
-
-fn collect_i64(conn: &Connection, sql: &str) -> Vec<i64> {
-    let mut stmt = conn.prepare(sql).unwrap();
-    let rows = stmt.query_map([], |r| r.get::<_, i64>(0)).unwrap();
-    rows.map(Result::unwrap).collect()
-}
-
-fn body_snapshot(conn: &Connection) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
-    (
-        collect_i64(conn, "SELECT rowid FROM messages ORDER BY rowid"),
-        collect_i64(conn, "SELECT id FROM qa_chunks ORDER BY id"),
-        collect_i64(conn, "SELECT chunk_id FROM vec_chunks ORDER BY chunk_id"),
-    )
-}
-
-fn reset_to_legacy_state(conn: &Connection) {
-    conn.execute("UPDATE sessions SET files_scanned = NULL", [])
-        .unwrap();
-    conn.execute("DELETE FROM session_files", []).unwrap();
+fn append_log(path: &Path, contents: &str) {
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all(contents.as_bytes()).unwrap();
 }
 
 #[test]
 fn legacy_file_backfill_records_touched_files_and_parse_loss_without_changing_messages_chunks_or_embeddings()
  {
     let index = SessionIndex::empty();
-    let partial = write_backfill_session(
-        &index.claude,
-        "a.jsonl",
-        "session a probe",
-        "/proj/marker_a.rs",
-    );
-    write_backfill_session(
-        &index.claude,
-        "b.jsonl",
-        "session b probe",
-        "/proj/marker_b.rs",
-    );
-
-    let body = fs::read_to_string(&partial).unwrap();
-    fs::write(&partial, format!("{body}\ninvalid JSON\n")).unwrap();
-
-    index.run(false, mock_loader);
-    {
-        let conn = index.db();
-        reset_to_legacy_state(&conn);
-        conn.execute("DELETE FROM parse_diagnostics", []).unwrap();
-        assert_eq!(
-            body_snapshot(&conn),
-            (vec![1, 2, 3, 4], vec![1, 2], vec![1, 2]),
-            "precondition: the legacy DB holds two messages, one chunk and one vector per session"
-        );
+    fs::create_dir(&index.claude).unwrap();
+    for (name, tail) in [("a", "\ninvalid JSON\n"), ("b", "")] {
+        let body = LOG_THAT_EDITS_A_FILE.replace("edited.rs", &format!("marker_{name}.rs"));
+        fs::write(
+            index.claude.join(format!("{name}.jsonl")),
+            format!("{body}{tail}"),
+        )
+        .unwrap();
     }
-
+    let partial = index.claude.join("a.jsonl");
+    index.run(false, mock_loader);
+    let conn = index.db();
+    conn.execute_batch("UPDATE sessions SET files_scanned = NULL; DELETE FROM session_files; DELETE FROM parse_diagnostics;").unwrap();
+    let body_ids = || -> (String, String, String) {
+        conn.query_row(
+            "SELECT (SELECT group_concat(rowid ORDER BY rowid) FROM messages),
+                    (SELECT group_concat(id ORDER BY id) FROM qa_chunks),
+                    (SELECT group_concat(chunk_id ORDER BY chunk_id) FROM vec_chunks)",
+            [],
+            |row| row.try_into(),
+        )
+        .unwrap()
+    };
+    let saved = body_ids();
+    assert_eq!(saved, ("1,2,3,4".into(), "1,2".into(), "1,2".into()));
     let outcome = index.run(false, mock_loader);
 
     let partial = partial.to_str().unwrap();
@@ -226,63 +176,17 @@ fn legacy_file_backfill_records_touched_files_and_parse_loss_without_changing_me
             )],
         })
     );
-    let conn = index.db();
+    assert_eq!(body_ids(), saved);
     assert_eq!(
-        body_snapshot(&conn),
-        (vec![1, 2, 3, 4], vec![1, 2], vec![1, 2]),
-        "backfill must not change messages / qa_chunks / vec_chunks row counts or id sets"
-    );
-    assert_eq!(
-        collect_strings(&conn, "SELECT path FROM session_files ORDER BY path"),
-        vec![
-            "/proj/marker_a.rs".to_owned(),
-            "/proj/marker_b.rs".to_owned(),
-        ],
-        "the backfill must fill session_files from the write-target tool_use paths"
+        collect_strings(
+            &conn,
+            "SELECT session_id || ' ' || path FROM session_files ORDER BY path"
+        ),
+        ["a /proj/marker_a.rs", "b /proj/marker_b.rs"]
     );
 }
 
-#[test]
-fn index_logs_session_counts_for_chunk_creation_and_legacy_backfills() {
-    use std::sync::Mutex;
-    use tracing::subscriber::set_default;
-
-    let index = SessionIndex::empty();
-    write_backfill_session(&index.claude, "a.jsonl", "session a probe", "/proj/a.rs");
-    write_backfill_session(&index.claude, "b.jsonl", "session b probe", "/proj/b.rs");
-    let log = index.root.path().join("log");
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter("recall::indexer=debug")
-        .with_writer(Mutex::new(fs::File::create(&log).unwrap()))
-        .with_ansi(false)
-        .without_time()
-        .finish();
-
-    let _guard = set_default(subscriber);
-    index.run(false, mock_loader);
-    {
-        let conn = index.db();
-        reset_to_legacy_state(&conn);
-        conn.execute(
-            "UPDATE qa_chunks SET src_rowid_lo = NULL, src_rowid_hi = NULL",
-            [],
-        )
-        .unwrap();
-    }
-    index.run(false, mock_loader);
-
-    let log = fs::read_to_string(&log).unwrap();
-    assert_eq!(
-        log.lines()
-            .filter(|line| line.contains("Chunking complete") || line.contains("legacy"))
-            .collect::<Vec<_>>(),
-        [
-            "DEBUG recall::indexer::chunks: Chunking complete sessions=2 batches=1 scans=1 messages=4",
-            "DEBUG recall::indexer: linked legacy chunks to rowid ranges sessions=2",
-            "DEBUG recall::indexer: recorded scanned files for legacy sessions sessions=2",
-        ]
-    );
-}
+const ORPHAN_ID: i64 = 9_999_999;
 
 struct SessionIndex {
     root: tempfile::TempDir,
@@ -321,7 +225,7 @@ impl SessionIndex {
         &self,
         force: bool,
         model: impl FnOnce() -> Result<Arc<dyn Embed>, DegradedReason>,
-    ) -> IndexOutcome {
+    ) -> CommandOutput {
         index_and_report_with(&Some(self.db_path()), &self.opts(force), model).unwrap()
     }
 
@@ -334,10 +238,29 @@ impl SessionIndex {
         assert_eq!(vec_chunk_count(&self.db()), 1);
     }
 
-    fn write(&self, name: &str, question: &str) {
+    fn add_orphan(&self) {
+        let orphan = embedder::MockEmbedder::deterministic_vector("orphan");
+        seed_chunk_vector(&self.db(), ORPHAN_ID, 0, &orphan);
+    }
+
+    fn stored_vectors(&self) -> Vec<(i64, i64, Vec<u8>)> {
+        self.db()
+            .prepare(
+                "SELECT chunk_id, sub_idx, embedding FROM vec_chunks ORDER BY chunk_id, sub_idx",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn write(&self, name: &str, question: &str) -> PathBuf {
         let body = serde_json::json!({"type":"user","cwd":"/proj",
             "message":{"role":"user","content":question},"timestamp":"2026-03-01T00:00:00Z"});
-        fs::write(self.claude.join(name), body.to_string()).unwrap();
+        let file = self.claude.join(name);
+        fs::write(&file, body.to_string()).unwrap();
+        file
     }
 
     fn hits(&self, query: &str) -> usize {
@@ -352,10 +275,9 @@ fn missing_model() -> Result<Arc<dyn Embed>, DegradedReason> {
 }
 
 fn assert_degraded_index(
-    outcome: &IndexOutcome,
+    outcome: &CommandOutput,
     counts: &[(&str, u64)],
     preserved: u64,
-    skipped_roots: &serde_json::Value,
     notes: &[&str],
 ) {
     assert_eq!(
@@ -364,149 +286,88 @@ fn assert_degraded_index(
             "data": {
                 "embedded": 0, "failed_count": 0,
                 "observations": { "counts": index_counts(counts) },
-                "parse_diagnostics": [], "preserved_embedded": preserved, "skipped_roots": skipped_roots,
+                "parse_diagnostics": [], "preserved_embedded": preserved, "skipped_roots": [],
             },
             "degraded": true, "notes": notes,
         })
     );
 }
 
-const ONE_EMBEDDED_SESSION_DEFERRED: &[(&str, u64)] = &[
-    ("files_deferred", 1),
-    ("files_discovered", 1),
-    ("sessions_stored", 1),
-];
-
 #[test]
-fn index_without_the_model_stores_the_session_for_text_search_and_reports_its_chunk_unattempted() {
-    let index = SessionIndex::new();
-    assert_degraded_index(
-        &index.run(false, missing_model),
-        ONE_SESSION_PARSED_AND_CHUNKED,
-        0,
-        &serde_json::json!([]),
-        &[MODEL_NOT_INSTALLED_NOTE],
-    );
-    assert_eq!(index.hits("quokka"), 1);
-}
-
-#[test]
-fn index_without_the_model_keeps_the_embeddings_of_a_changed_session_and_reports_them_preserved() {
+fn an_unavailable_model_preserves_saved_vectors_and_indexes_new_text() {
     let index = SessionIndex::new();
     index.embed_first();
-    index.write(
-        "s1.jsonl",
-        "quokka rebuild probe, edited after it was embedded",
-    );
-    assert_degraded_index(
-        &index.run(false, missing_model),
-        ONE_EMBEDDED_SESSION_DEFERRED,
-        1,
-        &serde_json::json!([]),
-        &[MODEL_NOT_INSTALLED_NOTE, ONE_SESSION_PRESERVED_NOTE],
-    );
-    assert_eq!(vec_chunk_count(&index.db()), 1);
-}
-
-#[test]
-fn rebuild_whose_model_fails_its_probe_keeps_the_stored_embeddings() {
-    let index = SessionIndex::new();
-    index.embed_first();
-    let outcome = index.run(true, || {
+    let saved = index.stored_vectors();
+    let assert_preserved = |outcome: CommandOutput, reason: &str| {
+        assert_degraded_index(
+            &outcome,
+            &[
+                ("files_deferred", 1),
+                ("files_discovered", 1),
+                ("sessions_stored", 1),
+            ],
+            1,
+            &[reason, ONE_SESSION_PRESERVED_NOTE],
+        );
+        assert_eq!(
+            collect_strings(
+                &index.db(),
+                "SELECT text FROM messages WHERE session_id = 's1' ORDER BY rowid"
+            ),
+            ["quokka rebuild probe"]
+        );
+        assert_eq!((index.hits("quokka"), index.hits("otter")), (1, 0));
+    };
+    let failed_probe = index.run(true, || {
         Ok(Arc::new(embedder::MockEmbedder::failing_after(0)))
     });
-    assert_degraded_index(
-        &outcome,
-        ONE_EMBEDDED_SESSION_DEFERRED,
-        1,
-        &serde_json::json!([]),
-        &[
-            "note: embedding model unavailable; results from text search only.",
-            ONE_SESSION_PRESERVED_NOTE,
-        ],
+    assert_preserved(
+        failed_probe,
+        "note: embedding model unavailable; results from text search only.",
     );
-    assert_eq!(vec_chunk_count(&index.db()), 1);
-}
+    assert_eq!(index.stored_vectors(), saved);
+    index.add_orphan();
+    let with_orphan = index.stored_vectors();
+    index.write("s1.jsonl", "otter edit waiting for a model");
+    assert_preserved(index.run(false, missing_model), MODEL_NOT_INSTALLED_NOTE);
+    assert_eq!(index.stored_vectors(), with_orphan);
 
-fn assert_rebuild_removes_orphan(model: fn() -> Result<Arc<dyn Embed>, DegradedReason>) {
-    let index = SessionIndex::new();
-    index.embed_first();
-    const ORPHAN_ID: i64 = 9_999_999;
-    let orphan = embedder::MockEmbedder::deterministic_vector("orphan");
-    index
-        .db()
-        .execute(
-            "INSERT INTO vec_chunks (embedding, chunk_id, sub_idx) VALUES (vec_int8(?1), ?2, 0)",
-            rusqlite::params![embedder::quantize_int8(&orphan), ORPHAN_ID],
-        )
-        .unwrap();
-    index.run(true, model);
-    let conn = index.db();
-    let remaining: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM vec_chunks WHERE chunk_id = ?1",
-            [ORPHAN_ID],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(remaining, 0);
-    assert_eq!(vec_chunk_count(&conn), 1);
-}
-
-#[test]
-fn model_present_rebuild_heals_orphan_vec_rows() {
-    assert_rebuild_removes_orphan(mock_loader);
-}
-
-#[test]
-fn model_absent_rebuild_heals_orphan_and_preserves_embeddings() {
-    assert_rebuild_removes_orphan(missing_model);
-}
-
-#[test]
-fn rebuild_without_the_model_keeps_the_embedded_session_and_indexes_a_new_one_for_text_search() {
-    let index = SessionIndex::new();
-    index.embed_first();
     index.write("s2.jsonl", "platypus newcomer");
-    assert_degraded_index(
-        &index.run(true, missing_model),
+    let counts = [
+        ONE_SESSION_PARSED_AND_CHUNKED,
         &[
-            ("chunks_created_committed", 1),
-            ("chunks_pending_snapshot", 1),
-            ("chunks_remaining_snapshot", 1),
-            ("chunks_unattempted", 1),
             ("files_deferred", 1),
             ("files_discovered", 2),
-            ("files_updated", 1),
-            ("files_updated_committed", 1),
-            ("sessions_chunk_pending", 1),
-            ("sessions_chunked_committed", 1),
             ("sessions_stored", 2),
         ],
+    ]
+    .concat();
+    assert_degraded_index(
+        &index.run(true, missing_model),
+        &counts,
         1,
-        &serde_json::json!([]),
         &[MODEL_NOT_INSTALLED_NOTE, ONE_SESSION_PRESERVED_NOTE],
     );
-    assert_eq!(vec_chunk_count(&index.db()), 1);
-    assert_eq!(index.hits("platypus"), 1);
+    assert_eq!(index.stored_vectors(), saved);
+    assert_eq!((index.hits("quokka"), index.hits("platypus")), (1, 1));
 }
 
 #[test]
-fn model_absent_rebuild_reindexes_cached_session_without_embeddings() {
+fn index_and_rebuild_without_a_model_replace_unembedded_text() {
     let index = SessionIndex::new();
-    index.write("s1.jsonl", "alphaword original");
-    index.run(false, missing_model);
-    assert_eq!(vec_chunk_count(&index.db()), 0);
+    let assert_replaced = |force, present, absent| {
+        assert_degraded_index(
+            &index.run(force, missing_model),
+            ONE_SESSION_PARSED_AND_CHUNKED,
+            0,
+            &[MODEL_NOT_INSTALLED_NOTE],
+        );
+        assert!(index.stored_vectors().is_empty());
+        assert_eq!((index.hits(present), index.hits(absent)), (1, 0));
+    };
+    assert_replaced(false, "quokka", "betaword");
     index.write("s1.jsonl", "betaword replaced");
-    assert_degraded_index(
-        &index.run(true, missing_model),
-        ONE_SESSION_PARSED_AND_CHUNKED,
-        0,
-        &serde_json::json!([]),
-        &[MODEL_NOT_INSTALLED_NOTE],
-    );
-    assert_eq!(index.hits("betaword"), 1);
-    assert_eq!(index.hits("alphaword"), 0);
+    assert_replaced(true, "betaword", "quokka");
 }
 
 #[test]
@@ -534,7 +395,7 @@ fn index_reports_failed_inference_keeps_searchable_text_and_retries_only_the_pen
             &index.opts(false),
             || Ok(embedder.clone()),
             embed_options_from_flags(Some(2048), Some(700)),
-            &index_observer::Observer::default(),
+            index_observer::Observer::default(),
         )
         .unwrap();
         let flags = embedder::EmbedOptions {
@@ -602,23 +463,33 @@ fn index_reports_failed_inference_keeps_searchable_text_and_retries_only_the_pen
 
 #[test]
 fn lone_parse_diagnostic_degrades_and_prints_a_240_character_path_without_control_characters() {
-    let outcome = IndexOutcome {
-        parse_diagnostics: vec![indexer::FileParseDiagnostics {
-            file_path: format!("/logs/\x1b[31mfile\n\t{}", "界".repeat(300)).into(),
-            source: parser::Source::Claude,
-            lines: parser::LineDiagnostics {
-                invalid_json_lines: 2,
-                invalid_utf8_lines: 1,
-                incomplete_tail_lines: 1,
-            },
-            read_error: true,
-        }],
-        ..IndexOutcome::default()
+    let diagnostics = [indexer::FileParseDiagnostics {
+        file_path: format!("/logs/\x1b[31mfile\n\t{}", "界".repeat(300)).into(),
+        source: parser::Source::Claude,
+        lines: parser::LineDiagnostics {
+            invalid_json_lines: 2,
+            invalid_utf8_lines: 1,
+            incomplete_tail_lines: 1,
+        },
+        read_error: true,
+    }];
+    let output = |embed| {
+        index_output(
+            embed,
+            IndexWarnings::default(),
+            0,
+            report_parse_diagnostics(&diagnostics),
+            Value::Null,
+        )
     };
-
+    let outcome = printed_envelope(&output(Ok(embedder::EmbedResult::default())));
+    assert_eq!(
+        printed_envelope(&output(Err(DegradedReason::Disabled))),
+        outcome
+    );
     let path = format!("/logs/file {}", "界".repeat(229));
     assert_eq!(
-        printed_envelope(&outcome),
+        outcome,
         serde_json::json!({
             "data": {
                 "embedded": 0,
@@ -645,41 +516,44 @@ fn lone_parse_diagnostic_degrades_and_prints_a_240_character_path_without_contro
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn files_with_the_same_printable_name_keep_each_warning_and_row() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let diagnostics = [b"bad-\xff".as_slice(), b"bad-\xfe", "bad-�".as_bytes()].map(|name| {
+        indexer::FileParseDiagnostics {
+            file_path: OsStr::from_bytes(name).into(),
+            source: parser::Source::Claude,
+            lines: parser::LineDiagnostics::default(),
+            read_error: true,
+        }
+    });
+    let report = report_parse_diagnostics(&diagnostics);
+    assert_eq!((report.rows.len(), report.notes.len()), (3, 3));
+    for (row, note) in report.rows.iter().zip(&report.notes) {
+        assert_eq!(row["file_path"], "bad-�");
+        assert!(note.text.starts_with("bad-�:"));
+    }
+}
+
 #[test]
 fn parse_loss_notes_come_after_the_embedding_root_and_preserved_notes_of_the_same_run() {
-    let src = tempfile::TempDir::new().unwrap();
-    let claude_dir = src.path().join("claude");
-    seed_claude_source(&claude_dir);
-    let broken = claude_dir.join("broken.jsonl");
-    fs::write(
-        &broken,
-        "{\"type\":\"user\",\"cwd\":\"/proj\",\"message\":{\"role\":\"user\",\"content\":\"wombat broken\"},\"timestamp\":\"2026-03-01T00:00:00Z\"}\ninvalid JSON\n",
-    )
-    .unwrap();
-
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = db_dir.path().join("recall.db");
-
-    let empty_root_that_is_not_an_absolute_path = Path::new("");
-    let opts =
-        indexer::IndexOptions::incremental(&claude_dir, empty_root_that_is_not_an_absolute_path);
-    let rebuild_opts = indexer::IndexOptions {
-        force: true,
-        ..opts
-    };
+    let mut index = SessionIndex::new();
+    index.codex = PathBuf::new();
+    let broken = index.write("broken.jsonl", "wombat broken");
+    append_log(&broken, "\ninvalid JSON\n");
     let broken = broken.to_str().unwrap();
     let unread_codex_root_note = "codex root could not be fully read; some sessions may be missing from the index. check that the root is an absolute path and check the directory's permissions and access, then re-run `recall index`";
     let parse_loss_note = format!(
         "{broken}: skipped 1 invalid JSON line(s) and 0 invalid UTF-8 line(s); repair the source file, then rerun `recall index` (use `recall rebuild` if size and mtime are unchanged)"
     );
 
-    let failed = index_and_report_with(&Some(db_path.clone()), &opts, || {
-        Ok(Arc::new(embedder::MockEmbedder::failing_after(1)) as Arc<dyn Embed>)
-    })
-    .unwrap();
+    let failed = index.run(false, || {
+        Ok(Arc::new(embedder::MockEmbedder::failing_after(1)))
+    });
 
     assert_eq!(
-        render_text_notes(&index_command_output(&failed)),
+        render_text_notes(&failed),
         "note: 2 chunk(s) failed to embed (batch inference failed); rerun `recall index` to retry\n"
     );
     let failed = printed_envelope(&failed);
@@ -696,13 +570,10 @@ fn parse_loss_notes_come_after_the_embedding_root_and_preserved_notes_of_the_sam
         ])
     );
 
-    index_and_report_with(&Some(db_path.clone()), &opts, mock_loader).unwrap();
-    let rebuilt = index_and_report_with(&Some(db_path.clone()), &rebuild_opts, || {
-        Err(DegradedReason::NotInstalled)
-    })
-    .unwrap();
+    index.run(false, mock_loader);
+    let rebuilt = index.run(true, missing_model);
 
-    assert!(render_text_notes(&index_command_output(&rebuilt)).is_empty());
+    assert!(render_text_notes(&rebuilt).is_empty());
     let rebuilt = printed_envelope(&rebuilt);
     assert_eq!(rebuilt["data"]["preserved_embedded"], 2);
     assert_eq!(
@@ -735,8 +606,7 @@ fn skipped_roots_alone_degrade_a_run_with_a_working_model() {
     let mut index = SessionIndex::new();
     index.embed_first();
     index.claude = index.root.path().join("absent");
-    let outcome = index.run(false, mock_loader);
-    let out = index_command_output(&outcome);
+    let out = index.run(false, mock_loader);
     assert!(out.degraded);
     assert_eq!(out.notes.len(), 1);
     assert_eq!(

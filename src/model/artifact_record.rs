@@ -33,7 +33,7 @@ struct FileIdentity {
     ctime_nsec: i64,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecordContents {
     artifacts: [FileIdentity; 2],
@@ -91,12 +91,8 @@ impl ArtifactRecord {
                 return false;
             }
         };
-        serde_json::from_str::<RecordContents>(&text).is_ok_and(|contents| {
-            contents
-                == RecordContents {
-                    artifacts: *identities,
-                }
-        })
+        serde_json::from_str::<RecordContents>(&text)
+            .is_ok_and(|contents| contents.artifacts == *identities)
     }
 
     fn write(&self, identities: [FileIdentity; 2]) {

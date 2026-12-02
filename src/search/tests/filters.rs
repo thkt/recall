@@ -23,22 +23,6 @@ fn combined_filters_apply_to_keyword_vector_and_file_results() {
         seed_session_file(&conn, id, "/all.rs");
     }
     set_session_type(&conn, "automated", "automated");
-    let filtered = SearchOptions {
-        project: Some("/proj".into()),
-        days: Some(7),
-        source: Some(Source::Claude),
-        file: Some("shared.rs".into()),
-        current: CurrentSession::Exclude("current".into()),
-        ..at_now()
-    };
-    let inclusive = SearchOptions {
-        include_automated: true,
-        ..filtered.clone()
-    };
-    let only_current = SearchOptions {
-        current: CurrentSession::Only("current".into()),
-        ..filtered.clone()
-    };
     let baseline = SearchOptions {
         file: Some("/all.rs".into()),
         include_automated: true,
@@ -68,201 +52,133 @@ fn combined_filters_apply_to_keyword_vector_and_file_results() {
         }
     };
     check(&baseline, &all_ids);
-    check(&filtered, &["keep"]);
-    check(&inclusive, &["automated", "keep"]);
-    check(&only_current, &["current"]);
-    for (excluded, opts) in [
-        (
-            "project",
-            SearchOptions {
-                project: filtered.project.clone(),
-                ..baseline.clone()
-            },
-        ),
-        (
-            "file",
-            SearchOptions {
-                file: filtered.file.clone(),
-                ..baseline.clone()
-            },
-        ),
-        (
-            "old",
-            SearchOptions {
-                days: filtered.days,
-                ..baseline.clone()
-            },
-        ),
-        (
-            "source",
-            SearchOptions {
-                source: filtered.source,
-                ..baseline.clone()
-            },
-        ),
-        (
-            "current",
-            SearchOptions {
-                current: filtered.current.clone(),
-                ..baseline.clone()
-            },
-        ),
-        (
-            "automated",
-            SearchOptions {
-                include_automated: false,
-                ..baseline.clone()
-            },
-        ),
-    ] {
+    type SetFilter = fn(&mut SearchOptions);
+    let filters: [(&str, SetFilter); 6] = [
+        ("project", |o| o.project = Some("/proj".into())),
+        ("file", |o| o.file = Some("shared.rs".into())),
+        ("old", |o| o.days = Some(7)),
+        ("source", |o| o.source = Some(Source::Claude)),
+        ("current", |o| {
+            o.current = CurrentSession::Exclude("current".into())
+        }),
+        ("automated", |o| o.include_automated = false),
+    ];
+    let mut filtered = baseline.clone();
+    for (excluded, apply) in filters {
+        let mut single = baseline.clone();
+        apply(&mut single);
         let wanted: Vec<_> = all_ids
             .iter()
             .copied()
             .filter(|id| *id != excluded)
             .collect();
-        check(&opts, &wanted);
+        check(&single, &wanted);
+        apply(&mut filtered);
     }
-    assert!(search(&conn, "vectoronly", &baseline).unwrap().is_empty());
-    for query in [Some("authentication"), None] {
-        assert_eq!(
-            count_excluded_automated(&conn, query, &filtered).unwrap(),
-            1
-        );
-        assert_eq!(
-            count_excluded_automated(&conn, query, &inclusive).unwrap(),
-            0
-        );
-        assert_eq!(
-            count_excluded_automated(&conn, query, &only_current).unwrap(),
-            0
-        );
-    }
-}
-
-#[test]
-fn a_percent_sign_in_the_project_filter_is_matched_literally() {
-    let (_dir, conn) = setup_test_db();
-    insert_session(&conn, "s1", "claude", "/home/me/proj-a", 1709251200000);
-    insert_message(&conn, "s1", "user", "wildcard test content");
-    insert_session(&conn, "s2", "claude", "/other/path", 1709251200000);
-    insert_message(&conn, "s2", "user", "wildcard test content");
-
-    let results = search(
-        &conn,
-        "wildcard",
-        &SearchOptions {
-            project: Some("%".to_owned()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    assert_eq!(ids(&results), NONE);
-}
-
-#[test]
-fn a_query_with_file_returns_only_sessions_matching_both() {
-    let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "s1", 1709251200000, "authentication token rotation");
-    seed_session_file(&conn, "s1", "/proj/auth.rs");
-    insert_user_session(&conn, "s2", 1709251200000, "unrelated weather notes");
-    seed_session_file(&conn, "s2", "/proj/auth.rs");
-    insert_user_session(&conn, "s3", 1709251200000, "authentication token rotation");
-    seed_session_file(&conn, "s3", "/proj/unrelated.rs");
-
-    let results = search(
-        &conn,
-        "authentication",
-        &SearchOptions {
-            file: Some("/proj/auth.rs".to_owned()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    assert_eq!(ids(&results), ["s1"]);
-}
-
-#[test]
-fn file_matches_a_path_suffix_and_treats_underscore_literally() {
-    let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "hit", 1709251200000, "authentication token rotation");
-    seed_session_file(&conn, "hit", "/home/me/proj/src/a_b.rs");
-    insert_user_session(
-        &conn,
-        "decoy",
-        1709251200000,
-        "authentication token rotation",
-    );
-    seed_session_file(&conn, "decoy", "/home/me/proj/src/aXb.rs");
-
-    let results = search(
-        &conn,
-        "authentication",
-        &SearchOptions {
-            file: Some("a_b.rs".to_owned()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    assert_eq!(ids(&results), ["hit"]);
-}
-
-#[test]
-fn excluded_automated_count_leaves_out_an_automated_session_only_the_vector_search_finds() {
-    let (_dir, conn) = setup_test_db();
-    insert_session(&conn, "auto-text", "claude", "/proj", NOW_MS);
-    set_session_type(&conn, "auto-text", "automated");
-    insert_message(&conn, "auto-text", "user", "authentication flow");
-    insert_session(&conn, "auto-vector", "claude", "/proj", NOW_MS);
-    set_session_type(&conn, "auto-vector", "automated");
-    insert_message(&conn, "auto-vector", "user", "unrelated weather topic");
-    insert_chunk(&conn, 1, "auto-vector", "authentication");
-
-    let count = count_excluded_automated(&conn, Some("authentication"), &at_now()).unwrap();
-
-    assert_eq!(
-        count, 1,
-        "the count can fall short of the hybrid results, but never includes a session the text search does not match"
-    );
-}
-
-#[test]
-fn excluded_automated_count_follows_the_file_filter_without_a_query() {
-    let (_dir, conn) = setup_test_db();
-    insert_session(&conn, "auto-a", "claude", "/proj", 1709251200000);
-    set_session_type(&conn, "auto-a", "automated");
-    seed_session_file(&conn, "auto-a", "/proj/src/a.rs");
-    insert_session(&conn, "auto-b", "claude", "/proj", 1709251200000);
-    set_session_type(&conn, "auto-b", "automated");
-    seed_session_file(&conn, "auto-b", "/proj/src/b.rs");
-    insert_session(&conn, "human-a", "claude", "/proj", 1709251200000);
-    seed_session_file(&conn, "human-a", "/proj/src/a.rs");
-    insert_session(&conn, "human-a2", "claude", "/proj", 1709251200000);
-    seed_session_file(&conn, "human-a2", "/proj/src/a.rs");
-    let opts = SearchOptions {
-        file: Some("a.rs".to_owned()),
-        ..SearchOptions::default()
+    let inclusive = SearchOptions {
+        include_automated: true,
+        ..filtered.clone()
     };
-
-    let count = count_excluded_automated(&conn, None, &opts).unwrap();
-
-    assert_eq!(
-        count, 1,
-        "only auto-a is an automated session that touched a.rs"
-    );
+    let only_current = SearchOptions {
+        current: CurrentSession::Only("current".into()),
+        ..filtered.clone()
+    };
+    check(&filtered, &["keep"]);
+    check(&inclusive, &["automated", "keep"]);
+    check(&only_current, &["current"]);
+    assert!(search(&conn, "vectoronly", &baseline).unwrap().is_empty());
+    for (opts, expected) in [(&filtered, 1), (&inclusive, 0), (&only_current, 0)] {
+        for query in [Some("authentication"), None] {
+            assert_eq!(
+                count_excluded_automated(&conn, query, opts).unwrap(),
+                expected
+            );
+        }
+    }
 }
 
 #[test]
-fn excluded_count_is_zero_without_a_match_expression_or_file() {
+fn project_prefix_and_file_path_match_literally_within_the_text_hits() {
     let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "auto", NOW_MS, "authentication");
-    set_session_type(&conn, "auto", "automated");
-    for query in [None, Some("!!")] {
+    for (id, project, path, text) in [
+        ("hit", "%project", "/src/a_b.rs", "authentication"),
+        ("no-text", "%project", "/src/a_b.rs", "weather"),
+        ("exact", "/other", "a_b.rs", "authentication"),
+        ("wildcard", "/other", "/src/aXb.rs", "authentication"),
+        ("partial", "/other", "/src/data_b.rs", "authentication"),
+        ("backslash", "/other", r"/src/a\b.rs", "authentication"),
+        ("plain", "/other", "/src/ab.rs", "authentication"),
+        ("percent", "/other", "/src/a%b.rs", "authentication"),
+    ] {
+        insert_session(&conn, id, "claude", project, NOW_MS);
+        insert_message(&conn, id, "user", text);
+        seed_session_file(&conn, id, path);
+    }
+    for (project, file, expected) in [
+        (Some("%"), None, &["hit"][..]),
+        (None, Some("/src/a_b.rs"), &["hit"]),
+        (None, Some("a_b.rs"), &["exact", "hit"]),
+        (None, Some("A_B.RS"), &["hit"]),
+        (None, Some(r"a\b.rs"), &["backslash"]),
+        (None, Some("a%b.rs"), &["percent"]),
+    ] {
+        let opts = SearchOptions {
+            project: project.map(str::to_owned),
+            file: file.map(str::to_owned),
+            ..at_now()
+        };
+        let results = search(&conn, "authentication", &opts).unwrap();
+        let mut actual = ids(&results);
+        actual.sort_unstable();
+        assert_eq!(actual, expected, "project={project:?} file={file:?}");
+    }
+}
+
+#[test]
+fn excluded_automated_sessions_are_counted_by_text_or_file() {
+    let (_dir, conn) = setup_test_db();
+    for (id, text, file, automated) in [
+        ("both", "authentication", "a.rs", true),
+        ("vector-only", "weather", "a.rs", true),
+        ("other-file", "authentication", "b.rs", true),
+        ("human", "authentication", "a.rs", false),
+        ("other-human", "weather", "a.rs", false),
+    ] {
+        insert_user_session(&conn, id, NOW_MS, text);
+        seed_session_file(&conn, id, file);
+        if automated {
+            set_session_type(&conn, id, "automated");
+        }
+    }
+    insert_chunk(&conn, 1, "vector-only", "authentication");
+    let all = SearchOptions {
+        include_automated: true,
+        ..at_now()
+    };
+    let hybrid = search_with_embedder(
+        &conn,
+        Some("authentication"),
+        &all,
+        Some(&MockEmbedder::new()),
+    )
+    .unwrap();
+    assert!(ids(&hybrid.results).contains(&"vector-only"));
+    for (query, file, count) in [
+        (Some("authentication"), None, 2),
+        (Some("authentication"), Some("a.rs"), 1),
+        (None, Some("a.rs"), 2),
+        (None, Some("b.rs"), 1),
+        (None, None, 0),
+        (Some("!!"), None, 0),
+    ] {
+        let opts = SearchOptions {
+            file: file.map(str::to_owned),
+            ..at_now()
+        };
         assert_eq!(
-            count_excluded_automated(&conn, query, &at_now()).unwrap(),
-            0
+            count_excluded_automated(&conn, query, &opts).unwrap(),
+            count,
+            "{query:?}, {file:?}"
         );
     }
 }
@@ -285,64 +201,42 @@ fn excluded_automated_count_reports_a_broken_vocab_table_as_an_error() {
 }
 
 #[test]
-fn file_without_a_query_lists_its_sessions_newest_first_without_excerpts() {
+fn file_listing_fills_the_limit_in_timestamp_order_and_reports_skipped_sources() {
     let (_dir, conn) = setup_test_db();
-    insert_user_session(&conn, "same_old", 1000, "alpha notes");
-    seed_session_file(&conn, "same_old", "/proj/shared.rs");
-    insert_user_session(&conn, "same_new", 3000, "beta notes");
-    seed_session_file(&conn, "same_new", "/proj/shared.rs");
-    insert_user_session(&conn, "same_mid", 2000, "gamma notes");
-    seed_session_file(&conn, "same_mid", "/proj/shared.rs");
-    insert_user_session(&conn, "decoy", 4000, "delta notes");
-    seed_session_file(&conn, "decoy", "/proj/unrelated.rs");
-
-    let outcome = search_with_embedder(
-        &conn,
-        None,
-        &SearchOptions {
-            file: Some("/proj/shared.rs".to_owned()),
-            ..at_now()
-        },
-        None,
-    )
-    .unwrap();
-
-    assert_eq!(
-        found(&outcome.results),
-        [
-            ("same_new", "", None),
-            ("same_mid", "", None),
-            ("same_old", "", None),
-        ]
-    );
-    assert!(!outcome.results_incomplete);
-}
-
-#[test]
-fn file_listing_skips_unreadable_sources_and_fills_the_limit() {
-    let (_dir, conn) = setup_test_db();
-    for sid in ["ok", "bad"] {
-        insert_session(&conn, sid, "claude", "/proj", 2000);
-        seed_session_file(&conn, sid, "/proj/shared.rs");
+    for (id, time, file) in [
+        ("old", 1000, "shared.rs"),
+        ("mid", 2000, "shared.rs"),
+        ("new", 3000, "shared.rs"),
+        ("decoy", 4000, "other.rs"),
+    ] {
+        insert_user_session(&conn, id, time, "searchable text");
+        seed_session_file(&conn, id, file);
     }
-    for (source, timestamp, limit) in [
-        (None, 1000, 10),
-        (Some("unknown"), 1000, 10),
-        (None, 3000, 1),
+    for (source, time, limit, expected, incomplete) in [
+        (Some("claude"), 3000, 10, &["new", "mid", "old"][..], false),
+        (Some("claude"), 2000, 10, &["mid", "new", "old"], false),
+        (None, 500, 10, &["mid", "old"], true),
+        (Some("unknown"), 500, 10, &["mid", "old"], true),
+        (None, 3000, 1, &["mid"], true),
+        (None, 500, 1, &["mid"], false),
     ] {
         conn.execute(
-            "UPDATE sessions SET source=?1, timestamp=?2 WHERE session_id='bad'",
-            rusqlite::params![source, timestamp],
+            "UPDATE sessions SET source=?1, timestamp=?2 WHERE session_id='new'",
+            rusqlite::params![source, time],
         )
         .unwrap();
         let opts = SearchOptions {
-            file: Some("/proj/shared.rs".into()),
+            file: Some("shared.rs".into()),
             limit,
             ..at_now()
         };
         let outcome = search_with_embedder(&conn, None, &opts, None).unwrap();
-        assert_eq!(ids(&outcome.results), ["ok"]);
-        assert!(outcome.results_incomplete, "{source:?} at {timestamp}");
+        let expected: Vec<_> = expected.iter().map(|id| (*id, "", None)).collect();
+        assert_eq!(found(&outcome.results), expected);
+        assert_eq!(
+            outcome.results_incomplete, incomplete,
+            "{source:?} at {time}, limit={limit}"
+        );
     }
 }
 

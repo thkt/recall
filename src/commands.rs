@@ -1,8 +1,7 @@
 use std::env;
-use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{OpenOptions, create_dir_all};
-use std::io::{self, ErrorKind};
+use std::fs::create_dir_all;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,7 +13,8 @@ use crate::embedding::Embed;
 use crate::envelope::Note;
 use crate::error::RecallError;
 use crate::model::{self, DegradedReason, EmbedderDegraded, record_degraded};
-use crate::runtime::{home_dir, info as cli_info};
+use crate::parser::SessionData;
+use crate::runtime::{create_private_file, home_dir, info as cli_info};
 
 pub(crate) mod classify;
 pub(crate) mod doctor;
@@ -32,29 +32,24 @@ pub(crate) fn build_markdown(build: impl FnOnce(&mut String) -> fmt::Result) -> 
     buf
 }
 
+fn session_json(session: &SessionData) -> serde_json::Value {
+    serde_json::json!({
+        "session_id": session.session_id, "project": session.project, "slug": session.slug,
+        "source": session.source.as_str(), "timestamp": session.timestamp,
+    })
+}
+
 fn report_missing_index(path: &Path) {
     cli_info(&format!("database not found at {}", path.display()));
     cli_info("run `recall index` to create the index.");
 }
 
-fn create_db_file(path: &Path) -> io::Result<()> {
-    create_dir_all(path.parent().unwrap_or(Path::new("")))?;
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path)?;
-    Ok(())
-}
-
 pub(crate) fn open_or_create_db(path: &Path) -> Result<Connection> {
-    match create_db_file(path) {
-        Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e).context("Failed to create database file"),
+    if let Err(error) = create_dir_all(path.parent().unwrap_or(Path::new("")))
+        .and_then(|()| create_private_file(path))
+        && error.kind() != ErrorKind::AlreadyExists
+    {
+        return Err(error).context("Failed to create database file");
     }
     {
         let (existing, _) = db::open_db_readonly(path)?;
@@ -74,26 +69,16 @@ pub(crate) fn identity_mismatch_note(error: &model::IndexIdentityError) -> Note 
 }
 
 pub(crate) fn resolve_db_path(db_path: &Option<PathBuf>) -> Result<PathBuf> {
-    match db_path {
-        Some(p) => Ok(p.clone()),
-        None => resolve_default_db_path(
-            env::var_os("XDG_DATA_HOME").as_deref(),
-            home_dir().as_deref(),
-        ),
+    if let Some(path) = db_path {
+        return Ok(path.clone());
     }
-}
-
-fn resolve_default_db_path(xdg_data_home: Option<&OsStr>, home: Option<&Path>) -> Result<PathBuf> {
-    let data_home = match xdg_data_home.map(Path::new) {
-        Some(p) if p.is_absolute() => p.to_path_buf(),
-        _ => home
-            .context("Could not determine home directory")?
-            .join(".local")
-            .join("share"),
-    };
+    let data_home = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| home_dir().map(|home| home.join(".local/share")))
+        .context("Could not determine home directory")?;
     Ok(data_home
-        .join("recall")
-        .join("indexes")
+        .join("recall/indexes")
         .join(model::selected().identity())
         .join("recall.db"))
 }

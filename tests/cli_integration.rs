@@ -1,4 +1,6 @@
 use std::fs;
+#[cfg(unix)]
+use std::mem::DropGuard;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -158,18 +160,6 @@ fn unknown_flag_exits_usage() {
 }
 
 #[test]
-fn no_subcommand_exits_usage() {
-    let dir = TempDir::new().unwrap();
-
-    assert_text(
-        &mut recall(dir.path()),
-        64,
-        "",
-        &format!("error: {NO_QUERY}\n"),
-    );
-}
-
-#[test]
 fn help_exits_success() {
     let dir = TempDir::new().unwrap();
 
@@ -182,118 +172,150 @@ fn help_exits_success() {
 }
 
 #[test]
-fn show_without_database_exits_usage() {
+fn show_search_and_classify_preview_report_a_missing_database_without_creating_it() {
     let dir = TempDir::new().unwrap();
-
-    assert_text(
-        recall(dir.path()).args(["show", "deadbeef"]),
-        64,
-        "",
-        "error: Database not found. Run `recall index` first.\n",
-    );
-    assert_eq!(listing(dir.path()), Vec::<String>::new());
+    for (file, all) in [("recall.db", false), ("absent/nested/recall.db", true)] {
+        let db = dir.path().join(file);
+        for (args, code, message) in [
+            (
+                &["show", "deadbeef"][..],
+                64,
+                "error: Database not found. Run `recall index` first.\n",
+            ),
+            (&["search", "anything"], 0, NO_SESSIONS_INDEXED),
+            (&["someword"], 0, NO_SESSIONS_INDEXED),
+        ] {
+            assert_text(
+                recall(dir.path()).env("RECALL_DB", &db).args(args),
+                code,
+                "",
+                message,
+            );
+            assert!(listing(dir.path()).is_empty());
+        }
+        assert_json(
+            recall(dir.path())
+                .env("RECALL_DB", &db)
+                .args(["search", "anything", "--json"]),
+            &serde_json::json!({"data":{"results":[]},"degraded":false,"notes":[]}),
+            NO_SESSIONS_INDEXED,
+        );
+        let mut preview = recall(dir.path());
+        preview
+            .arg("--db-path")
+            .arg(&db)
+            .args(["classify", "--dry-run", "--json"]);
+        if all {
+            preview.arg("--all");
+        }
+        assert_json(
+            &mut preview,
+            &serde_json::json!({
+                "data":{"automated":0,"classified":0,"dry_run":true,"interactive":0},
+                "degraded":false,"notes":[]
+            }),
+            "",
+        );
+        assert!(listing(dir.path()).is_empty());
+    }
 }
 
 #[test]
-fn search_without_an_index_says_to_run_recall_index_and_creates_no_file() {
+fn status_uses_the_explicit_environment_or_model_specific_default_database() {
     let dir = TempDir::new().unwrap();
-
-    assert_text(
-        recall(dir.path()).args(["search", "anything"]),
-        0,
-        "",
-        NO_SESSIONS_INDEXED,
-    );
-    assert_eq!(listing(dir.path()), Vec::<String>::new());
-}
-
-#[test]
-fn a_bare_word_runs_a_search_for_it() {
-    let dir = TempDir::new().unwrap();
-
-    assert_text(
-        recall(dir.path()).arg("someword"),
-        0,
-        "",
-        NO_SESSIONS_INDEXED,
-    );
-    assert_eq!(listing(dir.path()), Vec::<String>::new());
-}
-
-#[test]
-fn status_verbose_includes_db_path() {
-    let dir = TempDir::new().unwrap();
-    assert_eq!(exit_code(recall(dir.path()).arg("index")), 0);
-
-    assert_text(
-        recall(dir.path()).args(["status", "--verbose"]),
-        0,
-        &format!(
+    let root = dir.path();
+    let manifest = setup_cached_default_model(root);
+    for custom in [false, true] {
+        let command = || {
+            let mut cmd = recall(root);
+            cmd.current_dir(root).env("HOME", root);
+            if custom {
+                cmd.arg("--model-manifest").arg(&manifest);
+            }
+            cmd
+        };
+        let db = root.join(if custom { "custom.db" } else { "recall.db" });
+        assert_eq!(exit_code(command().env("RECALL_DB", &db).arg("index")), 0);
+        let identity: String = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT fingerprint FROM embedding_identity", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let suffix = Path::new("recall/indexes").join(identity).join("recall.db");
+        let local = root.join(".local/share").join(&suffix);
+        let xdg = root.join("xdg");
+        for (base, expected) in [
+            (None, &local),
+            (Some(Path::new("")), &local),
+            (Some(Path::new("relative")), &local),
+            (Some(&xdg), &xdg.join(suffix)),
+        ] {
+            let mut cmd = command();
+            cmd.env_remove("RECALL_DB").env_remove("XDG_DATA_HOME");
+            if let Some(base) = base {
+                cmd.env("XDG_DATA_HOME", base);
+            }
+            assert_text(cmd.arg("status"), 0, "", &database_not_found(expected));
+            assert!(!expected.exists());
+        }
+        let expected = format!(
             "Sessions: 0\nQA chunks: 0\nEmbedded: 0/0\nModel: not installed (run `recall model download`)\nDB: {}\n",
-            dir.path().join("recall.db").display()
-        ),
-        "",
-    );
+            db.display()
+        );
+        assert_text(
+            command()
+                .env("RECALL_DB", &db)
+                .args(["status", "--verbose"]),
+            0,
+            &expected,
+            "",
+        );
+        assert_text(
+            command()
+                .env("RECALL_DB", &db)
+                .args(["status", "--db-path", "override.db"]),
+            0,
+            "",
+            &database_not_found(Path::new("override.db")),
+        );
+    }
 }
 
 #[test]
 fn indexing_over_an_old_embedding_table_with_rows_refuses_and_keeps_them() {
     let dir = TempDir::new().unwrap();
-    let db = dir.path().join("recall.db");
-    rusqlite::Connection::open(&db)
+    rusqlite::Connection::open(dir.path().join("recall.db"))
         .unwrap()
         .execute_batch(
             "CREATE TABLE vec_chunks (chunk_id INTEGER, embedding BLOB);
              INSERT INTO vec_chunks VALUES (7, x'00');",
         )
         .unwrap();
-
-    let (code, stdout, stderr) = outcome(recall(dir.path()).arg("index"));
-
-    assert_eq!((code, stdout.as_str()), (Some(65), ""));
+    let before = index_snapshot(dir.path());
+    assert_index_refused(dir.path(), "index");
     assert!(
-        stderr.ends_with(&format!("error: {UNSUPPORTED_INDEX}\n")),
-        "{stderr}"
-    );
-    assert_eq!(
-        rusqlite::Connection::open(&db)
-            .unwrap()
-            .query_row("SELECT chunk_id FROM vec_chunks", [], |r| r
-                .get::<_, i64>(0))
-            .unwrap(),
-        7
+        index_snapshot(dir.path()) == before,
+        "index changed the old vectors"
     );
 }
 
 fn seed_indexed_session(dir: &Path) {
-    let claude_dir = dir.join("claude");
-    fs::create_dir_all(&claude_dir).unwrap();
-    fs::write(
-        claude_dir.join("s1.jsonl"),
-        r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"hello world recall"},"timestamp":"2026-03-01T00:00:00Z"}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        exit_code(
-            recall(dir)
-                .env("RECALL_CLAUDE_DIR", &claude_dir)
-                .arg("index")
-        ),
-        0,
-        "index should build the DB and exit 0"
-    );
+    index_claude_sessions(dir, &[("s1", &[SESSION_LINE])]);
 }
 
-const S1_MATCH: &str = concat!(
-    "Found 1 sessions:\n",
-    "\n",
-    "[1] 2026-03-01 | s1 | proj [claude]\n",
-    "    /proj\n",
-    "    ID: s1\n",
-    "    > hello world recall\n",
-    "    inspect: recall show s1 --chunk 1 --window 3\n",
-    "\n",
-);
+fn hello_matches(sessions: &[u8]) -> String {
+    use std::fmt::Write;
+
+    let mut text = format!("Found {} sessions:\n\n", sessions.len());
+    for (position, id) in sessions.iter().enumerate() {
+        write!(text,
+            "[{}] 2026-03-01 | s{id} | proj [claude]\n    /proj\n    ID: s{id}\n    > hello world recall\n    inspect: recall show s{id} --chunk {id} --window 3\n\n",
+            position + 1
+        ).unwrap();
+    }
+    text
+}
 
 fn s1_match() -> serde_json::Value {
     serde_json::json!({
@@ -364,92 +386,97 @@ macro_rules! model_not_installed {
 const MODEL_NOT_INSTALLED_STDERR: &str = concat!(model_not_installed!(), "\n");
 const MODEL_NOT_INSTALLED_INDEX_NOTE: &str = model_not_installed!();
 
-fn index_json_outcome_without_stage_timings(
+#[track_caller]
+fn assert_index_json_without_the_model(
     cmd: &mut Command,
-) -> (Option<i32>, serde_json::Value, String) {
-    let (code, mut envelope, stderr) = json_outcome(cmd);
+    counts: &[(&str, u64)],
+    diagnostics: &[serde_json::Value],
+    notes: &[String],
+) -> String {
+    let (code, mut envelope, stderr) = json_outcome(cmd.arg("--json"));
+    assert_eq!(code, Some(0), "{cmd:?}: {stderr}");
     let seconds = envelope["data"]["observations"]
         .as_object_mut()
-        .and_then(|observations| observations.remove("seconds"))
-        .unwrap_or_else(|| panic!("an index envelope carries its stage seconds: {envelope}"));
+        .unwrap()
+        .remove("seconds")
+        .unwrap();
     assert!(seconds["total"].is_number(), "{seconds}");
-    (code, envelope, stderr)
-}
-
-fn index_envelope_without_the_model(
-    counts: &[(&str, u64)],
-    parse_diagnostics: &serde_json::Value,
-    notes: &[String],
-) -> serde_json::Value {
     let notes = [&[MODEL_NOT_INSTALLED_INDEX_NOTE.to_owned()], notes].concat();
-    serde_json::json!({
-        "data": {
-            "embedded": 0,
-            "failed_count": 0,
-            "observations": {"counts": index_counts(counts)},
-            "parse_diagnostics": parse_diagnostics,
-            "preserved_embedded": 0,
-            "skipped_roots": [],
-        },
-        "degraded": true,
-        "notes": notes,
-    })
+    assert_eq!(
+        envelope,
+        serde_json::json!({
+            "data": {
+                "embedded": 0, "failed_count": 0, "observations": {"counts": index_counts(counts)},
+                "parse_diagnostics": diagnostics, "preserved_embedded": 0, "skipped_roots": [],
+            },
+            "degraded": true, "notes": notes,
+        }),
+        "{cmd:?}"
+    );
+    stderr
 }
 
 const MODEL_NOT_INSTALLED_NOTE: &str = "semantic search unavailable: embedding model not installed; run `recall model download` to enable semantic search";
 const STATUS_OF_ONE_SESSION: &str = "Sessions: 1\nQA chunks: 1\nEmbedded: 0/1\nModel: not installed (run `recall model download`)\n";
 
-fn check_snapshot_outputs(
-    args: &[&str],
-    data: &serde_json::Value,
-    text: &str,
-    notes: &[&str],
-    stderr: &str,
-) {
+#[test]
+fn read_commands_keep_their_data_and_report_only_stale_snapshots() {
     let dir = TempDir::new().unwrap();
     seed_indexed_session(dir.path());
-    let check = |notes: &[&str], text_stderr: &str| {
-        let expected =
-            serde_json::json!({"data": data, "degraded": !notes.is_empty(), "notes": notes});
-        assert_json(
-            recall(dir.path()).args(args).arg("--json"),
-            &expected,
-            stderr,
-        );
-        assert_text(recall(dir.path()).args(args), 0, text, text_stderr);
-    };
-    check(notes, stderr);
-
-    #[cfg(unix)]
-    {
-        leave_uncheckpointed_wal(dir.path());
-        let _read_only = make_read_only(dir.path());
-        if root_skip::skip_if_root(dir.path()) {
-            return;
+    let check = |stale: bool| {
+        for (args, data, text, model_note, stderr) in [
+            (&["show", "s1"][..], show_s1(), SHOW_S1, None, ""),
+            (
+                &["search", "hello"],
+                serde_json::json!({"results": [s1_match()]}),
+                &hello_matches(&[1]),
+                Some(MODEL_NOT_INSTALLED_NOTE),
+                MODEL_NOT_INSTALLED_STDERR,
+            ),
+            (
+                &["status"],
+                status_of_one_session(),
+                STATUS_OF_ONE_SESSION,
+                None,
+                "",
+            ),
+            (
+                &["doctor"],
+                doctor_of_a_sound_index_without_the_model(),
+                concat!(
+                    "Health: healthy\n  integrity [ok]\n  orphan_embeddings [ok]\n  orphan_chunks [ok]\n",
+                    "  model_identity [ok]\n  model [ok] model not installed; search runs FTS-only\n"
+                ),
+                None,
+                MODEL_NOT_INSTALLED_STDERR,
+            ),
+        ] {
+            let notes: Vec<_> = model_note
+                .into_iter()
+                .chain(stale.then_some(READ_ONLY_DIR_NOTE))
+                .collect();
+            assert_json(
+                recall(dir.path()).args(args).arg("--json"),
+                &serde_json::json!({"data":data, "degraded":!notes.is_empty(), "notes":notes}),
+                stderr,
+            );
+            let text_stderr = if stale {
+                format!("{stderr}note: {READ_ONLY_DIR_NOTE}\n")
+            } else {
+                stderr.to_owned()
+            };
+            assert_text(recall(dir.path()).args(args), 0, text, &text_stderr);
         }
-        let mut snapshot_notes = notes.to_vec();
-        snapshot_notes.push(READ_ONLY_DIR_NOTE);
-        check(
-            &snapshot_notes,
-            &format!("{stderr}note: {READ_ONLY_DIR_NOTE}\n"),
-        );
-    }
-}
-
-#[test]
-fn search_reports_model_and_snapshot_notes_in_order() {
-    check_snapshot_outputs(
-        &["search", "hello"],
-        &serde_json::json!({"results": [s1_match()]}),
-        S1_MATCH,
-        &[MODEL_NOT_INSTALLED_NOTE],
-        MODEL_NOT_INSTALLED_STDERR,
+    };
+    check(false);
+    leave_uncheckpointed_wal(dir.path());
+    assert_json(
+        recall(dir.path()).args(["show", "s1", "--json"]),
+        &serde_json::json!({"data":show_s1(), "degraded":false, "notes":[]}),
+        "",
     );
-}
-
-#[test]
-fn show_reports_the_snapshot_without_changing_the_session() {
-    check_snapshot_outputs(&["show", "s1"], &show_s1(), SHOW_S1, &[], "");
+    #[cfg(unix)]
+    with_stale_snapshot(dir.path(), || check(true));
 }
 
 #[test]
@@ -468,35 +495,6 @@ fn the_inspect_command_from_search_opens_the_matching_message_window() {
         recall(dir.path()).args(args).arg("--json"),
         &serde_json::json!({"data":expected,"degraded":false,"notes":[]}),
         "",
-    );
-}
-
-#[test]
-fn status_reports_the_snapshot_without_changing_the_counts() {
-    check_snapshot_outputs(
-        &["status"],
-        &status_of_one_session(),
-        STATUS_OF_ONE_SESSION,
-        &[],
-        "",
-    );
-}
-
-#[test]
-fn doctor_reports_the_snapshot_and_keeps_the_missing_model_informational() {
-    check_snapshot_outputs(
-        &["doctor"],
-        &doctor_of_a_sound_index_without_the_model(),
-        concat!(
-            "Health: healthy\n",
-            "  integrity [ok]\n",
-            "  orphan_embeddings [ok]\n",
-            "  orphan_chunks [ok]\n",
-            "  model_identity [ok]\n",
-            "  model [ok] model not installed; search runs FTS-only\n"
-        ),
-        &[],
-        MODEL_NOT_INSTALLED_STDERR,
     );
 }
 
@@ -537,17 +535,33 @@ fn a_closed_output_pipe_exits_zero_and_an_unwritable_stdout_exits_74() {
 }
 
 #[test]
-fn no_subcommand_json_emits_error_envelope_on_stderr() {
+fn usage_errors_keep_their_messages_and_hints_in_text_and_json() {
     let dir = TempDir::new().unwrap();
-
-    assert_text(
-        recall(dir.path()).arg("--json"),
-        64,
-        "",
-        concat!(
-            r#"{"error":{"code":"USAGE_ERROR","message":"A search query is required. Usage: recall search \"query\" or recall index","next_step":"See `recall --help`; if the index is missing, run `recall index` first.","retryable":false}}"#,
-            "\n"
-        ),
+    let check = |args: &[&str], message: &str| {
+        let json = format!(
+            concat!(
+                r#"{{"error":{{"code":"USAGE_ERROR","message":{message},"next_step":"See `recall --help`; if the index is missing, run `recall index` first.","retryable":false}}}}"#,
+                "\n"
+            ),
+            message = serde_json::to_string(message).unwrap()
+        );
+        assert_text(
+            recall(dir.path()).args(args),
+            64,
+            "",
+            &format!("error: {message}\n"),
+        );
+        assert_text(recall(dir.path()).args(args).arg("--json"), 64, "", &json);
+    };
+    check(&[], NO_QUERY);
+    index_claude_sessions(
+        dir.path(),
+        &[("ab-2", &[SESSION_LINE]), ("ab-1", &[SESSION_LINE])],
+    );
+    check(&["show", "absent"], "No session found matching 'absent'");
+    check(
+        &["show", "ab"],
+        "Multiple sessions match 'ab':\n  ab-1  ab-1\n  ab-2  ab-2\nNarrow the session ID prefix to match exactly one session",
     );
 }
 
@@ -573,20 +587,22 @@ fn search_of_an_index_without_sessions_says_to_run_recall_index_in_text_and_json
 fn index_json_without_sessions_reports_nothing_to_embed_the_missing_model_and_its_stage_lines() {
     let dir = TempDir::new().unwrap();
 
-    let (code, envelope, stderr) =
-        index_json_outcome_without_stage_timings(recall(dir.path()).args(["index", "--json"]));
-
+    let stderr =
+        assert_index_json_without_the_model(recall(dir.path()).arg("index"), &[], &[], &[]);
+    let mut lines = stderr.lines();
     assert_eq!(
-        (code, envelope),
-        (
-            Some(0),
-            index_envelope_without_the_model(&[], &serde_json::json!([]), &[])
-        )
+        lines.next(),
+        Some("index: total: started (not yet complete)")
     );
-    assert!(
-        stderr.starts_with("index: total: started (not yet complete)\n"),
-        "only a run of the binary reaches the stage lines the observer writes to stderr: {stderr}"
-    );
+    assert_eq!(stderr.matches(MODEL_NOT_INSTALLED_STDERR).count(), 1);
+    assert_eq!(lines.next_back(), Some(MODEL_NOT_INSTALLED_INDEX_NOTE));
+    let summary = lines
+        .next_back()
+        .unwrap()
+        .strip_prefix("index: observations: ")
+        .unwrap();
+    let observations: serde_json::Value = serde_json::from_str(summary).unwrap();
+    assert_eq!(observations["counts"], index_counts(&[]));
 }
 
 #[test]
@@ -594,22 +610,13 @@ fn rebuild_json_reparses_an_unchanged_session_and_reports_it_unembedded() {
     let dir = TempDir::new().unwrap();
     seed_indexed_session(dir.path());
 
-    let (code, envelope, _) = index_json_outcome_without_stage_timings(
+    assert_index_json_without_the_model(
         recall(dir.path())
             .env("RECALL_CLAUDE_DIR", dir.path().join("claude"))
-            .args(["rebuild", "--json"]),
-    );
-
-    assert_eq!(
-        (code, envelope),
-        (
-            Some(0),
-            index_envelope_without_the_model(
-                ONE_SESSION_PARSED_AND_CHUNKED,
-                &serde_json::json!([]),
-                &[]
-            )
-        )
+            .arg("rebuild"),
+        ONE_SESSION_PARSED_AND_CHUNKED,
+        &[],
+        &[],
     );
 }
 
@@ -690,34 +697,6 @@ fn doctor_without_an_index_says_to_run_recall_index() {
     assert_eq!(listing(dir.path()), Vec::<String>::new());
 }
 
-const S2_MATCH: &str = concat!(
-    "Found 1 sessions:\n",
-    "\n",
-    "[1] 2026-03-01 | s2 | proj [claude]\n",
-    "    /proj\n",
-    "    ID: s2\n",
-    "    > hello world recall\n",
-    "    inspect: recall show s2 --chunk 2 --window 3\n",
-    "\n",
-);
-
-const BOTH_SEEDED_SESSIONS: &str = concat!(
-    "Found 2 sessions:\n",
-    "\n",
-    "[1] 2026-03-01 | s1 | proj [claude]\n",
-    "    /proj\n",
-    "    ID: s1\n",
-    "    > hello world recall\n",
-    "    inspect: recall show s1 --chunk 1 --window 3\n",
-    "\n",
-    "[2] 2026-03-01 | s2 | proj [claude]\n",
-    "    /proj\n",
-    "    ID: s2\n",
-    "    > hello world recall\n",
-    "    inspect: recall show s2 --chunk 2 --window 3\n",
-    "\n",
-);
-
 const EXCLUDE_CURRENT_HAS_NO_EFFECT_STDERR: &str = concat!(
     "warning: --exclude-current has no effect: CLAUDE_CODE_SESSION_ID is not set\n",
     model_not_installed!(),
@@ -729,36 +708,36 @@ fn current_session_flags_choose_the_results_and_diagnostics() {
     let dir = TempDir::new().unwrap();
     let msg = r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"hello world recall"},"timestamp":"2026-03-01T00:00:00Z"}"#;
     index_claude_sessions(dir.path(), &[("s1", &[msg]), ("s2", &[msg])]);
-    for (flag, current, stdout, stderr) in [
-        (None, Some("s1"), S2_MATCH, MODEL_NOT_INSTALLED_STDERR),
+    for (flag, current, sessions, stderr) in [
+        (None, Some("s1"), &[2][..], MODEL_NOT_INSTALLED_STDERR),
         (
             Some("--exclude-current"),
             Some("s1"),
-            S2_MATCH,
+            &[2][..],
             MODEL_NOT_INSTALLED_STDERR,
         ),
         (
             Some("--include-current"),
             Some("s1"),
-            BOTH_SEEDED_SESSIONS,
+            &[1, 2],
             MODEL_NOT_INSTALLED_STDERR,
         ),
         (
             Some("--only-current"),
             Some("s1"),
-            S1_MATCH,
+            &[1],
             MODEL_NOT_INSTALLED_STDERR,
         ),
         (
             Some("--exclude-current"),
             None,
-            BOTH_SEEDED_SESSIONS,
+            &[1, 2],
             EXCLUDE_CURRENT_HAS_NO_EFFECT_STDERR,
         ),
         (
             Some("--exclude-current"),
             Some("  "),
-            BOTH_SEEDED_SESSIONS,
+            &[1, 2],
             EXCLUDE_CURRENT_HAS_NO_EFFECT_STDERR,
         ),
     ] {
@@ -767,7 +746,7 @@ fn current_session_flags_choose_the_results_and_diagnostics() {
         if let Some(id) = current {
             cmd.env("CLAUDE_CODE_SESSION_ID", id);
         }
-        assert_text(&mut cmd, 0, stdout, stderr);
+        assert_text(&mut cmd, 0, &hello_matches(sessions), stderr);
     }
 }
 
@@ -787,28 +766,21 @@ fn only_current_requires_a_nonblank_session_id_even_without_an_index() {
 #[test]
 fn classify_reports_and_dry_run_previews() {
     let dir = TempDir::new().unwrap();
-    let claude_dir = dir.path().join("claude");
-    fs::create_dir_all(&claude_dir).unwrap();
-    fs::write(
-        claude_dir.join("s1.jsonl"),
-        r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"<command-message>clear</command-message>"},"timestamp":"2026-03-01T00:00:00Z"}"#,
-    )
-    .unwrap();
-    fs::write(
-        claude_dir.join("human.jsonl"),
-        r#"{"type":"user","message":{"role":"user","content":"hello"}}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        exit_code(
-            recall(dir.path())
-                .env("RECALL_CLAUDE_DIR", &claude_dir)
-                .arg("index")
-        ),
-        0,
-        "index should build the DB and exit 0"
+    index_claude_sessions(
+        dir.path(),
+        &[
+            (
+                "s1",
+                &[
+                    r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"<command-message>clear</command-message>"},"timestamp":"2026-03-01T00:00:00Z"}"#,
+                ],
+            ),
+            (
+                "human",
+                &[r#"{"type":"user","message":{"role":"user","content":"hello"}}"#],
+            ),
+        ],
     );
-
     let conn = rusqlite::Connection::open(dir.path().join("recall.db")).unwrap();
     conn.execute_batch(
         "UPDATE sessions SET session_type = CASE WHEN session_id = 's1' THEN 'interactive' END",
@@ -836,35 +808,6 @@ fn classify_reports_and_dry_run_previews() {
         "classified 2 session(s): 1 automated, 1 interactive\n",
         "",
     );
-}
-
-#[test]
-fn classify_preview_of_missing_database_keeps_the_path_absent() {
-    let dir = TempDir::new().unwrap();
-    let nothing_classified = serde_json::json!({
-        "data": {"automated": 0, "classified": 0, "dry_run": true, "interactive": 0},
-        "degraded": false,
-        "notes": [],
-    });
-
-    assert_json(
-        recall(dir.path())
-            .arg("--db-path")
-            .arg(dir.path().join("recall.db"))
-            .args(["classify", "--dry-run", "--json"]),
-        &nothing_classified,
-        "",
-    );
-    assert_eq!(listing(dir.path()), Vec::<String>::new());
-    assert_json(
-        recall(dir.path())
-            .arg("--db-path")
-            .arg(dir.path().join("absent/nested/recall.db"))
-            .args(["classify", "--dry-run", "--json", "--all"]),
-        &nothing_classified,
-        "",
-    );
-    assert_eq!(listing(dir.path()), Vec::<String>::new());
 }
 
 fn index_claude_sessions(dir: &Path, sessions: &[(&str, &[&str])]) {
@@ -933,65 +876,76 @@ fn search_reports_automated_matches_in_the_cli_envelope() {
             MODEL_NOT_INSTALLED_STDERR,
         );
     }
+    assert_text(
+        recall(dir.path()).args(["search", "authentication", "--limit", "1"]),
+        0,
+        concat!(
+            "Found 1 sessions:\n\n[1] 2026-03-01 | human | proj [claude]\n    /proj\n    ID: human\n",
+            "    > authentication notes\n    inspect: recall show human --chunk 3 --window 3\n\n"
+        ),
+        &format!("{MODEL_NOT_INSTALLED_STDERR}note: {AUTOMATED_EXCLUDED_NOTE}\n"),
+    );
 }
 
 #[cfg(unix)]
 #[test]
-fn read_commands_work_in_readonly_directory() {
+fn read_only_index_allows_previews_until_its_wal_contains_data() {
     let dir = TempDir::new().unwrap();
-    seed_indexed_session(dir.path());
-    let db = dir.path().join("recall.db");
-    let _ = fs::remove_file(db.with_file_name("recall.db-wal"));
-    let _ = fs::remove_file(db.with_file_name("recall.db-shm"));
-    let read_only = make_read_only(dir.path());
-    if root_skip::skip_if_root(dir.path()) {
-        return;
+    let path = dir.path();
+    seed_indexed_session(path);
+    for name in ["recall.db-wal", "recall.db-shm"] {
+        let _ = fs::remove_file(path.join(name));
     }
-
-    assert_text(
-        recall(dir.path()).args(["search", "hello"]),
-        0,
-        S1_MATCH,
-        MODEL_NOT_INSTALLED_STDERR,
-    );
-    assert_text(
-        recall(dir.path()).arg("status"),
-        0,
-        STATUS_OF_ONE_SESSION,
-        "",
-    );
-    assert_text(
-        recall(dir.path()).args(["classify", "--all", "--dry-run"]),
-        0,
-        "s1 [interactive] hello world recall\ndry-run: 1 session(s) would be classified (0 automated, 1 interactive)\n",
-        "",
-    );
-    drop(read_only);
-    assert_eq!(listing(dir.path()), ["claude", "recall.db"]);
-}
-
-#[cfg(unix)]
-#[test]
-fn status_reads_an_index_given_by_a_relative_path_from_a_read_only_working_directory() {
-    let dir = TempDir::new().unwrap();
-    seed_indexed_session(dir.path());
-    let db = dir.path().join("recall.db");
-    let _ = fs::remove_file(db.with_file_name("recall.db-wal"));
-    let _ = fs::remove_file(db.with_file_name("recall.db-shm"));
-    let _read_only = make_read_only(dir.path());
-    if root_skip::skip_if_root(dir.path()) {
-        return;
-    }
-
-    assert_text(
-        recall(dir.path())
-            .current_dir(dir.path())
-            .env("RECALL_DB", "recall.db")
-            .arg("status"),
-        0,
-        STATUS_OF_ONE_SESSION,
-        "",
-    );
+    with_read_only(path, || {
+        assert_text(
+            recall(path).args(["search", "hello"]),
+            0,
+            &hello_matches(&[1]),
+            MODEL_NOT_INSTALLED_STDERR,
+        );
+        assert_text(recall(path).arg("status"), 0, STATUS_OF_ONE_SESSION, "");
+        assert_text(
+            recall(path)
+                .current_dir(path)
+                .env("RECALL_DB", "recall.db")
+                .arg("status"),
+            0,
+            STATUS_OF_ONE_SESSION,
+            "",
+        );
+        assert_text(
+            recall(path).args(["classify", "--all", "--dry-run"]),
+            0,
+            "s1 [interactive] hello world recall\ndry-run: 1 session(s) would be classified (0 automated, 1 interactive)\n",
+            "",
+        );
+    });
+    assert_eq!(listing(path), ["claude", "recall.db"]);
+    fs::write(path.join("recall.db-wal"), []).unwrap();
+    with_read_only(path, || {
+        assert_text(recall(path).arg("status"), 0, STATUS_OF_ONE_SESSION, "")
+    });
+    with_stale_snapshot(path, || {
+        for (args, message) in [
+            (
+                &["classify", "--all", "--dry-run"][..],
+                READ_ONLY_DIR_NOTE.to_owned(),
+            ),
+            (
+                &["show", "s2"],
+                format!("No session found matching 's2'; {READ_ONLY_DIR_NOTE}"),
+            ),
+        ] {
+            assert_text(
+                recall(path).args(args).arg("--json"),
+                65,
+                "",
+                &format!(
+                    "{{\"error\":{{\"code\":\"DATA_ERROR\",\"message\":\"{message}\",\"retryable\":false}}}}\n"
+                ),
+            );
+        }
+    });
 }
 
 #[cfg(unix)]
@@ -1005,25 +959,17 @@ fn status_of_an_unreadable_database_in_a_read_only_directory_names_the_path_it_w
     let db = dir_whose_uri_escapes_a_space_and_a_hash.join("recall.db");
     fs::write(&db, b"").unwrap();
     fs::set_permissions(&db, fs::Permissions::from_mode(0o000)).unwrap();
-    let _read_only = make_read_only(&dir_whose_uri_escapes_a_space_and_a_hash);
-    if root_skip::skip_if_root(&dir_whose_uri_escapes_a_space_and_a_hash) {
-        return;
-    }
-
-    assert_text(
-        recall(root.path()).env("RECALL_DB", &db).arg("status"),
-        74,
-        "",
-        &format!(
-            "error: unable to open database file: {}: Error code 14: unable to open database file\n",
-            db.display()
-        ),
-    );
-}
-
-fn seed_stale_wal(dir: &Path) {
-    seed_indexed_session(dir);
-    leave_uncheckpointed_wal(dir);
+    with_read_only(&dir_whose_uri_escapes_a_space_and_a_hash, || {
+        assert_text(
+            recall(root.path()).env("RECALL_DB", &db).arg("status"),
+            74,
+            "",
+            &format!(
+                "error: unable to open database file: {}: Error code 14: unable to open database file\n",
+                db.display()
+            ),
+        );
+    });
 }
 
 fn leave_uncheckpointed_wal(dir: &Path) {
@@ -1033,33 +979,31 @@ fn leave_uncheckpointed_wal(dir: &Path) {
 }
 
 #[cfg(unix)]
-fn make_read_only(dir: &Path) -> impl Drop {
-    use std::mem::DropGuard;
+fn with_read_only(dir: &Path, check: impl FnOnce()) {
     use std::os::unix::fs::PermissionsExt;
 
     fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
-    DropGuard::new(dir, |dir| {
+    let _restore = DropGuard::new(dir, |dir| {
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
-    })
+    });
+    if !root_skip::skip_if_root(dir) {
+        check();
+    }
+}
+
+fn index_snapshot(dir: &Path) -> (Vec<String>, Vec<u8>) {
+    (listing(dir), fs::read(dir.join("recall.db")).unwrap())
 }
 
 #[cfg(unix)]
-#[test]
-fn show_of_a_session_missing_from_a_stale_snapshot_reports_the_write_ahead_log() {
-    let dir = TempDir::new().unwrap();
-    seed_stale_wal(dir.path());
-    let _read_only = make_read_only(dir.path());
-    if root_skip::skip_if_root(dir.path()) {
-        return;
-    }
-
-    assert_text(
-        recall(dir.path()).args(["show", "s2", "--json"]),
-        65,
-        "",
-        &(format!(
-            r#"{{"error":{{"code":"DATA_ERROR","message":"No session found matching 's2'; {READ_ONLY_DIR_NOTE}","retryable":false}}}}"#
-        ) + "\n"),
+fn with_stale_snapshot(dir: &Path, check: impl FnOnce()) {
+    leave_uncheckpointed_wal(dir);
+    let before = index_snapshot(dir);
+    with_read_only(dir, check);
+    assert!(index_snapshot(dir) == before, "a read changed the index");
+    assert_eq!(
+        fs::read(dir.join("recall.db-wal")).unwrap(),
+        b"uncheckpointed-frames"
     );
 }
 
@@ -1081,8 +1025,21 @@ fn incomplete_index_names_the_repair_and_exits_with_a_data_error() {
 
 const UNSUPPORTED_INDEX: &str = "this index's schema predates recall 0.14.0 and cannot be opened; build a new index with `recall index` at another `--db-path`, or upgrade this one by running `recall classify` from recall 0.16.1 on it";
 
-fn seed_v0_13_index(dir: &Path) {
-    rusqlite::Connection::open(dir.join("recall.db"))
+fn assert_index_refused(dir: &Path, command: &str) {
+    let (code, stdout, stderr) = outcome(recall(dir).arg(command));
+    assert_eq!((code, stdout.as_str()), (Some(65), ""), "recall {command}");
+    assert!(
+        stderr.ends_with(&format!("error: {UNSUPPORTED_INDEX}\n")),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn every_command_refuses_an_index_older_than_v0_14_with_one_message_and_leaves_the_file_as_it_was()
+{
+    let dir = TempDir::new().unwrap();
+    let path = dir.path();
+    rusqlite::Connection::open(path.join("recall.db"))
         .unwrap()
         .execute_batch(
             "CREATE TABLE sessions (
@@ -1098,125 +1055,69 @@ fn seed_v0_13_index(dir: &Path) {
              INSERT INTO messages (session_id, role, text) VALUES ('s1', 'user', 'hello world');",
         )
         .unwrap();
-}
-
-#[test]
-fn every_command_refuses_an_index_older_than_v0_14_with_one_message_and_leaves_the_file_as_it_was()
-{
-    let dir = TempDir::new().unwrap();
-    seed_v0_13_index(dir.path());
-    let stored = || {
-        let mut names: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        names.sort();
-        (names, fs::read(dir.path().join("recall.db")).unwrap())
-    };
-    let before = stored();
+    let before = index_snapshot(path);
     let refusal = format!("error: {UNSUPPORTED_INDEX}\n");
 
     for args in [
-        vec!["search", "hello"],
-        vec!["status"],
-        vec!["show", "s1"],
-        vec!["classify", "--dry-run"],
-        vec!["classify"],
+        &["search", "hello"][..],
+        &["status"],
+        &["show", "s1"],
+        &["classify", "--dry-run"],
+        &["classify"],
     ] {
-        assert_eq!(
-            outcome(recall(dir.path()).args(&args)),
-            (Some(65), String::new(), refusal.clone()),
-            "recall {args:?}"
+        assert_text(recall(path).args(args), 65, "", &refusal);
+        assert!(
+            index_snapshot(path) == before,
+            "recall {args:?} changed the index"
         );
     }
     for command in ["index", "rebuild"] {
-        let (code, stdout, stderr) = outcome(recall(dir.path()).arg(command));
-        assert_eq!((code, stdout.as_str()), (Some(65), ""), "recall {command}");
-        assert!(stderr.ends_with(&refusal), "recall {command}: {stderr}");
+        assert_index_refused(path, command);
+        assert!(
+            index_snapshot(path) == before,
+            "recall {command} changed the index"
+        );
     }
-    let (_, doctor, _) = outcome(recall(dir.path()).arg("doctor"));
+    let (_, doctor, _) = outcome(recall(path).arg("doctor"));
+    let (detail, remedy) = UNSUPPORTED_INDEX.split_once("; ").unwrap();
     assert!(
-        doctor.contains(
-            "  schema [FAIL] this index's schema predates recall 0.14.0 and cannot be opened -> build a new index with `recall index` at another `--db-path`, or upgrade this one by running `recall classify` from recall 0.16.1 on it\n"
-        ),
+        doctor.contains(&format!("  schema [FAIL] {detail} -> {remedy}\n")),
         "{doctor}"
     );
-    assert!(stored() == before, "a refused command changed the index");
-}
-
-#[test]
-fn show_from_a_writable_directory_adds_no_stale_snapshot_note() {
-    let dir = TempDir::new().unwrap();
-    seed_stale_wal(dir.path());
-
-    assert_json(
-        recall(dir.path()).args(["show", "s1", "--json"]),
-        &serde_json::json!({"data": show_s1(), "degraded": false, "notes": []}),
-        "",
+    assert!(
+        index_snapshot(path) == before,
+        "recall doctor changed the index"
     );
 }
 
 #[cfg(unix)]
 #[test]
-fn classify_dry_run_refuses_a_stale_snapshot() {
-    let dir = TempDir::new().unwrap();
-    seed_stale_wal(dir.path());
-    let _read_only = make_read_only(dir.path());
-    if root_skip::skip_if_root(dir.path()) {
-        return;
+fn stale_search_reports_empty_schema_and_empty_sessions_as_incomplete_snapshots() {
+    for indexed in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        if indexed {
+            assert_eq!(exit_code(recall(path).arg("index")), 0);
+        } else {
+            rusqlite::Connection::open(path.join("recall.db"))
+                .unwrap()
+                .execute_batch("PRAGMA journal_mode = WAL;")
+                .unwrap();
+        }
+        with_stale_snapshot(path, || {
+            assert_text(
+                recall(path).args(["search", "anything"]),
+                0,
+                "",
+                &format!("{NO_SESSIONS_INDEXED}note: {READ_ONLY_DIR_NOTE}\n"),
+            );
+            assert_json(
+                recall(path).args(["search", "anything", "--json"]),
+                &serde_json::json!({"data":{"results":[]}, "degraded":true, "notes":[READ_ONLY_DIR_NOTE]}),
+                NO_SESSIONS_INDEXED,
+            );
+        });
     }
-    assert_text(
-        recall(dir.path()).args(["classify", "--all", "--dry-run", "--json"]),
-        65,
-        "",
-        &(format!(
-            r#"{{"error":{{"code":"DATA_ERROR","message":"{READ_ONLY_DIR_NOTE}","retryable":false}}}}"#
-        ) + "\n"),
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn search_of_a_stale_snapshot_that_shows_no_sessions_keeps_the_note() {
-    let no_sessions = TempDir::new().unwrap();
-    assert_eq!(exit_code(recall(no_sessions.path()).arg("index")), 0);
-    let no_schema = TempDir::new().unwrap();
-    rusqlite::Connection::open(no_schema.path().join("recall.db"))
-        .unwrap()
-        .execute_batch("PRAGMA journal_mode = WAL;")
-        .unwrap();
-    leave_uncheckpointed_wal(no_sessions.path());
-    leave_uncheckpointed_wal(no_schema.path());
-    let _no_sessions_read_only = make_read_only(no_sessions.path());
-    let _no_schema_read_only = make_read_only(no_schema.path());
-    if root_skip::skip_if_root(no_sessions.path()) {
-        return;
-    }
-    let text = (
-        Some(0),
-        String::new(),
-        format!("{NO_SESSIONS_INDEXED}note: {READ_ONLY_DIR_NOTE}\n"),
-    );
-
-    assert_eq!(
-        outcome(recall(no_sessions.path()).args(["search", "anything"])),
-        text,
-        "every session may sit in the log this snapshot cannot read"
-    );
-    assert_json(
-        recall(no_sessions.path()).args(["search", "anything", "--json"]),
-        &serde_json::json!({
-            "data": {"results": []},
-            "degraded": true,
-            "notes": [READ_ONLY_DIR_NOTE],
-        }),
-        NO_SESSIONS_INDEXED,
-    );
-    assert_eq!(
-        outcome(recall(no_schema.path()).args(["search", "anything"])),
-        text,
-        "every session may sit in the log this snapshot cannot read"
-    );
 }
 
 #[cfg(unix)]
@@ -1229,33 +1130,22 @@ fn search_and_status_of_a_stale_snapshot_with_an_older_schema_add_the_note_to_th
             "PRAGMA journal_mode = WAL; CREATE TABLE sessions (session_id TEXT PRIMARY KEY);",
         )
         .unwrap();
-    leave_uncheckpointed_wal(dir.path());
-    let _read_only = make_read_only(dir.path());
-    if root_skip::skip_if_root(dir.path()) {
-        return;
-    }
-    let error = (
-        Some(65),
-        String::new(),
-        format!("error: {UNSUPPORTED_INDEX}; {READ_ONLY_DIR_NOTE}\n"),
-    );
-
-    assert_eq!(
-        outcome(recall(dir.path()).args(["search", "anything"])),
-        error,
-        "the newer schema may sit in the log this snapshot cannot read"
-    );
-    assert_eq!(
-        outcome(recall(dir.path()).arg("status")),
-        error,
-        "the newer schema may sit in the log this snapshot cannot read"
-    );
+    with_stale_snapshot(dir.path(), || {
+        for args in [&["search", "anything"][..], &["status"]] {
+            assert_text(
+                recall(dir.path()).args(args),
+                65,
+                "",
+                &format!("error: {UNSUPPORTED_INDEX}; {READ_ONLY_DIR_NOTE}\n"),
+            );
+        }
+    });
 }
 
-#[cfg(unix)]
+const FOREIGN_IDENTITY_NOTE: &str = "semantic search unavailable: index embedding identity mismatch; use a separate --db-path for this model or select the matching --model-manifest; results are text-only";
+
 #[test]
-fn status_of_a_stale_snapshot_built_for_another_model_lists_the_snapshot_note_before_the_identity_note()
- {
+fn a_foreign_index_retains_its_bytes_and_reports_the_mismatch_on_reads_and_rebuild() {
     let dir = TempDir::new().unwrap();
     seed_indexed_session(dir.path());
     let db = dir.path().join("recall.db");
@@ -1266,96 +1156,56 @@ fn status_of_a_stale_snapshot_built_for_another_model_lists_the_snapshot_note_be
             [],
         )
         .unwrap();
-    leave_uncheckpointed_wal(dir.path());
-    let _read_only = make_read_only(dir.path());
-    if root_skip::skip_if_root(dir.path()) {
-        return;
-    }
-
-    assert_json(
-        recall(dir.path()).args(["status", "--json"]),
-        &serde_json::json!({
-            "data": status_of_one_session(),
-            "degraded": true,
-            "notes": [
-                READ_ONLY_DIR_NOTE,
-                "semantic search unavailable: index embedding identity mismatch; use a separate --db-path for this model or select the matching --model-manifest; results are text-only",
-            ],
-        }),
-        "",
-    );
-}
-
-#[test]
-fn text_search_and_status_print_the_notes_they_add_on_stderr() {
-    let automated = TempDir::new().unwrap();
-    index_claude_sessions(
-        automated.path(),
-        &[
-            ("auto", &[AUTOMATED_OPENER, AUTOMATED_AUTH_TURN]),
-            ("human", &[HUMAN_AUTH]),
-        ],
-    );
-    let other_model = TempDir::new().unwrap();
-    seed_indexed_session(other_model.path());
-    rusqlite::Connection::open(other_model.path().join("recall.db"))
-        .unwrap()
-        .execute(
-            "UPDATE embedding_identity SET fingerprint = 'another model'",
-            [],
-        )
-        .unwrap();
-    let unknown_source = TempDir::new().unwrap();
-    index_claude_sessions(
-        unknown_source.path(),
-        &[
-            (
-                "valid",
-                &[&user_line("authentication notes", "2026-03-01T00:00:00Z")],
-            ),
-            (
-                "weird",
-                &[&user_line("authentication notes", "2026-03-01T00:00:00Z")],
-            ),
-        ],
-    );
-    mark_source_unknown(unknown_source.path(), "weird");
-
-    let identity_note = "note: semantic search unavailable: index embedding identity mismatch; use a separate --db-path for this model or select the matching --model-manifest; results are text-only\n";
-
-    assert_text(
-        recall(automated.path()).args(["search", "authentication"]),
-        0,
-        concat!(
-            "Found 1 sessions:\n",
-            "\n",
-            "[1] 2026-03-01 | human | proj [claude]\n",
-            "    /proj\n",
-            "    ID: human\n",
-            "    > authentication notes\n",
-            "    inspect: recall show human --chunk 3 --window 3\n",
-            "\n",
+    let before = fs::read(&db).unwrap();
+    for (args, text, data) in [
+        (
+            &["search", "hello"][..],
+            hello_matches(&[1]),
+            serde_json::json!({"results": [s1_match()]}),
         ),
-        &format!("{MODEL_NOT_INSTALLED_STDERR}note: {AUTOMATED_EXCLUDED_NOTE}\n"),
-    );
-    assert_text(
-        recall(other_model.path()).args(["search", "hello"]),
-        0,
-        S1_MATCH,
-        identity_note,
-    );
-    assert_text(
-        recall(other_model.path()).arg("status"),
-        0,
-        STATUS_OF_ONE_SESSION,
-        identity_note,
-    );
-    let (_, _, stderr) =
-        outcome(recall(unknown_source.path()).args(["search", "authentication", "--limit", "1"]));
-    assert!(
-        stderr.ends_with(&format!("\nnote: {INCOMPLETE_RESULTS_NOTE}\n")),
-        "{stderr}"
-    );
+        (
+            &["status"],
+            STATUS_OF_ONE_SESSION.to_owned(),
+            status_of_one_session(),
+        ),
+    ] {
+        let mut cmd = recall(dir.path());
+        cmd.args(args);
+        assert_text(
+            &mut cmd,
+            0,
+            &text,
+            &format!("note: {FOREIGN_IDENTITY_NOTE}\n"),
+        );
+        assert_json(
+            cmd.arg("--json"),
+            &serde_json::json!({"data":data,"degraded":true,"notes":[FOREIGN_IDENTITY_NOTE]}),
+            "",
+        );
+    }
+    let (code, stdout, stderr) = outcome(recall(dir.path()).arg("rebuild"));
+    assert_eq!((code, stdout.as_str()), (Some(65), ""));
+    assert!(stderr.ends_with("error: index embedding identity mismatch; use a separate --db-path for this model or select the matching --model-manifest\n"), "{stderr}");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    assert!(fs::read(&db).unwrap() == before);
+    #[cfg(unix)]
+    with_stale_snapshot(dir.path(), || {
+        assert_json(
+            recall(dir.path()).args(["status", "--json"]),
+            &serde_json::json!({
+                "data": status_of_one_session(),
+                "degraded": true,
+                "notes": [
+                    READ_ONLY_DIR_NOTE,
+                    FOREIGN_IDENTITY_NOTE,
+                ],
+            }),
+            "",
+        );
+    });
 }
 
 #[cfg(unix)]
@@ -1385,23 +1235,29 @@ fn index_reports_parse_loss_on_json_and_human_surfaces_until_source_repair() {
             .args(args);
         cmd
     };
-    let skipped_lines = format!(
-        "{}: skipped 1 invalid JSON line(s) and 1 invalid UTF-8 line(s); repair the source file, then rerun `recall index` (use `recall rebuild` if size and mtime are unchanged)",
-        path.display()
-    );
-    let incomplete_tail = format!(
-        "{}: 1 incomplete final line(s), possibly still being written; wait for the next append, then rerun `recall index`; if the writer has stopped, repair the source file",
-        path.display()
-    );
-    let diagnostics = serde_json::json!([{
-        "file_path": path.to_str().unwrap(),
-        "incomplete_tail_lines": 1,
-        "invalid_json_lines": 1,
-        "invalid_utf8_lines": 1,
-        "read_error": false,
-        "source": "claude",
-    }]);
-    let notes = [skipped_lines.clone(), incomplete_tail.clone()];
+    let path_label = path.display();
+    let notes = [
+        format!(
+            "{path_label}: skipped 1 invalid JSON line(s) and 1 invalid UTF-8 line(s); repair the source file, then rerun `recall index` (use `recall rebuild` if size and mtime are unchanged)"
+        ),
+        format!(
+            "{path_label}: 1 incomplete final line(s), possibly still being written; wait for the next append, then rerun `recall index`; if the writer has stopped, repair the source file"
+        ),
+    ];
+    let diagnostics = [serde_json::json!({
+        "file_path": path, "incomplete_tail_lines": 1, "invalid_json_lines": 1,
+        "invalid_utf8_lines": 1, "read_error": false, "source": "claude",
+    })];
+    let check_warnings = |stderr: &str| {
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|l| l.starts_with("warning: "))
+                .collect::<Vec<_>>(),
+            notes.each_ref().map(|note| format!("warning: {note}"))
+        );
+        assert!(!stderr.contains("secret-"), "{stderr}");
+    };
     let parsed_with_the_excluded_codex_log_read_as_empty = [
         ONE_SESSION_PARSED_AND_CHUNKED,
         &[("files_discovered", 2), ("files_empty", 1)],
@@ -1418,12 +1274,13 @@ fn index_reports_parse_loss_on_json_and_human_surfaces_until_source_repair() {
     ];
 
     let first_text = index_stderr(&dir.path().join("text-run"), &claude);
+    check_warnings(&first_text);
     assert_in_order(
         &first_text,
         "\nindex: legacy_backfill: committed",
-        &skipped_lines,
+        &notes[0],
     );
-    assert_in_order(&first_text, &skipped_lines, "\nCreated 1 chunks\n");
+    assert_in_order(&first_text, &notes[1], "\nCreated 1 chunks\n");
 
     for (command, counts) in [
         (
@@ -1436,15 +1293,12 @@ fn index_reports_parse_loss_on_json_and_human_surfaces_until_source_repair() {
             parsed_with_the_excluded_codex_log_read_as_empty.as_slice(),
         ),
     ] {
-        let (code, report, stderr) =
-            index_json_outcome_without_stage_timings(&mut run(&[command, "--json"]));
-        assert_eq!(code, Some(0), "{command}: {stderr}");
-        assert_eq!(
-            report,
-            index_envelope_without_the_model(counts, &diagnostics, &notes),
-            "{command}"
-        );
-        assert!(!stderr.contains("secret-"), "{command}: {stderr}");
+        check_warnings(&assert_index_json_without_the_model(
+            &mut run(&[command]),
+            counts,
+            &diagnostics,
+            &notes,
+        ));
     }
     let (code, stdout, stderr) = outcome(&mut run(&["index"]));
     assert_eq!((code, stdout), (Some(0), String::new()));
@@ -1452,15 +1306,7 @@ fn index_reports_parse_loss_on_json_and_human_surfaces_until_source_repair() {
         stderr.contains("\n1 sessions stored; 1 file(s) with unresolved parsing diagnostics\n"),
         "{stderr}"
     );
-    assert!(
-        stderr.contains(&format!("\nwarning: {skipped_lines}\n")),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!("\nwarning: {incomplete_tail}\n")),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("secret-"), "{stderr}");
+    check_warnings(&stderr);
 
     fs::write(
         &path,
@@ -1471,30 +1317,26 @@ fn index_reports_parse_loss_on_json_and_human_surfaces_until_source_repair() {
         .concat(),
     )
     .unwrap();
-    let (code, repaired, _) =
-        index_json_outcome_without_stage_timings(&mut run(&["index", "--json"]));
-
-    assert_eq!(
-        (code, repaired),
-        (
-            Some(0),
-            index_envelope_without_the_model(
-                &[
-                    ("chunks_pending_snapshot", 1),
-                    ("chunks_reconciled_created_committed", 1),
-                    ("chunks_remaining_snapshot", 1),
-                    ("chunks_removed_committed", 1),
-                    ("chunks_unattempted", 1),
-                    ("files_discovered", 2),
-                    ("files_empty", 1),
-                    ("files_updated", 1),
-                    ("files_updated_committed", 1),
-                    ("sessions_stored", 1),
-                ],
-                &serde_json::json!([]),
-                &[]
-            )
-        )
+    let repaired = assert_index_json_without_the_model(
+        &mut run(&["index"]),
+        &[
+            ("chunks_pending_snapshot", 1),
+            ("chunks_reconciled_created_committed", 1),
+            ("chunks_remaining_snapshot", 1),
+            ("chunks_removed_committed", 1),
+            ("chunks_unattempted", 1),
+            ("files_discovered", 2),
+            ("files_empty", 1),
+            ("files_updated", 1),
+            ("files_updated_committed", 1),
+            ("sessions_stored", 1),
+        ],
+        &[],
+        &[],
+    );
+    assert!(
+        !repaired.contains("warning: ") && !repaired.contains("secret-"),
+        "{repaired}"
     );
     assert_json(
         &mut run(&["show", "partial", "--json"]),
@@ -1520,61 +1362,54 @@ fn index_reports_parse_loss_on_json_and_human_surfaces_until_source_repair() {
 #[cfg(unix)]
 #[test]
 fn index_reports_real_file_read_failure_then_recovers() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::{os::unix::fs::PermissionsExt, slice};
 
     let dir = TempDir::new().unwrap();
-    let claude = dir.path().join("claude");
-    fs::create_dir(&claude).unwrap();
-    let path = claude.join("unreadable.jsonl");
-    fs::write(
-        &path,
-        "{\"type\":\"user\",\"message\":{\"content\":\"readable-again\"}}\n",
-    )
-    .unwrap();
-    let run = || {
+    let claude = write_session(dir.path(), SESSION_LINE);
+    let path = claude.join("s1.jsonl");
+    let run = |verb: &str| {
         let mut cmd = recall(dir.path());
-        cmd.env("RECALL_CLAUDE_DIR", &claude)
-            .args(["index", "--json"]);
+        cmd.env("RECALL_CLAUDE_DIR", &claude).arg(verb);
         cmd
     };
-
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
-    let (code, unreadable, _) = index_json_outcome_without_stage_timings(&mut run());
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    let (recovered_code, recovered, _) = index_json_outcome_without_stage_timings(&mut run());
-
-    assert_eq!(
-        (code, unreadable),
-        (
-            Some(0),
-            index_envelope_without_the_model(
-                &[("files_discovered", 1), ("files_failed", 1)],
-                &serde_json::json!([{
-                    "file_path": path.to_str().unwrap(),
-                    "incomplete_tail_lines": 0,
-                    "invalid_json_lines": 0,
-                    "invalid_utf8_lines": 0,
-                    "read_error": true,
-                    "source": "claude",
-                }]),
-                &[format!(
-                    "{}: 1 file could not be read; check file access and UTF-8 path encoding, then rerun `recall index`; existing indexed data was retained",
-                    path.display()
-                )]
-            )
-        )
+    let deny_read = || {
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        let restore = DropGuard::new(&path, |p| fs::set_permissions(p, permissions).unwrap());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        restore
+    };
+    let restore = deny_read();
+    let note = format!(
+        "{}: 1 file could not be read; check file access and UTF-8 path encoding, then rerun `recall index`; existing indexed data was retained",
+        path.display()
+    );
+    let report = assert_index_json_without_the_model(
+        &mut run("index"),
+        &[("files_discovered", 1), ("files_failed", 1)],
+        &[
+            serde_json::json!({"file_path": path, "incomplete_tail_lines": 0, "invalid_json_lines": 0,
+            "invalid_utf8_lines": 0, "read_error": true, "source": "claude"}),
+        ],
+        slice::from_ref(&note),
     );
     assert_eq!(
-        (recovered_code, recovered),
-        (
-            Some(0),
-            index_envelope_without_the_model(
-                ONE_SESSION_PARSED_AND_CHUNKED,
-                &serde_json::json!([]),
-                &[]
-            )
-        )
+        report
+            .lines()
+            .filter(|l| l.starts_with("warning: "))
+            .collect::<Vec<_>>(),
+        [format!("warning: {note}")]
     );
+    drop(restore);
+    assert_index_json_without_the_model(
+        &mut run("index"),
+        ONE_SESSION_PARSED_AND_CHUNKED,
+        &[],
+        &[],
+    );
+
+    let _restore = deny_read();
+    assert_eq!(exit_code(&mut run("rebuild")), 0);
+    assert_text(recall(dir.path()).args(["show", "s1"]), 0, SHOW_S1, "");
 }
 
 const SESSION_LINE: &str = r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"hello world recall"},"timestamp":"2026-03-01T00:00:00Z"}"#;
@@ -1603,6 +1438,51 @@ fn assert_in_order(stderr: &str, first: &str, second: &str) {
             .unwrap_or_else(|| panic!("stderr should contain {text:?}, got: {stderr}"))
     };
     assert!(position(first) < position(second), "got: {stderr}");
+}
+
+#[test]
+fn index_logs_session_counts_for_chunk_creation_and_legacy_backfills() {
+    let dir = TempDir::new().unwrap();
+    let assistant = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"editing"},{"type":"tool_use","name":"Edit","input":{"file_path":"/proj/a.rs"}}]}}"#;
+    let claude = write_session(dir.path(), &format!("{SESSION_LINE}\n{assistant}"));
+    fs::copy(claude.join("s1.jsonl"), claude.join("s2.jsonl")).unwrap();
+    let index_logs = || {
+        let (code, _, stderr) = outcome(
+            recall(dir.path())
+                .arg("index")
+                .env("RECALL_CLAUDE_DIR", &claude)
+                .env("RUST_LOG", "recall::indexer=debug")
+                .env("NO_COLOR", "1"),
+        );
+        assert_eq!(code, Some(0), "{stderr}");
+        stderr
+            .lines()
+            .filter_map(|line| {
+                line.find("DEBUG recall::indexer")
+                    .map(|start| &line[start..])
+            })
+            .filter(|event| event.contains("Chunking complete") || event.contains("legacy"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let mut events = index_logs();
+    rusqlite::Connection::open(dir.path().join("recall.db"))
+        .unwrap()
+        .execute_batch(
+            "UPDATE sessions SET files_scanned = NULL;
+         DELETE FROM session_files;
+         UPDATE qa_chunks SET src_rowid_lo = NULL, src_rowid_hi = NULL;",
+        )
+        .unwrap();
+    events.extend(index_logs());
+    assert_eq!(
+        events,
+        [
+            "DEBUG recall::indexer::chunks: Chunking complete sessions=2 batches=1 scans=1 messages=4",
+            "DEBUG recall::indexer: linked legacy chunks to rowid ranges sessions=2",
+            "DEBUG recall::indexer: recorded scanned files for legacy sessions sessions=2",
+        ]
+    );
 }
 
 #[test]
@@ -1709,7 +1589,7 @@ fn empty_claude_config_dir_keeps_indexed_sessions_when_cwd_has_a_projects_dir() 
     };
     let found_the_session = (
         Some(0),
-        S1_MATCH.to_owned(),
+        hello_matches(&[1]),
         MODEL_NOT_INSTALLED_STDERR.to_owned(),
     );
 
@@ -1792,96 +1672,51 @@ fn recall_search_with_a_not_query_returns_only_the_sessions_without_the_excluded
 
 const INCOMPLETE_RESULTS_NOTE: &str = "results may be incomplete: some matched sessions that could have ranked in these results were excluded because their index rows were unreadable or carry an unrecognized source; for unreadable rows, run `recall index` to rebuild";
 
-fn result_ids(envelope: &serde_json::Value) -> Vec<&str> {
-    envelope["data"]["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|result| result["session_id"].as_str().unwrap())
-        .collect()
-}
-
 fn user_line(text: &str, timestamp: &str) -> String {
     format!(
         r#"{{"type":"user","cwd":"/proj","message":{{"role":"user","content":"{text}"}},"timestamp":"{timestamp}"}}"#
     )
 }
 
-fn mark_source_unknown(dir: &Path, session_id: &str) {
-    let changed = rusqlite::Connection::open(dir.join("recall.db"))
-        .unwrap()
-        .execute(
-            "UPDATE sessions SET source = 'gemini' WHERE session_id = ?1",
-            [session_id],
-        )
-        .unwrap();
-    assert_eq!(changed, 1, "session {session_id} should exist in the index");
-}
-
 #[test]
 fn search_with_limit_one_prints_the_first_result_of_the_default_limit() {
     let dir = TempDir::new().unwrap();
-    let text_with_equal_raw_ranks = "authentication notes";
-    let a1 = user_line(text_with_equal_raw_ranks, "2026-01-01T00:00:00Z");
-    let a2 = user_line(text_with_equal_raw_ranks, "2026-01-02T00:00:00Z");
-    let a3 = user_line(text_with_equal_raw_ranks, "2026-01-03T00:00:00Z");
-    let a4 = user_line(text_with_equal_raw_ranks, "2026-01-04T00:00:00Z");
-    let a5 = user_line(text_with_equal_raw_ranks, "2026-01-05T00:00:00Z");
-    let future_date_with_the_largest_recency_boost = "2999-01-01T00:00:00Z";
-    let newest = user_line(
-        text_with_equal_raw_ranks,
-        future_date_with_the_largest_recency_boost,
-    );
+    let older = user_line("authentication notes", "1970-01-01T00:00:00Z");
+    let newest = user_line("authentication notes", "2999-01-01T00:00:00Z");
     index_claude_sessions(
         dir.path(),
         &[
-            ("a1", &[&a1]),
-            ("a2", &[&a2]),
-            ("a3", &[&a3]),
-            ("a4", &[&a4]),
-            ("a5", &[&a5]),
+            ("a1", &[&older]),
+            ("a2", &[&older]),
+            ("a3", &[&older]),
+            ("a4", &[&older]),
+            ("a5", &[&older]),
             ("z-newest", &[&newest]),
         ],
     );
 
-    let (code, default_limit, stderr) =
-        json_outcome(recall(dir.path()).args(["search", "authentication", "--json"]));
-
-    assert_eq!(
-        (
-            code,
-            result_ids(&default_limit)[0],
-            result_ids(&default_limit).len(),
-            &default_limit["notes"],
-            stderr
-        ),
-        (
-            Some(0),
-            "z-newest",
-            6,
-            &serde_json::json!([MODEL_NOT_INSTALLED_NOTE]),
-            MODEL_NOT_INSTALLED_STDERR.to_owned()
-        ),
-        "only the recency blend ranks z-newest first; it sorts last by id, so a cut before the blend drops it"
-    );
-    assert_json(
-        recall(dir.path()).args(["search", "authentication", "--limit", "1", "--json"]),
-        &serde_json::json!({
-            "data": {"results": [{
-                "chunk": 6,
-                "excerpt": "authentication notes",
-                "inspect": "recall show z-newest --chunk 6 --window 3",
-                "project": "/proj",
-                "session_id": "z-newest",
-                "slug": "z-newest",
-                "source": "claude",
-                "timestamp": 32_472_144_000_000_i64,
-            }]},
-            "degraded": true,
-            "notes": [MODEL_NOT_INSTALLED_NOTE],
-        }),
-        MODEL_NOT_INSTALLED_STDERR,
-    );
+    let ranked = [
+        ("z-newest", 6, 32_472_144_000_000_i64),
+        ("a1", 1, 0),
+        ("a2", 2, 0),
+        ("a3", 3, 0),
+        ("a4", 4, 0),
+        ("a5", 5, 0),
+    ]
+    .map(|(id, chunk, timestamp)| {
+        let mut result = authentication_match(id, chunk, "authentication notes");
+        result["timestamp"] = timestamp.into();
+        result
+    });
+    for (limit, results) in [(&[][..], &ranked[..]), (&["--limit", "1"], &ranked[..1])] {
+        assert_json(
+            recall(dir.path())
+                .args(["search", "authentication", "--json"])
+                .args(limit),
+            &serde_json::json!({"data": {"results": results}, "degraded": true, "notes": [MODEL_NOT_INSTALLED_NOTE]}),
+            MODEL_NOT_INSTALLED_STDERR,
+        );
+    }
 }
 
 #[test]
@@ -1900,25 +1735,49 @@ fn search_reports_incomplete_results_only_when_the_unknown_source_can_rank() {
             dir.path(),
             &[("valid", &[&line(valid)]), ("weird", &[&line(weird)])],
         );
-        mark_source_unknown(dir.path(), "weird");
-        let (code, envelope, _) = json_outcome(recall(dir.path()).args([
-            "search",
-            "authentication",
-            "--limit",
-            "1",
-            "--json",
-        ]));
+        assert_eq!(
+            rusqlite::Connection::open(dir.path().join("recall.db"))
+                .unwrap()
+                .execute(
+                    "UPDATE sessions SET source = 'gemini' WHERE session_id = 'weird'",
+                    []
+                )
+                .unwrap(),
+            1
+        );
+        let mut command = recall(dir.path());
+        command.args(["search", "authentication", "--limit", "1"]);
         let mut notes = vec![MODEL_NOT_INSTALLED_NOTE];
+        let mut warnings = MODEL_NOT_INSTALLED_STDERR.to_owned();
         if incomplete {
             notes.push(INCOMPLETE_RESULTS_NOTE);
+            warnings.push_str(&format!("note: {INCOMPLETE_RESULTS_NOTE}\n"));
         }
+        let text = format!(
+            "Found 1 sessions:\n\n[1] 2026-03-01 | valid | proj [claude]\n    /proj\n    ID: valid\n    > {valid}\n    inspect: recall show valid --chunk 1 --window 3\n\n"
+        );
+        // The unknown-source trace can race the loader's missing-model message.
+        let without_trace = |stderr: &str| {
+            let trace = stderr
+                .split_inclusive('\n')
+                .find(|line| line.contains("matching sessions skipped"))
+                .unwrap();
+            stderr.replacen(trace, "", 1)
+        };
+        let (code, stdout, stderr) = outcome(&mut command);
+        assert_eq!(
+            (code, stdout, without_trace(&stderr)),
+            (Some(0), text, warnings)
+        );
+        if incomplete {
+            assert!(stderr.ends_with(&format!("note: {INCOMPLETE_RESULTS_NOTE}\n")));
+        }
+        let (code, envelope, stderr) = json_outcome(command.arg("--json"));
         assert_eq!(code, Some(0));
         assert_eq!(
             envelope,
-            serde_json::json!({
-                "data": {"results": [authentication_match("valid", 1, valid)]},
-                "degraded": true, "notes": notes
-            })
+            serde_json::json!({"data": {"results": [authentication_match("valid", 1, valid)]}, "degraded": true, "notes": notes})
         );
+        assert_eq!(without_trace(&stderr), MODEL_NOT_INSTALLED_STDERR);
     }
 }

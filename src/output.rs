@@ -60,16 +60,15 @@ fn write_success(
 }
 
 pub(crate) fn render_text_notes(out: &CommandOutput) -> String {
-    out.notes
-        .iter()
-        .filter(|note| !note.shown)
-        .map(|note| {
-            format!(
-                "note: {}\n",
-                ansi::strip_control_chars(&note.text).replace('\n', " ")
-            )
-        })
-        .collect()
+    let mut result = String::new();
+    for note in out.notes.iter().filter(|note| !note.shown) {
+        let mut clean = ansi::strip_control_chars(&note.text);
+        if clean.contains('\n') {
+            clean = clean.replace('\n', " ").into();
+        }
+        result.extend(["note: ", &clean, "\n"]);
+    }
+    result
 }
 
 #[cfg(test)]

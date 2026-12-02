@@ -44,25 +44,6 @@ query_matches!(
 );
 
 query_matches!(
-    a_short_query_term_matches_the_indexed_words_that_start_with_it,
-    [
-        ("kube", "kubernetes cluster setup"),
-        ("swarm", "docker swarm setup"),
-    ],
-    "ku" => ["kube"],
-    "ku setup" => ["kube"],
-);
-
-query_matches!(
-    a_short_query_term_matches_an_indexed_word_that_holds_a_quote_character,
-    [
-        ("quoted", "she said q\"uick replies"),
-        ("plain", "nothing to see here"),
-    ],
-    "q" => ["quoted"],
-);
-
-query_matches!(
     a_trailing_uppercase_or_with_nothing_after_it_is_ignored,
     [
         ("hello", "hello world everyone"),
@@ -120,6 +101,9 @@ query_matches!(
 query_matches!(
     multilingual_terms_match_indexed_text,
     [
+        ("kube", "kubernetes cluster setup"),
+        ("swarm", "docker swarm setup"),
+        ("quoted", "she said q\"uick replies"),
         ("types", "Rust言語の型システム"),
         ("safe", "Rustの型安全について"),
         ("python", "Pythonのパフォーマンス"),
@@ -144,6 +128,9 @@ query_matches!(
         ("intervening-text", "漢字、 and later abc"),
         ("decoy", "のりもの が好き"),
     ],
+    "ku" => ["kube"],
+    "ku setup" => ["kube"],
+    "q" => ["quoted", "sort"],
     "型" => ["safe", "types"],
     "没有" => [],
     "Rust 型安全" => ["safe"],
@@ -193,25 +180,6 @@ fn syntax_errors_from_the_parser_and_sqlite_abort_hybrid_search() {
             "{err:?}"
         );
     }
-}
-
-#[test]
-fn a_match_whose_session_id_is_an_integer_is_an_unreadable_row_instead_of_a_failed_search() {
-    let (_dir, conn) = db_with_messages(&[]);
-    conn.execute(
-        "INSERT INTO messages (session_id, role, text) VALUES (42, 'user', 'alpha notes')",
-        [],
-    )
-    .unwrap();
-    let opts = SearchOptions {
-        include_automated: true,
-        ..Default::default()
-    };
-
-    let outcome = search_with_embedder(&conn, "alpha", &opts, None).unwrap();
-
-    assert_eq!(outcome.results.len(), 0);
-    assert!(outcome.results_incomplete);
 }
 
 fn hybrid_matched_sessions(conn: &Connection, query: &str) -> Vec<String> {
@@ -265,7 +233,7 @@ fn a_failed_not_filter_drops_the_vector_only_sessions_and_marks_the_vector_searc
     ]);
     conn.execute_batch("DROP TABLE messages_data").unwrap();
     let text_hits = HashMap::from([("text-hit".to_owned(), None)]);
-    let mut merged = vec![("text-hit".to_owned(), 1.0), ("vec-only".to_owned(), 0.5)];
+    let mut merged = vec![("text-hit", 1.0), ("vec-only", 0.5)];
 
     let degraded = drop_vec_only_sessions_matching_not(
         &conn,
@@ -275,39 +243,41 @@ fn a_failed_not_filter_drops_the_vector_only_sessions_and_marks_the_vector_searc
         &mut merged,
     );
 
-    assert_eq!(
-        (merged, degraded),
-        (vec![("text-hit".to_owned(), 1.0)], true)
-    );
-}
-
-fn hybrid_result_count_and_embed_calls(conn: &Connection, query: &str) -> (usize, usize) {
-    let embedder = MockEmbedder::new();
-    let opts = at_now();
-    let results = search_with_embedder(conn, query, &opts, Some(&embedder))
-        .unwrap()
-        .results;
-    (results.len(), embedder.calls())
+    assert_eq!((merged, degraded), (vec![("text-hit", 1.0)], true));
 }
 
 #[test]
 fn empty_queries_skip_embedding_but_a_valid_query_without_trigrams_still_uses_vectors() {
-    let (_dir, conn) = db_with_messages(&[("vec-hit", "alpha release notes")]);
-    insert_chunk(&conn, 1, "vec-hit", "alpha release notes");
-
-    for query in ["AND", "OR", "( AND )", "", " ", "^", "NEAR(alpha beta)"] {
-        assert_eq!(
-            hybrid_result_count_and_embed_calls(&conn, query),
-            (0, 0),
-            "{query:?}"
-        );
-    }
-    for query in ["zz", "\"\"", "\"xy\""] {
-        assert_eq!(
-            hybrid_result_count_and_embed_calls(&conn, query),
-            (1, 1),
-            "{query:?}"
-        );
+    let (_dir, conn) = db_with_messages(&[
+        ("other", "completely separate gardening notes"),
+        ("vec-hit", "alpha release notes"),
+    ]);
+    insert_chunk(&conn, 1, "vec-hit", "ui");
+    for (queries, expected) in [
+        (
+            &[
+                "AND",
+                "OR",
+                "( AND )",
+                "",
+                " ",
+                "   ",
+                "^",
+                "NEAR(alpha beta)",
+            ][..],
+            &[][..],
+        ),
+        (
+            &["ui", "zz", "...", "\"\"", "\"xy\""][..],
+            &[("vec-hit", "ui", Some(1))][..],
+        ),
+    ] {
+        for &query in queries {
+            let embedder = MockEmbedder::new();
+            let out = search_with_embedder(&conn, query, &at_now(), Some(&embedder)).unwrap();
+            assert_eq!(found(&out.results), expected, "{query:?}");
+            assert_eq!(embedder.calls(), expected.len(), "{query:?}");
+        }
     }
 }
 

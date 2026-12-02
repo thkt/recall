@@ -1,6 +1,6 @@
 use crate::{
     ansi,
-    commands::{ReadIndex, resolve_db_path},
+    commands::{ReadIndex, resolve_db_path, session_json},
     date::format_timestamp,
     envelope::CommandOutput,
     error::RecallError,
@@ -8,6 +8,7 @@ use crate::{
 };
 use anyhow::Result;
 use read::Content;
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::path::PathBuf;
 
@@ -16,11 +17,12 @@ mod read;
 pub(crate) const DEFAULT_WINDOW: i64 = 5;
 const MAX_MSG_CHARS: usize = 4000;
 
-fn excerpt(text: &str) -> String {
-    let mut text = ansi::strip_control_chars(text).into_owned();
-    if let Some((end, _)) = text.char_indices().nth(MAX_MSG_CHARS) {
-        text.truncate(end);
-        text.push('…');
+fn message_body(mut text: String, clip: bool) -> String {
+    if let Cow::Owned(clean) = ansi::strip_control_chars(&text) {
+        text = clean;
+    }
+    if clip && let Some((end, _)) = text.char_indices().nth(MAX_MSG_CHARS) {
+        return [&text[..end], "…"].concat();
     }
     text
 }
@@ -34,13 +36,7 @@ fn render(session: &SessionData, content: Content, verbose: bool) -> Result<Comm
         ansi::strip_control_chars(&session.project),
         session.source
     );
-    let mut data = serde_json::json!({
-        "session_id": session.session_id,
-        "slug": session.slug,
-        "project": session.project,
-        "source": session.source.to_string(),
-        "timestamp": session.timestamp,
-    });
+    let mut data = session_json(session);
     let (chunk, radius) = match &content {
         Content::Legacy { chunk, .. } => (Some(*chunk), None),
         Content::Messages { window, .. } => (
@@ -69,7 +65,7 @@ fn render(session: &SessionData, content: Content, verbose: bool) -> Result<Comm
             let hint = format!(
                 "This chunk predates message-range tracking; run `recall show {session_id}` for the full conversation."
             );
-            let body = excerpt(&content);
+            let body = message_body(content, true);
             writeln!(markdown, "{body}\n\n{hint}")?;
             data["content"] = body.into();
             data["next_step"] = hint.into();
@@ -79,13 +75,14 @@ fn render(session: &SessionData, content: Content, verbose: bool) -> Result<Comm
             let mut messages = Vec::with_capacity(rows.len());
             for (row, role, text) in rows {
                 let mut message = serde_json::json!({"role":role});
-                let (body, marker) = if let Some(w) = &window {
+                let body = message_body(text, window.is_some());
+                let marker = if let Some(w) = &window {
                     let inside = w.bounds.contains(&row);
                     message["rowid"] = row.into();
                     message["in_chunk"] = inside.into();
-                    (excerpt(&text), if inside { " (chunk)" } else { "" })
+                    if inside { " (chunk)" } else { "" }
                 } else {
-                    (ansi::strip_control_chars(&text).into_owned(), "")
+                    ""
                 };
                 writeln!(markdown, "## [{role}]{marker}\n{body}\n")?;
                 message["text"] = body.into();

@@ -15,7 +15,7 @@ use std::ops::Range;
 use std::{
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, MutexGuard, OnceLock},
     thread,
 };
 use tokenizers::Tokenizer;
@@ -88,12 +88,12 @@ impl Gemma {
     #[allow(clippy::cast_possible_truncation)]
     fn encode(
         model: &LlamaModel,
-        inputs: &[Vec<LlamaToken>],
+        inputs: &[(usize, Vec<LlamaToken>)],
         options: &EmbedOptions,
     ) -> Result<Vec<Vec<f32>>> {
-        let total = inputs.iter().map(Vec::len).sum::<usize>();
+        let total = inputs.iter().map(|(_, tokens)| tokens.len()).sum::<usize>();
         ensure!(
-            !inputs.is_empty() && inputs.len() <= 32 && inputs.iter().all(|s| !s.is_empty()),
+            !inputs.is_empty() && inputs.len() <= 32 && inputs.iter().all(|(_, t)| !t.is_empty()),
             "invalid embedding batch"
         );
         let capacity = capacity_for(total)?;
@@ -109,7 +109,7 @@ impl Gemma {
             .with_attention_type(LlamaAttentionType::NonCausal);
         let mut ctx = model.new_context(backend()?, params)?;
         let mut batch = LlamaBatch::new(total, 1);
-        for (i, tokens) in inputs.iter().enumerate() {
+        for (i, (_, tokens)) in inputs.iter().enumerate() {
             batch.add_sequence(tokens, i32::try_from(i)?, true)?;
         }
         ctx.encode(&mut batch)?;
@@ -131,11 +131,20 @@ impl Gemma {
         result
     }
 
-    fn query_tokens(&self, model: &LlamaModel, text: &str) -> Result<Vec<LlamaToken>> {
-        let prefix = &self.spec.query_prefix;
-        let mut t = model
+    fn locked_model(&self) -> Result<MutexGuard<'_, LlamaModel>> {
+        self.model
+            .lock()
+            .map_err(|_| anyhow::anyhow!("model lock poisoned"))
+    }
+
+    fn prefixed_tokens(model: &LlamaModel, prefix: &str, text: &str) -> Vec<LlamaToken> {
+        model
             .vocab()
-            .tokenize(format!("{prefix}{text}").as_bytes(), true, false);
+            .tokenize(format!("{prefix}{text}").as_bytes(), true, false)
+    }
+
+    fn query_tokens(&self, model: &LlamaModel, text: &str) -> Result<Vec<LlamaToken>> {
+        let mut t = Self::prefixed_tokens(model, &self.spec.query_prefix, text);
         ensure!(!t.is_empty(), "empty token sequence");
         if t.len() > MAX_TOKENS {
             t.truncate(MAX_TOKENS);
@@ -147,13 +156,7 @@ impl Gemma {
     }
 
     fn document_tokens(&self, model: &LlamaModel, text: &str) -> Result<Vec<DocumentWindow>> {
-        let tokenize = |s: &str| {
-            model.vocab().tokenize(
-                format!("{}{s}", self.spec.document_prefix).as_bytes(),
-                true,
-                false,
-            )
-        };
+        let tokenize = |s| Self::prefixed_tokens(model, &self.spec.document_prefix, s);
         let full = tokenize(text);
         if full.len() <= MAX_TOKENS {
             ensure!(!full.is_empty(), "empty token sequence");
@@ -215,12 +218,9 @@ impl Gemma {
 
 impl Embed for Gemma {
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
-        let m = self
-            .model
-            .lock()
-            .map_err(|_| anyhow::anyhow!("model lock poisoned"))?;
+        let m = self.locked_model()?;
         let t = self.query_tokens(&m, text)?;
-        Ok(Self::encode(&m, &[t], &EmbedOptions::default())?.remove(0))
+        Ok(Self::encode(&m, &[(0, t)], &EmbedOptions::default())?.remove(0))
     }
     fn embed_document(&self, text: &str) -> Result<ChunkedEmbedding, EmbedError> {
         Ok(self
@@ -232,44 +232,35 @@ impl Embed for Gemma {
         texts: &[&str],
         options: &EmbedOptions,
     ) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
-        let m = self
-            .model
-            .lock()
-            .map_err(|_| anyhow::anyhow!("model lock poisoned"))?;
-        let mut out: Vec<Vec<Vec<f32>>> = texts.iter().map(|_| Vec::new()).collect();
+        let m = self.locked_model()?;
+        let mut out = vec![Vec::new(); texts.len()];
         let budget = options
             .token_budget
             .unwrap_or(MAX_TOKENS)
             .clamp(1, MAX_TOKENS);
         let mut batch = Vec::new();
-        let mut owners = Vec::new();
         let mut count = 0;
-        let flush = |batch: &mut Vec<Vec<LlamaToken>>,
-                     owners: &mut Vec<usize>,
-                     out: &mut Vec<Vec<Vec<f32>>>|
-         -> Result<()> {
-            if batch.is_empty() {
-                return Ok(());
+        let mut flush = |batch: &mut Vec<(usize, Vec<LlamaToken>)>| -> Result<()> {
+            if !batch.is_empty() {
+                let vectors = Self::encode(&m, batch, options)?;
+                for ((owner, _), vector) in batch.drain(..).zip(vectors) {
+                    out[owner].push(vector);
+                }
             }
-            for (owner, vector) in owners.drain(..).zip(Self::encode(&m, batch, options)?) {
-                out[owner].push(vector);
-            }
-            batch.clear();
             Ok(())
         };
         for (i, text) in texts.iter().enumerate() {
             for window in self.document_tokens(&m, text)? {
                 let tokens = window.tokens;
                 if !batch.is_empty() && (batch.len() == 32 || count + tokens.len() > budget) {
-                    flush(&mut batch, &mut owners, &mut out)?;
+                    flush(&mut batch)?;
                     count = 0;
                 }
                 count += tokens.len();
-                batch.push(tokens);
-                owners.push(i);
+                batch.push((i, tokens));
             }
         }
-        flush(&mut batch, &mut owners, &mut out)?;
+        flush(&mut batch)?;
         out.into_iter().map(ChunkedEmbedding::try_new).collect()
     }
 }

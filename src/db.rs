@@ -5,12 +5,14 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use crate::embedder::int8_level;
+#[cfg(test)]
 use crate::embedder::quantize_int8;
 use crate::embedding::EMBEDDING_DIMS;
 use crate::runtime::info;
 use anyhow::Result;
 use rusqlite::ffi::{SQLITE_OK, sqlite3, sqlite3_api_routines, sqlite3_auto_extension};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior};
 
 const FTS_TOKENIZER: &str = "trigram";
 
@@ -158,21 +160,21 @@ pub(crate) fn vector_storage(conn: &Connection) -> Result<VectorStorage> {
     })
 }
 
-struct StoredVector {
-    rowid: i64,
-    chunk_id: i64,
-    sub_idx: Option<i64>,
-    embedding: Vec<u8>,
-}
-
-fn float32_components(bytes: &[u8]) -> Result<Vec<f32>> {
+fn quantize_stored_vector(row: &Row<'_>) -> Result<Vec<u8>> {
+    let value = row.get_ref(3)?;
+    let bytes = value.as_blob().map_err(|_| {
+        rusqlite::Error::InvalidColumnType(3, "embedding".into(), value.data_type())
+    })?;
     anyhow::ensure!(
         bytes.len() == EMBEDDING_DIMS * size_of::<f32>(),
         "a stored embedding holds {} bytes, not {EMBEDDING_DIMS} float32 values",
         bytes.len()
     );
     let (components, _) = bytes.as_chunks::<4>();
-    Ok(components.iter().map(|b| f32::from_le_bytes(*b)).collect())
+    Ok(components
+        .iter()
+        .map(|b| int8_level(f32::from_le_bytes(*b)))
+        .collect())
 }
 
 fn migrate_vectors_to_int8_if_needed(conn: &mut Connection) -> Result<()> {
@@ -182,22 +184,17 @@ fn migrate_vectors_to_int8_if_needed(conn: &mut Connection) -> Result<()> {
         return Ok(());
     }
     info("recall: storing embeddings as int8 to shrink the vector table; this runs once");
-    let vectors: Vec<StoredVector> = {
+    let vectors = {
         let mut stmt = tx.prepare("SELECT rowid, chunk_id, sub_idx, embedding FROM vec_chunks")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, Vec<u8>>(3)?))
-        })?;
-        let mut vectors = Vec::new();
-        for row in rows {
-            let (rowid, chunk_id, sub_idx, float32) = row?;
-            vectors.push(StoredVector {
-                rowid,
-                chunk_id,
-                sub_idx,
-                embedding: quantize_int8(&float32_components(&float32)?),
-            });
-        }
-        vectors
+        stmt.query_and_then([], |row| -> Result<_> {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                quantize_stored_vector(row)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>>>()?
     };
     tx.execute_batch("DROP TABLE vec_chunks;")?;
     tx.execute_batch(&vec_chunks_table_sql())?;
@@ -206,13 +203,8 @@ fn migrate_vectors_to_int8_if_needed(conn: &mut Connection) -> Result<()> {
             "INSERT INTO vec_chunks (rowid, chunk_id, sub_idx, embedding) \
              VALUES (?1, ?2, ?3, vec_int8(?4))",
         )?;
-        for v in &vectors {
-            insert.execute(rusqlite::params![
-                v.rowid,
-                v.chunk_id,
-                v.sub_idx,
-                v.embedding
-            ])?;
+        for vector in vectors {
+            insert.execute(vector)?;
         }
     }
     tx.commit()?;
@@ -349,13 +341,12 @@ fn migrate_vector_rowid_range_if_needed(conn: &mut Connection) -> Result<()> {
              ALTER TABLE qa_chunks ADD COLUMN vec_rowid_hi INTEGER;",
         )?;
         let mut rowids: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+        for row in tx
+            .prepare("SELECT rowid, chunk_id FROM vec_chunks")?
+            .query_map([], |row| row.try_into())?
         {
-            let mut stmt = tx.prepare("SELECT rowid, chunk_id FROM vec_chunks")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
-            for row in rows {
-                let (rowid, chunk_id) = row?;
-                rowids.entry(chunk_id).or_default().push(rowid);
-            }
+            let (rowid, chunk_id): (i64, i64) = row?;
+            rowids.entry(chunk_id).or_default().push(rowid);
         }
         let mut chunk_exists =
             tx.prepare("SELECT EXISTS(SELECT 1 FROM qa_chunks WHERE id = ?1)")?;
@@ -495,5 +486,7 @@ pub(crate) fn replace_with_float32_vectors(conn: &Connection) {
     .unwrap();
 }
 
+#[cfg(test)]
+pub(crate) use tests::open_v0_14_index;
 #[cfg(test)]
 mod tests;

@@ -26,10 +26,9 @@ struct PendingIdentity {
     bytes: i64,
 }
 
-struct PendingChunk {
-    id: i64,
+struct PendingChunk<'a> {
+    identity: &'a PendingIdentity,
     content: String,
-    generation: i64,
 }
 
 pub(crate) fn f32_as_bytes(v: &[f32]) -> &[u8] {
@@ -39,13 +38,13 @@ pub(crate) fn f32_as_bytes(v: &[f32]) -> &[u8] {
 pub(crate) const INT8_SCALE: f32 = 300.0;
 
 #[allow(clippy::cast_possible_truncation)]
-pub(crate) fn quantize_int8(v: &[f32]) -> Vec<u8> {
-    v.iter()
-        .map(|x| {
-            let level = (x * INT8_SCALE).round().clamp(-127.0, 127.0) as i8;
-            level.cast_unsigned()
-        })
-        .collect()
+pub(crate) fn int8_level(value: f32) -> u8 {
+    let level = (value * INT8_SCALE).round().clamp(-127.0, 127.0) as i8;
+    level.cast_unsigned()
+}
+
+pub(crate) fn quantize_int8(values: &[f32]) -> Vec<u8> {
+    values.iter().copied().map(int8_level).collect()
 }
 
 struct BatchEmbedder<'a> {
@@ -62,8 +61,9 @@ struct BatchEmbedder<'a> {
 impl BatchEmbedder<'_> {
     fn infer(&mut self, batch: &[PendingChunk]) -> StdResult<Vec<ChunkedEmbedding>, EmbedError> {
         let texts: Vec<&str> = batch.iter().map(|chunk| chunk.content.as_str()).collect();
-        self.observer.increment("inference_batches", 1);
-        self.observer.increment("inference_chunks", batch.len());
+        self.observer.update_count("inference_batches", |n| n + 1);
+        self.observer
+            .update_count("inference_chunks", |n| n + batch.len());
         let inference = self.observer.stage("inference");
         let result = self.embedder.embed_documents_batch(&texts, self.options);
         inference.finish(if result.is_ok() {
@@ -100,19 +100,15 @@ impl BatchEmbedder<'_> {
         let saved = match save_embeddings(self.conn, batch, embeddings) {
             Ok(saved) => saved,
             Err(error) => {
-                observer.increment("chunks_save_failed", batch.len());
+                observer.update_count("chunks_save_failed", |n| n + batch.len());
                 self.first_save_error.get_or_insert(error);
                 save.finish("failed; batch rolled back");
                 return;
             }
         };
-        observer.increment("chunks_stale", batch.len() - saved);
+        observer.update_count("chunks_stale", |n| n + (batch.len() - saved));
         self.result.embedded += saved;
         observer.count("chunks_saved", self.result.embedded);
-        observer.count(
-            "chunks_remaining_snapshot",
-            self.total - self.result.embedded,
-        );
         save.finish(if saved == 0 {
             "no current results to save"
         } else {
@@ -141,12 +137,12 @@ fn save_embeddings(
         for (chunked, chunk) in embeddings.iter().zip(batch) {
             if let Some(recorded) = check
                 .query_row(
-                    rusqlite::params![chunk.id, chunk.content, chunk.generation],
+                    rusqlite::params![chunk.identity.id, chunk.content, chunk.identity.generation],
                     |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
                 )
                 .optional()?
             {
-                current.push((chunked, chunk.id, recorded));
+                current.push((chunked, chunk.identity.id, recorded));
             }
         }
     }
@@ -204,7 +200,10 @@ fn pending_snapshot(conn: &Connection) -> Result<Vec<PendingIdentity>> {
     Ok(pending)
 }
 
-fn load_page(conn: &Connection, identities: &[PendingIdentity]) -> Result<Vec<PendingChunk>> {
+fn load_page<'a>(
+    conn: &Connection,
+    identities: &'a [PendingIdentity],
+) -> Result<Vec<PendingChunk<'a>>> {
     let mut query =
         conn.prepare_cached("SELECT content FROM qa_chunks WHERE id = ?1 AND generation = ?2")?;
     let mut chunks = Vec::with_capacity(identities.len());
@@ -215,11 +214,7 @@ fn load_page(conn: &Connection, identities: &[PendingIdentity]) -> Result<Vec<Pe
             })
             .optional()?
         {
-            chunks.push(PendingChunk {
-                id: identity.id,
-                generation: identity.generation,
-                content,
-            });
+            chunks.push(PendingChunk { identity, content });
         }
     }
     Ok(chunks)
@@ -253,31 +248,23 @@ pub(crate) fn embed_pending_observed(
         result: EmbedResult::default(),
         first_save_error: None,
     };
-    let mut unattempted = pending.len();
     let mut remaining = pending.as_slice();
-    let mut pages = 0;
-    let mut peak_bytes = 0;
-    let mut peak_chunks = 0;
     while !remaining.is_empty() {
         let extraction = observer.stage("pending_extraction");
         let (page, rest) = split_batch(remaining, PENDING_PAGE_CHUNKS, |chunk| chunk.bytes);
         remaining = rest;
         let chunks = load_page(run.conn, page)?;
         let disappeared = page.len() - chunks.len();
-        observer.increment("chunks_stale", disappeared);
-        unattempted -= disappeared;
-        observer.count("chunks_unattempted", unattempted);
-        peak_bytes = peak_bytes.max(chunks.iter().map(|chunk| chunk.content.len()).sum());
-        peak_chunks = peak_chunks.max(chunks.len());
-        pages += 1;
-        observer.count("pending_body_bytes_peak", peak_bytes);
-        observer.count("pending_page_chunks_peak", peak_chunks);
-        observer.count("pending_pages", pages);
+        observer.update_count("chunks_stale", |n| n + disappeared);
+        observer.count("chunks_unattempted", remaining.len() + chunks.len());
+        let bytes = chunks.iter().map(|chunk| chunk.content.len()).sum();
+        observer.update_count("pending_body_bytes_peak", |peak| peak.max(bytes));
+        observer.update_count("pending_page_chunks_peak", |peak| peak.max(chunks.len()));
+        observer.update_count("pending_pages", |n| n + 1);
         extraction.finish("page loaded");
         for batch in chunks.chunks(EMBED_BATCH_SIZE) {
             let inferred = run.infer(batch);
-            unattempted -= batch.len();
-            observer.count("chunks_unattempted", unattempted);
+            observer.update_count("chunks_unattempted", |n| n - batch.len());
             match inferred {
                 Ok(embeddings) => run.save(batch, &embeddings),
                 Err(_) => run.retry_halves(batch),

@@ -1,15 +1,13 @@
 use super::*;
-use crate::commands::doctor::run_doctor_in;
 use crate::commands::index::index_embedder;
 use crate::commands::open_or_create_db;
-use crate::commands::search::run_search_in;
-use crate::commands::status::run_status_in;
 use crate::embedder::MockEmbedder;
 use crate::embedding::Embed;
 use crate::error::RecallError;
-use crate::model::tests::{FakeHost, SharedCell};
+use crate::model::tests::{FakeHost, SharedCell, search_loader};
 use crate::model::{ModelHost, cache, hash_file};
-use crate::test_support::{assert_healthy_chunk_result, search_command, seed_healthy_index};
+use crate::test_support::{assert_healthy_chunk_result, seed_healthy_index};
+use crate::{dispatch, parse_cli};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -86,10 +84,6 @@ impl SyntheticModel {
     }
 }
 
-fn search_loader(model_host: &ModelHost<'_>) -> Result<Arc<dyn Embed>, DegradedReason> {
-    model_host.load_for_search()
-}
-
 fn no_recover() -> Result<(), RecallError> {
     panic!("model recovery must not run")
 }
@@ -98,9 +92,16 @@ fn no_recover() -> Result<(), RecallError> {
 fn search_rechecks_only_the_missing_record() {
     let model = SyntheticModel::new();
     let host = FakeHost::healthy();
+    assert_eq!(
+        model.resolve(ArtifactCheck::TrustRecord).unwrap().root,
+        model.root
+    );
     model.search(&host).unwrap();
     assert_eq!((model.hashes.get(), host.probes.get()), (1, 1));
 
+    let reused = model.resolve(ArtifactCheck::TrustRecord).unwrap();
+    assert_eq!(reused.root, model.root);
+    assert!(reused.trusted_record.is_some());
     fs::remove_file(model.record_path()).unwrap();
     model.search(&host).unwrap();
     assert_eq!((model.hashes.get(), host.probes.get()), (2, 1));
@@ -111,50 +112,34 @@ fn search_rechecks_only_the_missing_record() {
 }
 
 #[test]
-fn search_after_a_passed_check_returns_the_same_directory_without_hashing() {
-    let model = SyntheticModel::new();
-
-    let first = model.resolve(ArtifactCheck::TrustRecord).unwrap();
-    let second = model.resolve(ArtifactCheck::TrustRecord).unwrap();
-
-    assert_eq!(
-        (
-            model.hashes.get(),
-            first.root,
-            second.root,
-            second.trusted_record.is_some()
-        ),
-        (1, model.root.clone(), model.root.clone(), true)
-    );
-}
-
-#[test]
 fn search_hashes_a_same_size_rewrite_with_its_mtime_restored_and_clears_the_record() {
-    let model = SyntheticModel::new();
-    model.resolve(ArtifactCheck::HashAndRecord).unwrap();
-    let path = model.root.join("model.gguf");
-    let original = fs::metadata(&path).unwrap();
-    thread::sleep(Duration::from_millis(20));
+    for name in ARTIFACT_NAMES {
+        let model = SyntheticModel::new();
+        model.resolve(ArtifactCheck::HashAndRecord).unwrap();
+        let path = model.root.join(name);
+        let original = fs::metadata(&path).unwrap();
+        thread::sleep(Duration::from_millis(20));
 
-    fs::write(&path, b"tampered weights!").unwrap();
-    fs::File::options()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_modified(original.modified().unwrap())
-        .unwrap();
+        fs::write(&path, vec![b'x'; original.len().try_into().unwrap()]).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(original.modified().unwrap())
+            .unwrap();
 
-    let rewritten = fs::metadata(&path).unwrap();
-    assert_eq!(
-        (rewritten.len(), rewritten.modified().unwrap()),
-        (original.len(), original.modified().unwrap()),
-        "the rewrite keeps the size and mtime"
-    );
-    let resolved = model.resolve(ArtifactCheck::TrustRecord);
-    assert_eq!(
-        (resolved.err(), model.hashes.get(), model.record_count()),
-        (Some(DegradedReason::ProbeFailed), 2, 0)
-    );
+        let rewritten = fs::metadata(&path).unwrap();
+        assert_eq!(
+            (rewritten.len(), rewritten.modified().unwrap()),
+            (original.len(), original.modified().unwrap()),
+            "the rewrite keeps the size and mtime"
+        );
+        let resolved = model.resolve(ArtifactCheck::TrustRecord);
+        assert_eq!(
+            (resolved.err(), model.hashes.get(), model.record_count()),
+            (Some(DegradedReason::ProbeFailed), 2, 0)
+        );
+    }
 }
 
 #[test]
@@ -162,7 +147,6 @@ fn command_loads_recheck_or_reuse_artifacts_and_probe() {
     let model = SyntheticModel::new();
     let db_path = model.dir.path().join("recall.db");
     seed_healthy_index(&open_or_create_db(&db_path).unwrap());
-    let db = Some(db_path);
     let host = FakeHost::healthy();
     let counts = || {
         (
@@ -173,29 +157,26 @@ fn command_loads_recheck_or_reuse_artifacts_and_probe() {
         )
     };
 
-    let status = || {
+    let call = |args: &[&str]| {
+        let mut cli = parse_cli(args.iter().map(Into::into).collect()).unwrap();
+        cli.db_path = Some(db_path.clone());
         model
-            .serve(&host, |h| run_status_in(false, &db, h))
+            .serve(&host, |h| dispatch(cli, h, no_recover))
             .unwrap()
     };
+    let status = || call(&["recall", "status"]);
     assert_eq!(status().data["model_ready"], true);
     assert_eq!(counts(), (1, 0, 0, 0), "status before verification");
 
     for loads in 1..=2 {
-        let out = model
-            .serve(&host, |h| {
-                run_search_in(search_command("healthy chunk"), &db, h)
-            })
-            .unwrap();
+        let out = call(&["recall", "search", "healthy chunk"]);
         assert_healthy_chunk_result(&out);
         assert_eq!(counts(), (2, 1, 1, loads), "search {loads}");
     }
     model.serve(&host, index_embedder).unwrap();
     assert_eq!(counts(), (3, 1, 2, 3), "index");
 
-    let doctor = model
-        .serve(&host, |h| run_doctor_in(false, false, &db, h, no_recover))
-        .unwrap();
+    let doctor = call(&["recall", "doctor"]);
     assert_eq!(doctor.data["healthy"], true);
     assert!(!doctor.degraded);
     assert_eq!(counts(), (4, 1, 3, 4), "doctor");
@@ -251,74 +232,116 @@ fn search_hashes_and_loads_when_the_record_cannot_be_written_or_read() {
 }
 
 #[test]
-fn a_failed_parent_self_check_on_the_probe_path_after_a_skipped_hash_clears_the_record() {
-    let model = SyntheticModel::new();
-    assert!(model.search(&FakeHost::healthy()).is_ok());
-    fs::remove_file(model.probe_dir().join("env.ok")).unwrap();
-    let failing = FakeHost {
-        model: || Ok(Arc::new(MockEmbedder::failing_after(0))),
-        ..FakeHost::healthy()
-    };
+fn failed_loads_invalidate_only_the_records_they_trusted() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum Route {
+        CachedSearch,
+        SearchWithoutProbeRecord,
+        ExplicitValidation,
+    }
+    use DegradedReason::{BackendUnavailable, ProbeFailed};
+    use Route::*;
+    let healthy = FakeHost::healthy();
+    for route in [CachedSearch, SearchWithoutProbeRecord, ExplicitValidation] {
+        for (available, load, reason, loads) in [
+            (
+                (|| Ok(false)) as fn() -> _,
+                healthy.model,
+                Some(BackendUnavailable),
+                0,
+            ),
+            (
+                || anyhow::bail!("backend check failed"),
+                healthy.model,
+                Some(ProbeFailed),
+                0,
+            ),
+            (
+                healthy.gpu,
+                || anyhow::bail!("load failed"),
+                Some(ProbeFailed),
+                1,
+            ),
+            (
+                healthy.gpu,
+                || Ok(Arc::new(MockEmbedder::failing_after(0))),
+                None,
+                1,
+            ),
+        ] {
+            let model = SyntheticModel::new();
+            let first = FakeHost::healthy();
+            model.search(&first).unwrap();
+            let probe_record = model.probe_dir().join("env.ok");
+            if route == SearchWithoutProbeRecord {
+                fs::remove_file(&probe_record).unwrap();
+            }
+            let failing = FakeHost {
+                probe_result: available,
+                gpu: available,
+                model: load,
+                ..FakeHost::healthy()
+            };
+            let forced = route == ExplicitValidation;
+            let probing = route != CachedSearch;
+            let result = model.serve(&failing, |h| {
+                if forced {
+                    h.load_probing()
+                } else {
+                    h.load_for_search()
+                }
+            });
+            // Only an isolated child has already checked the embedding in its own process.
+            let expected = if probing {
+                reason
+            } else {
+                reason.or(Some(ProbeFailed))
+            };
+            assert_eq!(result.err(), expected, "{route:?}");
+            assert_eq!(
+                (failing.probes.get(), failing.loads.get()),
+                (usize::from(probing), loads),
+                "{route:?}"
+            );
 
-    let returned = model.search(&failing).is_ok();
-    let after_failure = (
-        failing.probes.get(),
-        model.hashes.get(),
-        model.record_count(),
-    );
-    assert!(model.search(&FakeHost::healthy()).is_ok());
-
-    assert_eq!(
-        (returned, after_failure, model.hashes.get()),
-        (true, (1, 1, 0), 2)
-    );
+            assert!(!probe_record.exists(), "{route:?}");
+            // A fresh hash is independent of loader failure. A reused hash must be rechecked.
+            assert_eq!(
+                (model.hashes.get(), model.record_count()),
+                (1 + usize::from(forced), usize::from(forced)),
+                "{route:?}"
+            );
+            model.search(&first).unwrap();
+            assert_eq!(
+                (model.hashes.get(), first.probes.get()),
+                (2, 2),
+                "{route:?}"
+            );
+        }
+    }
 }
 
 #[test]
-fn a_failed_load_after_a_skipped_hash_clears_the_record_and_the_next_search_hashes() {
-    let failures = [
-        (
-            FakeHost {
-                gpu: || Ok(false),
-                ..FakeHost::healthy()
-            },
-            DegradedReason::BackendUnavailable,
-            0,
-        ),
-        (
-            FakeHost {
-                gpu: || anyhow::bail!("backend init failed"),
-                ..FakeHost::healthy()
-            },
-            DegradedReason::ProbeFailed,
-            0,
-        ),
-        (
-            FakeHost {
-                model: || anyhow::bail!("model load failed"),
-                ..FakeHost::healthy()
-            },
-            DegradedReason::ProbeFailed,
-            1,
-        ),
-        (
-            FakeHost {
-                model: || Ok(Arc::new(MockEmbedder::failing_after(0))),
-                ..FakeHost::healthy()
-            },
-            DegradedReason::ProbeFailed,
-            1,
-        ),
-    ];
-    for (failing, reason, loads) in failures {
+fn replacing_either_artifact_during_hashing_withholds_the_record() {
+    for name in ARTIFACT_NAMES {
         let model = SyntheticModel::new();
-        let healthy = FakeHost::healthy();
-        assert!(model.search(&healthy).is_ok());
-        assert_eq!(model.search(&failing).err(), Some(reason));
-        assert_eq!((failing.probes.get(), failing.loads.get()), (0, loads));
-        assert_eq!((model.hashes.get(), model.record_count()), (1, 0));
-        assert!(!model.probe_dir().join("env.ok").exists());
-        assert!(model.search(&healthy).is_ok());
-        assert_eq!((model.hashes.get(), healthy.probes.get()), (2, 2));
+        let result = resolve_artifacts(
+            ArtifactCheck::HashAndRecord,
+            &model.root,
+            &model.spec,
+            Some(&model.records_dir()),
+            || {
+                let verified = cache::cached_artifacts(&model.spec, &model.root)?;
+                let path = model.root.join(name);
+                let replacement = model.root.join("replacement");
+                fs::copy(&path, &replacement)?;
+                fs::rename(replacement, path)?;
+                Ok(verified)
+            },
+        );
+        assert_eq!(result.unwrap().root, model.root);
+        assert_eq!(model.record_count(), 0, "{name}");
+        model.resolve(ArtifactCheck::TrustRecord).unwrap();
+        assert_eq!((model.hashes.get(), model.record_count()), (1, 1), "{name}");
     }
 }

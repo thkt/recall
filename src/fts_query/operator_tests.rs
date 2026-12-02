@@ -4,9 +4,15 @@ fn operator(query: &str) -> KeywordQuery<'static> {
 }
 
 #[test]
-fn operator_query_is_absent_without_uppercase_operators() {
-    assert_eq!(prepare_operator_query("tokio and async"), Ok(None));
-    assert_eq!(prepare_operator_query("\"cats AND dogs\""), Ok(None));
+fn operator_query_is_absent_unless_a_raw_word_is_an_uppercase_operator() {
+    for plain in [
+        "tokio and async",
+        r#""cats AND dogs""#,
+        "^OR +NOT -AND",
+        r#""OR""#,
+    ] {
+        assert_eq!(prepare_operator_query(plain), Ok(None), "{plain}");
+    }
 }
 
 #[test]
@@ -27,6 +33,7 @@ fn operator_match_expression_obeys_precedence_and_recovers_incomplete_input() {
         ("() ( ) alpha OR beta", r#"("alpha" OR "beta")"#),
         ("alpha AND \"beta gamma", r#"("alpha" AND "beta gamma")"#),
         ("hello OR", r#""hello""#),
+        ("alpha ) NOT beta", r#"("alpha" NOT "beta")"#),
         ("alpha AND zz", r#""alpha""#),
         ("alpha OR zz", r#""alpha""#),
         ("alpha NOT zz", r#""alpha""#),
@@ -50,6 +57,7 @@ fn operator_scope_controls_embedding_and_session_exclusions() {
     let gamma = r#""gamma""#;
     for (query, embedding, excluded) in [
         ("alpha NOT zz", "alpha", &[][..]),
+        ("^OR +NOT AND gamma", "OR NOT gamma", &[]),
         (
             "alpha NOT (beta OR gamma)",
             "alpha",
@@ -91,9 +99,12 @@ fn operator_query_rejects_a_not_without_a_usable_left_side() {
 }
 
 #[test]
-fn operator_query_renders_a_chain_of_100_000_nots_without_overflowing_the_stack() {
+fn nesting_is_bounded_and_a_chain_of_100_000_nots_renders_without_stack_overflow() {
     let query = format!("alpha{}", " NOT beta".repeat(100_000));
 
+    let unclosed = "(".repeat(MAX_PAREN_DEPTH) + "alpha NOT beta";
+    assert_eq!(operator(&unclosed).not_operands, [r#""beta""#]);
+    assert!(prepare_operator_query(&format!("({unclosed}")).is_err());
     let rendered = operator(&query);
 
     assert_eq!(rendered.not_operands.len(), 100_000);

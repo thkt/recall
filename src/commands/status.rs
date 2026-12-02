@@ -7,19 +7,7 @@ use crate::commands::{
     ReadIndex, build_markdown, identity_mismatch_note, report_missing_index, resolve_db_path,
 };
 use crate::envelope::CommandOutput;
-use crate::model::{self, ModelHost};
-
-pub(crate) fn run_status(verbose: bool, db_path: &Option<PathBuf>) -> Result<CommandOutput> {
-    run_status_in(verbose, db_path, &model::HOST)
-}
-
-pub(crate) fn run_status_in(
-    verbose: bool,
-    db_path: &Option<PathBuf>,
-    host: &ModelHost<'_>,
-) -> Result<CommandOutput> {
-    run_status_with(verbose, db_path, || host.artifacts_ready())
-}
+use crate::model;
 
 pub(crate) fn run_status_with(
     verbose: bool,

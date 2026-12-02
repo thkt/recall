@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
-use std::ops::RangeInclusive;
+use std::{collections::VecDeque, fmt::Write, ops::RangeInclusive};
 use tracing::warn;
 
 const MAX_WINDOW: i64 = 50;
@@ -33,8 +33,7 @@ fn resolve_session(conn: &Connection, session_id: &str) -> Result<SessionData> {
         "SELECT session_id, source, file_path, project, slug, timestamp \
          FROM sessions WHERE session_id LIKE ?1 ESCAPE '\\' ORDER BY session_id",
     )?;
-    let pattern = like_prefix(session_id);
-    let rows = stmt.query_map([&pattern], |row| {
+    let mut rows = stmt.query_map([like_prefix(session_id)], |row| {
         let source_str: String = row.get(1)?;
         Ok(SessionData {
             session_id: row.get(0)?,
@@ -48,24 +47,25 @@ fn resolve_session(conn: &Connection, session_id: &str) -> Result<SessionData> {
             timestamp: row.get(5)?,
         })
     })?;
-    let matches: Vec<SessionData> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-
-    if matches.is_empty() {
-        return Err(RecallError::Usage(format!("No session found matching '{session_id}'")).into());
+    let first = rows
+        .next()
+        .transpose()?
+        .ok_or_else(|| RecallError::Usage(format!("No session found matching '{session_id}'")))?;
+    let Some(second) = rows.next() else {
+        return Ok(first);
+    };
+    let mut msg = format!("Multiple sessions match '{session_id}':\n");
+    for candidate in [Ok(first), second].into_iter().chain(rows) {
+        let s = candidate?;
+        writeln!(
+            msg,
+            "  {}  {}",
+            ansi::strip_control_chars(&s.session_id),
+            ansi::strip_control_chars(&s.slug)
+        )?;
     }
-    if matches.len() > 1 {
-        let mut msg = format!("Multiple sessions match '{session_id}':\n");
-        for s in &matches {
-            msg.push_str(&format!(
-                "  {}  {}\n",
-                ansi::strip_control_chars(&s.session_id),
-                ansi::strip_control_chars(&s.slug)
-            ));
-        }
-        msg.push_str("Narrow the session ID prefix to match exactly one session");
-        return Err(RecallError::Usage(msg).into());
-    }
-    Ok(matches.into_iter().next().expect("exactly one match"))
+    msg.push_str("Narrow the session ID prefix to match exactly one session");
+    Err(RecallError::Usage(msg).into())
 }
 
 pub(super) fn load(
@@ -130,20 +130,32 @@ pub(super) fn load(
     let rowid = stmt.column_index("rowid")?;
     let role = stmt.column_index("role")?;
     let text = stmt.column_index("text")?;
-    let rows = stmt.query_map([&session.session_id], |row| {
+    let decoded = stmt.query_map([&session.session_id], |row| {
         Ok((row.get(rowid)?, row.get(role)?, row.get(text)?))
     })?;
-    let mut rows: Vec<(i64, String, String)> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-
-    if let Some(w) = &window {
-        let first = rows.partition_point(|(id, ..)| id < w.bounds.start());
-        let end = rows.partition_point(|(id, ..)| id <= w.bounds.end());
-        if first < end {
-            rows.truncate(end.saturating_add(w.radius));
-            rows.drain(..first.saturating_sub(w.radius));
-        } else {
-            rows.clear();
+    let mut rows = Vec::new();
+    let mut preceding = VecDeque::new();
+    let mut remaining = 0;
+    for row in decoded {
+        let row: (i64, String, String) = row?;
+        if let Some(w) = &window {
+            if row.0 < *w.bounds.start() {
+                preceding.push_back(row);
+                if preceding.len() > w.radius {
+                    preceding.pop_front();
+                }
+                continue;
+            }
+            if w.bounds.contains(&row.0) {
+                rows.extend(preceding.drain(..));
+                remaining = w.radius;
+            } else if remaining == 0 {
+                continue;
+            } else {
+                remaining -= 1;
+            }
         }
+        rows.push(row);
     }
     Ok((session, Content::Messages { window, rows }))
 }

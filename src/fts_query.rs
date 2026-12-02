@@ -1,5 +1,5 @@
 use crate::error::RecallError;
-use std::borrow::Cow;
+use std::{borrow::Cow, iter};
 
 mod operator;
 use operator::prepare_operator_query;
@@ -14,16 +14,15 @@ enum Piece<'a> {
     Word(&'a str),
 }
 
-fn scan_tokens(query: &str, stands_alone: fn(char) -> bool) -> Vec<Vec<Piece<'_>>> {
-    let mut tokens: Vec<Vec<Piece<'_>>> = Vec::new();
-    let mut rest = query;
-    loop {
+fn scan_pieces(
+    mut rest: &str,
+    stands_alone: fn(char) -> bool,
+) -> impl Iterator<Item = (bool, Piece<'_>)> + Clone {
+    iter::from_fn(move || {
         let trimmed = rest.trim_start();
         let attached = trimmed.len() == rest.len();
         rest = trimmed;
-        let Some(c) = rest.chars().next() else {
-            break;
-        };
+        let c = rest.chars().next()?;
         let piece = if let Some(after_quote) = rest.strip_prefix('"') {
             let end = after_quote.find('"').unwrap_or(after_quote.len());
             rest = after_quote.get(end + 1..).unwrap_or("");
@@ -39,12 +38,8 @@ fn scan_tokens(query: &str, stands_alone: fn(char) -> bool) -> Vec<Vec<Piece<'_>
             rest = &rest[end..];
             Piece::Word(word)
         };
-        match tokens.last_mut() {
-            Some(token) if attached => token.push(piece),
-            _ => tokens.push(vec![piece]),
-        }
-    }
-    tokens
+        Some((attached, piece))
+    })
 }
 
 fn count_in_words(token: &[Piece<'_>], paren: char) -> usize {
@@ -57,31 +52,6 @@ fn count_in_words(token: &[Piece<'_>], paren: char) -> usize {
         .sum()
 }
 
-fn strip_near_groups(query: &str) -> Vec<Vec<Piece<'_>>> {
-    let mut tokens = Vec::new();
-    let mut paren_depth: usize = 0;
-    for token in scan_tokens(query, |_| false) {
-        let opens_near = match token.first() {
-            Some(Piece::Word(w)) => {
-                let upper = w.to_ascii_uppercase();
-                upper.starts_with("NEAR(") || upper.starts_with("NEAR/")
-            }
-            _ => false,
-        };
-        if opens_near {
-            paren_depth += count_in_words(&token, '(');
-            paren_depth = paren_depth.saturating_sub(count_in_words(&token, ')'));
-            continue;
-        }
-        if paren_depth > 0 {
-            paren_depth = paren_depth.saturating_sub(count_in_words(&token, ')'));
-            continue;
-        }
-        tokens.push(token);
-    }
-    tokens
-}
-
 const FTS5_OPERATORS: &[&str] = &["AND", "OR", "NOT"];
 
 fn is_fts5_operator(token: &str) -> bool {
@@ -90,7 +60,6 @@ fn is_fts5_operator(token: &str) -> bool {
         .any(|op| token.eq_ignore_ascii_case(op))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 enum MatchSegment<'a> {
     Fixed(&'a str),
     Alternatives(Vec<String>),
@@ -98,29 +67,9 @@ enum MatchSegment<'a> {
 
 const MAX_TRIGRAM_COMBINATIONS: usize = 100;
 
-fn trigram_match(segments: &[MatchSegment<'_>]) -> Option<String> {
-    let combinations_counting_short_terms =
-        segments.iter().fold(1usize, |n, segment| match segment {
-            MatchSegment::Fixed(_) => n,
-            MatchSegment::Alternatives(terms) => n.saturating_mul(terms.len()),
-        });
-    let overflow = combinations_counting_short_terms > MAX_TRIGRAM_COMBINATIONS;
-    let mut parts: Vec<String> = Vec::new();
-    for segment in segments {
-        match segment {
-            MatchSegment::Fixed(term) => parts.push(fts_quote(term)),
-            MatchSegment::Alternatives(terms) if !overflow => {
-                let terms = terms
-                    .iter()
-                    .filter(|term| term.chars().count() >= MIN_TRIGRAM_TERM_CHARS)
-                    .map(|t| fts_quote(t))
-                    .collect();
-                parts.extend(join_group(terms, " OR "));
-            }
-            _ => {}
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join(" AND "))
+fn bounded_combinations(previous: usize, fetched: usize) -> Option<usize> {
+    let count = previous.saturating_mul(fetched.max(1));
+    (count <= MAX_TRIGRAM_COMBINATIONS).then_some(count)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -137,8 +86,28 @@ fn plain_terms(query: &str) -> Result<Vec<Piece<'_>>, SanitizeError> {
     if query.trim().is_empty() {
         return Err(SanitizeError::EmptyInput);
     }
-    let mut groups = strip_near_groups(query);
-    for group in &mut groups {
+    let mut scanned = scan_pieces(query, |_| false).peekable();
+    let mut group = Vec::new();
+    let mut terms = Vec::new();
+    let mut near_depth: usize = 0;
+    let mut after_operand = false;
+    let mut pending_operator = None;
+    while let Some((_, first)) = scanned.next() {
+        group.clear();
+        group.push(first);
+        while let Some((_, next)) = scanned.next_if(|(attached, _)| *attached) {
+            group.push(next);
+        }
+        let near = matches!(first, Piece::Word(word) if word.get(..5).is_some_and(|prefix| {
+            prefix.eq_ignore_ascii_case("NEAR(") || prefix.eq_ignore_ascii_case("NEAR/")
+        }));
+        if near {
+            near_depth += count_in_words(&group, '(');
+        }
+        if near || near_depth > 0 {
+            near_depth = near_depth.saturating_sub(count_in_words(&group, ')'));
+            continue;
+        }
         if let [Piece::Word(word)] = group.as_slice() {
             let text = word
                 .trim_start_matches(['^', '+', '-'])
@@ -157,18 +126,15 @@ fn plain_terms(query: &str) -> Result<Vec<Piece<'_>>, SanitizeError> {
             }
         }
         group.retain(|piece| !matches!(piece, Piece::Word("")));
-    }
-    groups.retain(|g| !g.is_empty());
-
-    let operator = |group: &[Piece<'_>]| matches!(group, [Piece::Word(w)] if is_fts5_operator(w));
-    let mut terms = Vec::new();
-    for (i, group) in groups.iter().enumerate() {
-        if !operator(group)
-            || (i > 0
-                && !operator(&groups[i - 1])
-                && groups.get(i + 1).is_some_and(|right| !operator(right)))
+        if let [Piece::Word(op)] = group.as_slice()
+            && is_fts5_operator(op)
         {
-            terms.extend_from_slice(group);
+            pending_operator = after_operand.then_some(Piece::Word(op));
+            after_operand = false;
+        } else if !group.is_empty() {
+            terms.extend(pending_operator.take());
+            terms.extend_from_slice(&group);
+            after_operand = true;
         }
     }
     if terms.is_empty() {
@@ -263,17 +229,15 @@ pub(crate) fn keyword_query<'q>(
 }
 
 fn prepare_match_query(conn: &Connection, query: &str) -> Result<Option<String>, SanitizeError> {
-    let segmented = segment_script_boundaries(query);
-    let keeps_a_trigram_anchor = segmented
-        .split_whitespace()
-        .any(|t| t.chars().count() >= MIN_TRIGRAM_TERM_CHARS);
-    let fts_input = if keeps_a_trigram_anchor {
-        segmented.as_str()
-    } else {
-        query
-    };
-    let terms = plain_terms(fts_input)?;
-    expand_short_terms(conn, &terms)
+    let segmented = (!query.is_ascii()).then(|| segment_script_boundaries(query));
+    let input = segmented
+        .as_deref()
+        .filter(|text| {
+            text.split_whitespace()
+                .any(|term| term.chars().count() >= MIN_TRIGRAM_TERM_CHARS)
+        })
+        .unwrap_or(query);
+    expand_short_terms(conn, &plain_terms(input)?)
 }
 
 fn join_group(mut parts: Vec<String>, separator: &str) -> Option<String> {
@@ -301,6 +265,7 @@ fn expand_short_terms(
         Piece::Word(text) | Piece::Phrase(text) => text.chars().count() >= MIN_TRIGRAM_TERM_CHARS,
     });
     let mut parts = Vec::new();
+    let mut combinations = Some(1);
     for &piece in pieces {
         let token = match piece {
             Piece::Phrase(text) | Piece::Word(text)
@@ -326,11 +291,27 @@ fn expand_short_terms(
             .query_map([&prefix, &bound], |row| row.get::<_, String>(0))
             .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
             .map_err(|e| SanitizeError::VocabLookupFailed(e.to_string()))?;
-        if !terms.is_empty() {
+        combinations = combinations.and_then(|n| bounded_combinations(n, terms.len()));
+        if combinations.is_some() && !terms.is_empty() {
             parts.push(MatchSegment::Alternatives(terms));
         }
     }
-    Ok(trigram_match(&parts))
+    let parts: Vec<_> = parts
+        .into_iter()
+        .filter_map(|part| match part {
+            MatchSegment::Fixed(text) => Some(fts_quote(text)),
+            MatchSegment::Alternatives(terms) if combinations.is_some() => join_group(
+                terms
+                    .into_iter()
+                    .filter(|term| term.chars().count() >= MIN_TRIGRAM_TERM_CHARS)
+                    .map(|term| fts_quote(&term))
+                    .collect(),
+                " OR ",
+            ),
+            MatchSegment::Alternatives(_) => None,
+        })
+        .collect();
+    Ok((!parts.is_empty()).then(|| parts.join(" AND ")))
 }
 
 #[cfg(test)]

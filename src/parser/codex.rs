@@ -8,7 +8,7 @@ use crate::date::days_from_civil;
 
 use super::{
     Message, ParseResult, Role, SessionData, Source, extract_text, parse_iso_timestamp,
-    parse_jsonl_entries, session_id_from_path, update_earliest,
+    parse_jsonl_entries, read_first_string, session_id_from_path, update_earliest,
 };
 
 const CODEX_SKIP_MARKERS: &[&str] = &[
@@ -18,52 +18,43 @@ const CODEX_SKIP_MARKERS: &[&str] = &[
     "# AGENTS.md instructions",
 ];
 
+fn single_tag(value: &Value) -> Option<(&str, &Value)> {
+    let object = value.as_object()?;
+    let mut fields = object.iter();
+    let (tag, payload) = fields.next()?;
+    fields.next().is_none().then_some((tag, payload))
+}
+
 fn codex_automated(payload: &Value) -> bool {
     if matches!(
-        payload.get("thread_source").and_then(Value::as_str),
+        payload["thread_source"].as_str(),
         Some("subagent" | "guardian_review" | "memory_consolidation")
     ) {
         return true;
     }
-    let Some(source) = payload.get("source").and_then(Value::as_object) else {
+    let Some((tag, kind)) = single_tag(&payload["source"]) else {
         return false;
     };
-    if source.len() != 1 {
-        return false;
-    }
-    if matches!(
-        source.get("internal").and_then(Value::as_str),
-        Some("guardian" | "memory_consolidation")
-    ) {
-        return true;
-    }
-    match source.get("subagent") {
-        Some(Value::String(kind)) => {
-            matches!(kind.as_str(), "review" | "compact" | "memory_consolidation")
-        }
-        Some(Value::Object(kind)) if kind.len() == 1 => {
-            if kind.get("other").and_then(Value::as_str) == Some("guardian") {
-                return true;
+    match (tag, kind.as_str()) {
+        ("internal", Some("guardian" | "memory_consolidation"))
+        | ("subagent", Some("review" | "compact" | "memory_consolidation")) => true,
+        ("subagent", None) => match single_tag(kind) {
+            Some(("other", name)) => name == "guardian",
+            Some(("thread_spawn", spawn)) => {
+                spawn["parent_thread_id"].as_str().is_some_and(is_uuid)
+                    && spawn["depth"]
+                        .as_i64()
+                        .is_some_and(|n| i32::try_from(n).is_ok())
             }
-            let Some(spawn) = kind.get("thread_spawn").and_then(Value::as_object) else {
-                return false;
-            };
-            spawn
-                .get("parent_thread_id")
-                .and_then(Value::as_str)
-                .is_some_and(is_uuid)
-                && spawn
-                    .get("depth")
-                    .and_then(Value::as_i64)
-                    .is_some_and(|n| i32::try_from(n).is_ok())
-        }
+            _ => false,
+        },
         _ => false,
     }
 }
 
 pub(super) enum CodexEntry<'a> {
-    Metadata(Option<&'a str>),
-    Message(Role, Option<&'a Value>),
+    Metadata(&'a Value),
+    Message(Role, &'a Value),
 }
 
 pub(super) struct CodexLog {
@@ -101,17 +92,12 @@ impl CodexLog {
                     self.origin.has_records = true;
                     self.origin.automation_observed |= codex_automated(payload);
                 }
-                Some(CodexEntry::Metadata(
-                    payload
-                        .get("cwd")
-                        .and_then(Value::as_str)
-                        .filter(|cwd| !cwd.is_empty()),
-                ))
+                Some(CodexEntry::Metadata(payload))
             }
             "response_item" => {
                 let role = Role::from_db(payload.get("role")?.as_str()?)?;
                 self.origin.has_records = true;
-                Some(CodexEntry::Message(role, payload.get("content")))
+                Some(CodexEntry::Message(role, &payload["content"]))
             }
             _ => None,
         }
@@ -136,16 +122,12 @@ pub fn parse_codex_session(path: &Path) -> Result<Option<ParseResult>> {
             update_earliest(&mut earliest_ts, ts);
         }
         match log.observe(entry)? {
-            CodexEntry::Metadata(cwd) => {
-                if project.is_empty()
-                    && let Some(cwd) = cwd
-                {
-                    project = cwd.to_owned();
-                }
+            CodexEntry::Metadata(payload) => {
+                read_first_string(&mut project, payload, "cwd");
                 None
             }
             CodexEntry::Message(role, content) => {
-                let text = extract_text(content);
+                let text = extract_text(content, None);
                 if text.is_empty() || CODEX_SKIP_MARKERS.iter().any(|m| text.starts_with(m)) {
                     None
                 } else {
@@ -159,10 +141,9 @@ pub fn parse_codex_session(path: &Path) -> Result<Option<ParseResult>> {
         session_id, origin, ..
     } = log;
 
-    let slug = match (&date_slug, &uuid_short) {
+    let slug = match (date_slug, uuid_short) {
         (Some(d), Some(u)) => format!("{d}-{u}"),
-        (Some(d), None) => d.clone(),
-        (None, Some(u)) => u.clone(),
+        (Some(part), None) | (None, Some(part)) => part,
         (None, None) => session_id.chars().take(8).collect(),
     };
 
@@ -183,21 +164,17 @@ pub fn parse_codex_session(path: &Path) -> Result<Option<ParseResult>> {
 }
 
 fn extract_date_from_path(path: &str) -> Option<String> {
-    let segments: Vec<&str> = path.split('/').collect();
-    for window in segments.windows(4) {
-        if window[0] == "sessions"
-            && window[1].len() == 4
-            && window[1].chars().all(|c| c.is_ascii_digit())
-            && window[2].len() == 2
-            && window[3].len() == 2
+    let segments: Vec<_> = path.split('/').collect();
+    for &[dir, year, month, day] in segments.array_windows() {
+        if dir == "sessions"
+            && year.len() == 4
+            && year.bytes().all(|c| c.is_ascii_digit())
+            && month.len() == 2
+            && day.len() == 2
         {
-            return Some(format!("{}-{}-{}", window[1], window[2], window[3]));
+            return Some(format!("{year}-{month}-{day}"));
         }
     }
-    date_from_rollout_name(path)
-}
-
-fn date_from_rollout_name(path: &str) -> Option<String> {
     let name = path.rsplit('/').next()?;
     let date = name.strip_prefix("rollout-")?.get(..10)?;
     let is_shaped = date.bytes().enumerate().all(|(i, b)| match i {
@@ -215,20 +192,19 @@ fn date_from_rollout_name(path: &str) -> Option<String> {
 }
 
 fn extract_uuid_short(filename: &str) -> Option<String> {
-    let parts: Vec<&str> = filename.split('-').collect();
-    for window in parts.windows(5) {
-        if window[0].len() == 8
-            && window[1].len() == 4
-            && window[2].len() == 4
-            && window[3].len() == 4
-            && window[4].len() >= 12
-            && window[0].chars().all(|c| c.is_ascii_hexdigit())
-            && window[1].chars().all(|c| c.is_ascii_hexdigit())
-        {
-            return Some(window[0].to_owned());
-        }
-    }
-    None
+    let parts: Vec<_> = filename.split('-').collect();
+    parts
+        .array_windows()
+        .find_map(|&[short, second, third, fourth, tail]| {
+            (short.len() == 8
+                && [second, third, fourth].iter().all(|part| part.len() == 4)
+                && tail.len() >= 12
+                && short
+                    .bytes()
+                    .chain(second.bytes())
+                    .all(|c| c.is_ascii_hexdigit()))
+            .then(|| short.to_owned())
+        })
 }
 
 #[cfg(test)]
