@@ -124,17 +124,23 @@ echo "{\"degraded\":$degraded,\"data\":{\"results\":[\"private-session\"]}}"
             r["index"],
             json!({"sessions":3,"qa_chunks":5,"embedded":5,"model_ready":true})
         );
+        let cold = query == "slow";
+        assert_eq!(
+            r["modes"].as_object().unwrap().len(),
+            if cold { 4 } else { 2 }
+        );
         for (name, degraded) in [("hybrid", 0), ("keyword_only", 4 - failed)] {
-            let m = &r["modes"][name];
-            assert_eq!(m["runs"], 4);
-            assert_eq!(m["failed"], failed);
-            assert_eq!(m["over_limit"], expected_over);
-            assert_eq!(m["degraded"], degraded);
-        }
-        if query == "slow" {
-            for name in ["hybrid_after_drop", "keyword_only_after_drop"] {
-                assert_eq!(r["modes"][name]["over_limit"], 2);
-                assert!(r["modes"][name]["left_in_memory_fraction"].is_number());
+            for suffix in if cold {
+                &["", "_after_drop"][..]
+            } else {
+                &[""][..]
+            } {
+                let m = &r["modes"][format!("{name}{suffix}")];
+                assert_eq!(m["runs"], 4);
+                assert_eq!(m["failed"], failed);
+                assert_eq!(m["over_limit"], expected_over);
+                assert_eq!(m["degraded"], degraded);
+                assert_eq!(m["left_in_memory_fraction"].is_number(), !suffix.is_empty());
             }
         }
         let output = r.to_string();
