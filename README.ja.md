@@ -8,7 +8,7 @@ Macに保存したClaude CodeとCodexの会話を、キーワードや意味の�
 
 ```sh
 brew install thkt/tap/recall
-recall model download          # 任意。約558 MBのモデルとトークナイザーを取得
+recall model download          # 任意。モデルとトークナイザーは合わせて約590 MB
 recall index
 recall "authentication"
 ```
@@ -38,9 +38,9 @@ recall show abc-123            # 検索結果のセッションIDか、一意に
 | `recall classify --all --dry-run` | セッションの分類をプレビューする。`--dry-run` を外すと適用する |
 | `recall doctor` | 索引やモデルを診断する。提案された修復内容は `--fix` の実行前に確認する |
 
-ログの既定の場所は `~/.claude/projects`、`~/.codex/sessions`、`~/.codex/archived_sessions` です。Codexの圧縮ログ（`.jsonl.zst`）も読めます。保存場所は `RECALL_CLAUDE_DIR`、`RECALL_CODEX_DIR`、`RECALL_CODEX_ARCHIVED_DIR` に絶対パスを指定して変更できます。`RECALL_CODEX_DIR` を変更した場合、アーカイブも索引に含めるにはその場所を明示してください。
+Claudeのログは通常 `~/.claude/projects` から読みます。`CLAUDE_CONFIG_DIR` を設定すると、その配下の `projects` を使います。`RECALL_CLAUDE_DIR` に絶対パスを指定すると、そちらが優先されます。Codexのログは通常 `~/.codex/sessions` と `~/.codex/archived_sessions` から読み、圧縮ログ（`.jsonl.zst`）も対象です。`RECALL_CODEX_DIR` で場所を変更した場合、アーカイブも索引に含めるには `RECALL_CODEX_ARCHIVED_DIR` にその絶対パスを指定してください。
 
-ログの保存先を最後まで走査すると、削除済みのログに対応するセッションを索引から取り除きます。最後まで走査できなかったソースでは、この削除を見送ります。スクリプトでは `--json` を使い、終了コードが0でも `degraded` と `notes` を確認してください。オプションの一覧は `recall --help` と `recall <command> --help` で確認できます。
+ログの保存先を最後まで走査すると、削除済みのログに対応するセッションを索引から取り除きます。ディレクトリの中身を最後まで列挙できなかった場合、そのソースの削除処理は見送ります。Codexの保存先が片方だけ見つからない場合は、そこのセッションを索引に残し、もう片方で走査が完了すれば削除済みのログを索引に反映します。スクリプトでは `--json` を使い、終了コードが0でも `degraded` と `notes` を確認してください。オプションの一覧は `recall --help` と `recall <command> --help` で確認できます。
 
 ### 既存の索引を使う場合
 
@@ -65,9 +65,14 @@ recall show abc-123            # 検索結果のセッションIDか、一意に
 ```sh
 git submodule update --init --recursive
 cargo build --release --locked
-cargo nextest run --profile ci --locked
+cargo test --locked
+cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
 
-静的検査と公開モデルのテストは [CIの設定](.github/workflows/ci.yml)、ネイティブ依存関係の更新手順は [vendor/README.md](vendor/README.md) を参照してください。
+[ベンチマーク](benchmarks/)では、指定したバイナリで索引作成や検索にかかる時間を計測できます。引数は `cargo run --locked --example measure-index -- --help` と `cargo run --locked --example measure-search -- --help` で確認してください。
+
+モデルの切り替えと切り戻しを検証するには、`RECALL_GEMMA_TEST_ARTIFACT_DIR` に `model.gguf` と `tokenizer.json` があるディレクトリを、`RECALL_GEMMA_TEST_WORK_DIR` にまだ存在しない作業先のパスを指定します。`cargo test --locked --test verify-gemma-independent -- --ignored` で実行できます。別途ビルドしたバイナリを検証する場合は `RECALL_TEST_BINARY` で指定してください。
+
+nextestと公開モデルのテストは [CIの設定](.github/workflows/ci.yml)、ネイティブ依存関係の更新手順は [vendor/README.md](vendor/README.md) を参照してください。
 
 [arjunkmrm/recall](https://github.com/arjunkmrm/recall) に着想を得て開発しました。[MITライセンス](LICENSE)で公開しています。

@@ -8,7 +8,7 @@ Search past Claude Code and Codex conversations on your Mac by keyword or meanin
 
 ```sh
 brew install thkt/tap/recall
-recall model download          # optional: ~558 MB plus the tokenizer
+recall model download          # optional: ~590 MB for the model and tokenizer
 recall index
 recall "authentication"
 ```
@@ -38,9 +38,9 @@ With embeddings, recall combines keyword and vector ranks and favors recent sess
 | `recall classify --all --dry-run` | Preview session classifications. Remove `--dry-run` to apply them. |
 | `recall doctor` | Diagnose index or model problems. Review its suggested repairs before using `--fix`. |
 
-The default log directories are `~/.claude/projects`, `~/.codex/sessions` and `~/.codex/archived_sessions`. Codex logs can be plain or compressed (`.jsonl.zst`). Override the directories with absolute paths in `RECALL_CLAUDE_DIR`, `RECALL_CODEX_DIR` and `RECALL_CODEX_ARCHIVED_DIR`. Setting a custom Codex sessions directory also requires explicitly selecting the archive if you want it indexed.
+Claude logs default to `~/.claude/projects`, or `$CLAUDE_CONFIG_DIR/projects` when configured. Set `RECALL_CLAUDE_DIR` to override either location. Codex logs can be plain or compressed (`.jsonl.zst`). They default to `~/.codex/sessions` and `~/.codex/archived_sessions`. If you set `RECALL_CODEX_DIR`, also set `RECALL_CODEX_ARCHIVED_DIR` to include an archive. Use absolute paths for these overrides.
 
-A complete scan removes indexed sessions whose logs have been deleted. If a source cannot be fully scanned, recall skips this cleanup for that source. For scripts, use `--json` and check `degraded` and `notes` even on exit code 0. See `recall --help` or `recall <command> --help` for options.
+A complete scan removes indexed sessions whose logs have been deleted. If directory enumeration is incomplete, recall skips cleanup for that source. If one Codex root is missing, recall preserves sessions under it and reconciles the other root after a complete scan. For scripts, use `--json` and check `degraded` and `notes` even on exit code 0. See `recall --help` or `recall <command> --help` for options.
 
 ### Existing indexes
 
@@ -65,9 +65,14 @@ Source builds require Apple Silicon, Rust (see [Cargo.toml](Cargo.toml)), CMake 
 ```sh
 git submodule update --init --recursive
 cargo build --release --locked
-cargo nextest run --profile ci --locked
+cargo test --locked
+cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
 
-See the [CI workflow](.github/workflows/ci.yml) for lint and public-model tests, and the [backend instructions](vendor/README.md) for native dependency updates.
+The [benchmarks](benchmarks/) run against a binary you specify. Use `cargo run --locked --example measure-index -- --help` or `cargo run --locked --example measure-search -- --help` for arguments.
+
+To verify model migration and rollback, set `RECALL_GEMMA_TEST_ARTIFACT_DIR` to the directory containing `model.gguf` and `tokenizer.json`, and `RECALL_GEMMA_TEST_WORK_DIR` to a path that does not yet exist. Run `cargo test --locked --test verify-gemma-independent -- --ignored`. Set `RECALL_TEST_BINARY` to test a separately built executable.
+
+See the [CI workflow](.github/workflows/ci.yml) for the nextest suite and public-model checks, and the [backend instructions](vendor/README.md) for native dependency updates.
 
 Inspired by [arjunkmrm/recall](https://github.com/arjunkmrm/recall). [MIT license](LICENSE).
