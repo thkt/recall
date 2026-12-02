@@ -8,10 +8,7 @@ use clap::Args;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use crate::commands::{
-    open_or_create_db, resolve_db_path, search_degraded_note,
-    try_load_embedder_cached_with_reporter,
-};
+use crate::commands::{open_or_create_db, resolve_db_path, search_degraded_note};
 use crate::db::{Compaction, compact, fix_orphan_embeddings};
 use crate::embedding::Embed;
 use crate::envelope::{CommandOutput, Note};
@@ -68,7 +65,8 @@ pub(crate) fn index_and_report(
 }
 
 pub(crate) fn index_embedder(host: &ModelHost<'_>) -> Result<Arc<dyn Embed>, DegradedReason> {
-    try_load_embedder_cached_with_reporter(|| host.load_cached(), |_: &str| {})
+    host.load_cached()
+        .inspect_err(DegradedReason::log_load_failure)
 }
 
 #[derive(Default)]

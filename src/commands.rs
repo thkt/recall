@@ -12,7 +12,7 @@ use crate::db;
 use crate::embedding::Embed;
 use crate::envelope::Note;
 use crate::error::RecallError;
-use crate::model::{self, DegradedReason, EmbedderDegraded, record_degraded};
+use crate::model::{self, DegradedReason};
 use crate::parser::SessionData;
 use crate::runtime::{create_private_file, home_dir, info as cli_info};
 
@@ -83,37 +83,20 @@ pub(crate) fn resolve_db_path(db_path: &Option<PathBuf>) -> Result<PathBuf> {
         .join("recall.db"))
 }
 
-pub(crate) fn try_load_embedder_cached_with<F>(
-    open_embedder: F,
-) -> Result<Arc<dyn Embed>, DegradedReason>
-where
-    F: FnOnce() -> Result<Arc<dyn Embed>, DegradedReason>,
-{
-    try_load_embedder_cached_with_reporter(open_embedder, cli_info)
-}
-
-pub(crate) fn try_load_embedder_cached_with_reporter<F, I>(
-    open_embedder: F,
-    mut report_info: I,
-) -> Result<Arc<dyn Embed>, DegradedReason>
-where
-    F: FnOnce() -> Result<Arc<dyn Embed>, DegradedReason>,
-    I: FnMut(&str),
-{
-    open_embedder().inspect_err(|&reason| {
+pub(crate) fn report_model_load(
+    loaded: Result<Arc<dyn Embed>, DegradedReason>,
+    report_info: impl FnOnce(&str),
+) -> Result<Arc<dyn Embed>, DegradedReason> {
+    loaded.inspect_err(|&reason| {
         if let Some(note) = search_degraded_note(reason) {
             report_info(&note);
         }
-        if reason != DegradedReason::NotInstalled {
-            record_degraded(reason);
-        }
+        reason.log_load_failure();
     })
 }
 
 pub(crate) fn search_degraded_note(reason: DegradedReason) -> Option<String> {
-    EmbedderDegraded(reason)
-        .user_note()
-        .map(|note| format!("note: {note}."))
+    reason.user_note().map(|note| format!("note: {note}."))
 }
 
 #[cfg(test)]

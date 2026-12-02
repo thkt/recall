@@ -15,7 +15,7 @@ use crate::date::format_timestamp;
 use crate::embedding::Embed;
 use crate::envelope::{CommandOutput, Note};
 use crate::error::RecallError;
-use crate::model::{self, DegradedReason, EmbedderDegraded};
+use crate::model::{self, DegradedReason};
 use crate::parser::Source;
 use crate::runtime::{done, warning};
 use crate::{ansi, search};
@@ -166,7 +166,7 @@ fn run_search_observing_keyword_search(
             .map(identity_mismatch_note)
             .or_else(|| {
                 let reason = loaded.as_ref()?.as_ref().err()?;
-                let message = EmbedderDegraded(*reason).user_note()?;
+                let message = reason.user_note()?;
                 Some(Note::shown(format!(
                     "semantic search unavailable: {message}"
                 )))

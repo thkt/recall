@@ -27,7 +27,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::commands::try_load_embedder_cached_with;
+use crate::commands::report_model_load;
 use crate::model::{ModelHost, download_and_verify_model, handle_probe_if_needed};
 use crate::runtime::init_subscriber;
 use anyhow::Result;
@@ -199,7 +199,7 @@ fn dispatch(
         }
         Some(Command::Search(args)) => {
             commands::search::run_search_with(args, &cli.db_path, || {
-                try_load_embedder_cached_with(|| host.load_cached())
+                report_model_load(host.load_cached(), runtime::info)
             })
         }
         Some(Command::Show {

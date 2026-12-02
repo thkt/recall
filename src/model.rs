@@ -190,10 +190,9 @@ impl fmt::Display for DegradedReason {
     }
 }
 pub const DOWNLOAD_COMMAND: &str = "recall model download";
-pub struct EmbedderDegraded(pub DegradedReason);
-impl EmbedderDegraded {
-    pub fn user_note(&self) -> Option<String> {
-        match self.0 {
+impl DegradedReason {
+    pub fn user_note(self) -> Option<String> {
+        match self {
             #[cfg(test)]
             DegradedReason::Disabled => None,
             DegradedReason::NotInstalled => Some(format!(
@@ -204,9 +203,12 @@ impl EmbedderDegraded {
             }
         }
     }
-}
-pub fn record_degraded(reason: DegradedReason) {
-    tracing::warn!(%reason,stage="embedder load","semantic search unavailable");
+
+    pub fn log_load_failure(&self) {
+        if *self != Self::NotInstalled {
+            tracing::warn!(reason = %self, stage="embedder load", "semantic search unavailable");
+        }
+    }
 }
 pub fn degrade_with_warn<E: fmt::Display>(
     stage: &'static str,
