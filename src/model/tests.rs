@@ -348,7 +348,7 @@ impl FakeHost {
 }
 
 pub(super) fn search_loader(host: &ModelHost<'_>) -> Result<Arc<dyn Embed>, DegradedReason> {
-    host.load_for_search()
+    host.load_cached()
 }
 
 #[test]
@@ -387,8 +387,8 @@ fn probe_record_transitions_from_cold_to_trusted_and_stays_disabled_after_a_cras
         },
     };
 
-    host.load_for_search().unwrap();
-    host.load_for_search().unwrap();
+    host.load_cached().unwrap();
+    host.load_cached().unwrap();
     assert_eq!((probes.get(), loads.get(), model.calls()), (1, 2, 2));
     assert!(
         records.may_skip(),
@@ -401,7 +401,7 @@ fn probe_record_transitions_from_cold_to_trusted_and_stays_disabled_after_a_cras
 
     drop(records.begin_skipped_load().unwrap());
     for count in [3, 4] {
-        host.load_for_search().unwrap();
+        host.load_cached().unwrap();
         assert_eq!(probes.get(), count);
         assert!(!probe_dir.join("env.ok").exists());
     }
@@ -409,7 +409,7 @@ fn probe_record_transitions_from_cold_to_trusted_and_stays_disabled_after_a_cras
         probe_records: &|| None,
         ..host
     }
-    .load_for_search()
+    .load_cached()
     .unwrap();
     assert_eq!((probes.get(), loads.get(), model.calls()), (5, 6, 3));
 }

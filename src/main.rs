@@ -199,7 +199,7 @@ fn dispatch(
         }
         Some(Command::Search(args)) => {
             commands::search::run_search_with(args, &cli.db_path, || {
-                try_load_embedder_cached_with(|| host.load_for_search())
+                try_load_embedder_cached_with(|| host.load_cached())
             })
         }
         Some(Command::Show {

@@ -329,7 +329,7 @@ impl ModelHost<'_> {
         self.load(ArtifactCheck::HashAndRecord)
     }
 
-    pub(crate) fn load_for_search(&self) -> Result<Arc<dyn Embed>, DegradedReason> {
+    pub(crate) fn load_cached(&self) -> Result<Arc<dyn Embed>, DegradedReason> {
         self.load(ArtifactCheck::TrustRecord)
     }
 
