@@ -121,6 +121,8 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum ModelCommand {
+    /// Keep the model ready for incremental index commands until interrupted.
+    Serve,
     /// Download the embedding model and verify it loads.
     Download,
     /// Print the selected pinned manifest for archiving, updates, or rollback.
@@ -183,6 +185,10 @@ fn dispatch(
         }
         Some(Command::Rebuild { embed_flags }) => {
             commands::index::index_and_report(&cli.db_path, true, &embed_flags, host)
+        }
+        Some(Command::Model(ModelCommand::Serve)) => {
+            model::resident::serve(host)?;
+            Ok(CommandOutput::ok(String::new(), serde_json::Value::Null))
         }
         Some(Command::Model(ModelCommand::Download)) => {
             download()?;

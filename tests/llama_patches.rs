@@ -191,9 +191,9 @@ fn syncing_a_staged_tree_rewrites_only_differing_files_and_keeps_the_modificatio
 }
 
 #[test]
-fn the_linked_llama_cpp_build_reports_the_vocabulary_loading_backport_among_its_applied_patches() {
+fn the_linked_llama_cpp_build_no_longer_applies_the_upstream_vocabulary_loading_patch() {
     assert!(
-        llama_cpp_sys_2::APPLIED_PATCHES.contains(&"0001-llama-30679-faster-vocab-load.patch"),
+        !llama_cpp_sys_2::APPLIED_PATCHES.contains(&"0001-llama-30679-faster-vocab-load.patch"),
         "APPLIED_PATCHES = {:?}",
         llama_cpp_sys_2::APPLIED_PATCHES
     );

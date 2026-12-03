@@ -23,7 +23,7 @@ pub(crate) struct ResolvedArtifacts {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FileIdentity {
+pub(super) struct FileIdentity {
     dev: u64,
     ino: u64,
     size: u64,
@@ -53,7 +53,7 @@ fn file_identity(path: &Path) -> io::Result<FileIdentity> {
     })
 }
 
-fn current_identities(root: &Path) -> Option<[FileIdentity; 2]> {
+pub(super) fn current_identities(root: &Path) -> Option<[FileIdentity; 2]> {
     let read = |name: &str| file_identity(&root.join(name));
     match read(ARTIFACT_NAMES[0]).and_then(|model| Ok([model, read(ARTIFACT_NAMES[1])?])) {
         Ok(identities) => Some(identities),

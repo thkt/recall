@@ -23,6 +23,7 @@ impl From<anyhow::Error> for EmbedError {
     }
 }
 
+#[derive(Clone)]
 pub struct ChunkedEmbedding(Vec<Vec<f32>>);
 impl ChunkedEmbedding {
     pub fn try_new(chunks: Vec<Vec<f32>>) -> Result<Self, EmbedError> {
@@ -31,18 +32,24 @@ impl ChunkedEmbedding {
         }
         Ok(Self(chunks))
     }
+    pub fn into_chunks(self) -> Vec<Vec<f32>> {
+        self.0
+    }
     pub fn chunks(&self) -> &[Vec<f32>] {
         &self.0
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EmbedOptions {
     pub token_budget: Option<usize>,
     pub forward_pause: Option<Duration>,
 }
 
 pub trait Embed: Send + Sync {
+    fn probe_document(&self) -> Result<(), EmbedError> {
+        self.embed_document("probe").map(drop)
+    }
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbedError>;
     fn embed_document(&self, text: &str) -> Result<ChunkedEmbedding, EmbedError>;
     fn embed_documents_batch(

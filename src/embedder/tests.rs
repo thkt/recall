@@ -810,3 +810,40 @@ fn indexing_stores_each_embedding_component_times_300_rounded_into_int8() {
     expected[..11].copy_from_slice(&[30, -60, 113, -113, 127, 127, -127, 127, -127, 0, 0]);
     assert_eq!(stored, bytemuck::cast_slice::<i8, u8>(&expected));
 }
+
+#[test]
+fn identical_text_is_inferred_once_and_saved_for_every_chunk() {
+    let (_dir, mut conn) = setup_test_db();
+    seed_chunks(&conn, 4, |id| {
+        if id % 2 == 0 { "abc" } else { "ABC" }.to_owned()
+    });
+    let model = MockEmbedder::with_vectors_per_text(2);
+    let result = embed_pending(&mut conn, &model).unwrap();
+    assert_eq!(model.calls(), 2);
+    assert_eq!(result.embedded, 4);
+    assert_eq!(vec_chunk_count(&conn), 8);
+    let mut stmt = conn
+        .prepare(
+            "SELECT v.embedding, c.content, v.sub_idx FROM vec_chunks v
+         JOIN qa_chunks c ON c.id = v.chunk_id AND v.rowid BETWEEN c.vec_rowid_lo AND c.vec_rowid_hi
+         ORDER BY c.id, v.sub_idx",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |row| row.try_into())
+        .unwrap()
+        .collect::<SqlResult<Vec<(Vec<u8>, String, i64)>>>()
+        .unwrap();
+    assert_eq!(rows.len(), 8);
+    for (bytes, text, sub_idx) in rows {
+        let window = if sub_idx == 0 {
+            text
+        } else {
+            format!("{text}#{sub_idx}")
+        };
+        assert_eq!(
+            bytes,
+            quantize_int8(&MockEmbedder::deterministic_vector(&window))
+        );
+    }
+}

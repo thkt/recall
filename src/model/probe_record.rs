@@ -23,7 +23,7 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    fn host(model_identity: &str) -> io::Result<Self> {
+    pub(super) fn host(model_identity: &str) -> io::Result<Self> {
         let binary = fs::metadata(env::current_exe()?)?;
         let modified = binary
             .modified()?

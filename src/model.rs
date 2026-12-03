@@ -24,6 +24,7 @@ mod artifact_record;
 mod cache;
 mod probe_record;
 mod record;
+pub(crate) mod resident;
 use artifact_record::resolve_artifacts;
 pub(crate) use artifact_record::{ArtifactCheck, ResolvedArtifacts};
 pub(crate) use probe_record::ProbeRecords;
@@ -66,7 +67,7 @@ impl Default for ModelSpec {
             document_prefix: "title: none | text: ".into(),
             pooling: "mean-l2-noncausal".into(),
             implementation: "recall-gemma-llama-v1".into(),
-            backend_revision: "1b70350c92563449576bcbbf552994b1d1ed847d".into(),
+            backend_revision: "ee4671584cbb7da8a281e7ee846c61083fb63f58".into(),
             bindings_revision: "849e04446cb7b6a1fe3cee650e635a081ec072be".into(),
         }
     }
@@ -100,7 +101,7 @@ impl ModelSpec {
             "unsupported encoder implementation or pooling"
         );
         ensure!(
-            self.backend_revision == "1b70350c92563449576bcbbf552994b1d1ed847d"
+            self.backend_revision == "ee4671584cbb7da8a281e7ee846c61083fb63f58"
                 && self.bindings_revision == "849e04446cb7b6a1fe3cee650e635a081ec072be",
             "manifest requires a different encoder backend; use its matching binary"
         );

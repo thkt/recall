@@ -230,3 +230,73 @@ fn public_model_cli_contract_no_shared_word_ranks_target_first_if_index_is_healt
         indexed["degraded"]
     );
 }
+
+#[test]
+#[ignore = "requires explicitly staged public artifacts and a GPU"]
+fn resident_model_indexes_an_append_before_semantic_search() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Child, Stdio};
+
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let artifacts = env::var_os("RECALL_GEMMA_TEST_ARTIFACT_DIR").unwrap();
+    let dir = TempDir::new_in("/tmp").unwrap();
+    let root = dir.path();
+    let invoke = || {
+        let mut command = cli(root);
+        command.env("RECALL_MODEL_DIR", &artifacts);
+        command
+    };
+    fixture(root);
+    let initial = value(&run(invoke().args(["index", "--json"])));
+    assert_eq!(initial["degraded"], false);
+    let mut server = Server(
+        invoke()
+            .args(["model", "serve"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let ready = BufReader::new(server.0.stderr.take().unwrap())
+        .lines()
+        .map(Result::unwrap)
+        .any(|line| line.starts_with("Model ready"));
+    assert!(ready);
+    let mut log = fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("claude/public.jsonl"))
+        .unwrap();
+    writeln!(log, r#"{{"type":"user","message":{{"role":"user","content":"How do I reset a forgotten password?"}}}}"#).unwrap();
+    let update = run(invoke().args(["index", "--json", "--verbose"]));
+    assert!(String::from_utf8_lossy(&update.stderr).contains("using resident embedding model"));
+    let indexed = value(&update);
+    assert_eq!(indexed["degraded"], false);
+    assert_eq!(indexed["data"]["embedded"], 1);
+    assert_eq!(
+        indexed["data"]["observations"]["counts"]["embeddings_reused_committed"],
+        1
+    );
+    drop(server);
+    for query in ["forgotten password", "locked out after losing credentials"] {
+        let result = value(&run(invoke().args(["search", query, "--json"])));
+        assert_eq!(result["degraded"], false);
+        let first = &result["data"]["results"][0];
+        assert_eq!(first["session_id"], "public");
+        assert!(
+            first["excerpt"]
+                .as_str()
+                .unwrap()
+                .contains("forgotten password")
+        );
+    }
+    assert_eq!(
+        value(&run(invoke().args(["index", "--json"])))["degraded"],
+        false
+    );
+}

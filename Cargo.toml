@@ -36,6 +36,7 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 thiserror = "2"
 # Codex compresses older session logs to `.jsonl.zst`; zstd-sys builds libzstd from source and links it statically.
 zstd = { version = "0.14.3", default-features = false }
+self_cell = "1"
 
 [dev-dependencies]
 # Reads `APPLIED_PATCHES` to check the linked llama.cpp build carries the patches.

@@ -120,19 +120,20 @@ fn public_model_contract() {
         }
     }
     {
-        let model = gemma.model.lock().unwrap();
-        assert!(Gemma::encode(&model, &[], &EmbedOptions::default()).is_err());
+        let mut model = gemma.model.lock().unwrap();
+        assert!(Gemma::encode(&mut model, &[], &EmbedOptions::default()).is_err());
         for target in [511, 512, 513, 8192, 8193] {
-            let tokens = query_boundary(&gemma, &model, target);
+            let tokens = query_boundary(&gemma, model.borrow_owner(), target);
             if target == 513 {
                 // why-not: no inference at the other lengths; it is quadratic on CPU CI, and M3 measures full length
                 unit_vector(
-                    &Gemma::encode(&model, &[(0, tokens)], &EmbedOptions::default()).unwrap()[0],
+                    &Gemma::encode(&mut model, &[(0, tokens)], &EmbedOptions::default()).unwrap()
+                        [0],
                 );
             }
         }
         let long = format!("  {} 終端TAIL\n", "日本語🙂 e\u{301} token ".repeat(2500));
-        check_document_windows(&gemma, &model, &long);
+        check_document_windows(&gemma, model.borrow_owner(), &long);
     }
     assert!(gemma.tokenizer.get().unwrap().is_ok());
     let broken = Gemma {

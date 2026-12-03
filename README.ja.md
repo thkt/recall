@@ -27,6 +27,8 @@ recall show abc-123                # セッションIDまたは一意に特定�
 
 ## 索引
 
+索引を頻繁に更新する場合は、モデルのダウンロード後に別のターミナルで `recall model serve` を起動してください。「Model ready」と表示されたら、いつものターミナルで `recall index` を実行します。読み込み済みのモデルを使い、追記分の埋め込みを保存してから終了します。モデルを解放するには、サーバーを起動したターミナルで Ctrl-C を押してください。
+
 | ログ | 既定の場所 | 変更する環境変数 |
 | --- | --- | --- |
 | Claude Code | `~/.claude/projects` または `$CLAUDE_CONFIG_DIR/projects` | `RECALL_CLAUDE_DIR` |

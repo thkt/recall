@@ -1003,6 +1003,27 @@ fn legacy_ranges_are_backfilled_only_when_every_stored_chunk_matches_in_order() 
 }
 
 #[test]
+fn legacy_long_chunks_keep_their_vectors_when_source_ranges_are_backfilled() {
+    let (_dir, mut conn) = setup_test_db();
+    seed_session(&conn, "s1");
+    let body = "界".repeat(3_000);
+    let row = seed_message(&conn, "user", &body);
+    seed_legacy_chunk(&conn, 1, &body);
+    let vectors = vector_rows_with_ids_and_generations(&conn);
+    assert_eq!(backfill_rowid_ranges(&mut conn).unwrap(), 1);
+    assert_eq!(
+        conn.query_row(
+            "SELECT src_rowid_lo, src_rowid_hi FROM qa_chunks WHERE id = 1",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        )
+        .unwrap(),
+        (row, row)
+    );
+    assert_eq!(vector_rows_with_ids_and_generations(&conn), vectors);
+}
+
+#[test]
 fn invalid_legacy_columns_abort_without_marking_sessions_or_backfilling_ranges() {
     for (column, corrupt) in [
         (

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::result::Result as StdResult;
 
 use crate::batch::split_batch;
@@ -60,12 +60,38 @@ struct BatchEmbedder<'a> {
 
 impl BatchEmbedder<'_> {
     fn infer(&mut self, batch: &[PendingChunk]) -> StdResult<Vec<ChunkedEmbedding>, EmbedError> {
-        let texts: Vec<&str> = batch.iter().map(|chunk| chunk.content.as_str()).collect();
+        let mut positions = HashMap::with_capacity(batch.len());
+        let mut texts = Vec::with_capacity(batch.len());
+        let mut owners = Vec::with_capacity(batch.len());
+        for chunk in batch {
+            let text = chunk.content.as_str();
+            owners.push(*positions.entry(text).or_insert_with(|| {
+                texts.push(text);
+                texts.len() - 1
+            }));
+        }
         self.observer.update_count("inference_batches", |n| n + 1);
         self.observer
             .update_count("inference_chunks", |n| n + batch.len());
         let inference = self.observer.stage("inference");
-        let result = self.embedder.embed_documents_batch(&texts, self.options);
+        let result = self
+            .embedder
+            .embed_documents_batch(&texts, self.options)
+            .and_then(|vectors| {
+                if vectors.len() != texts.len() {
+                    return Err(anyhow::anyhow!(
+                        "embedding batch returned the wrong number of documents"
+                    )
+                    .into());
+                }
+                if vectors.len() == batch.len() {
+                    return Ok(vectors);
+                }
+                Ok(owners
+                    .into_iter()
+                    .map(|index| vectors[index].clone())
+                    .collect())
+            });
         inference.finish(if result.is_ok() {
             "complete; not saved"
         } else {
