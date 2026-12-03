@@ -163,3 +163,91 @@ pub(crate) fn serve(host: &ModelHost<'_>) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{embedder::MockEmbedder, model::tests::FakeHost};
+    use std::{
+        env,
+        process::Command,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn resident_serves_embeddings_over_a_private_socket() {
+        // Isolate the cache environment and the long-lived server in a test subprocess.
+        if env::var_os("__RECALL_RESIDENT_TEST").is_none() {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            fs::write(dir.path().join("model.gguf"), b"test weights").unwrap();
+            fs::write(dir.path().join("tokenizer.json"), b"{}").unwrap();
+            let status = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "model::resident::tests::resident_serves_embeddings_over_a_private_socket",
+                    "--nocapture",
+                ])
+                .env("__RECALL_RESIDENT_TEST", "1")
+                .env("HF_HOME", dir.path())
+                .env("RECALL_MODEL_DIR", dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let root = cache_dir();
+        assert!(connect().is_none());
+        let server = thread::spawn(move || {
+            let host = FakeHost {
+                model: || Ok(Arc::new(MockEmbedder::failing_on_text("bad input"))),
+                ..FakeHost::healthy()
+            };
+            host.serve(&root, &root.join("records"), serve).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let client = loop {
+            if let Some(client) = connect() {
+                break client;
+            }
+            assert!(
+                !server.is_finished() && Instant::now() < deadline,
+                "resident server did not start"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        let expected = MockEmbedder::new();
+        client.probe_document().unwrap();
+        assert_eq!(
+            client.embed_query("query").unwrap(),
+            expected.embed_query("query").unwrap()
+        );
+        assert_eq!(
+            client.embed_document("one").unwrap().chunks(),
+            expected.embed_document("one").unwrap().chunks()
+        );
+        let options = EmbedOptions {
+            token_budget: Some(512),
+            forward_pause: Some(Duration::from_millis(1)),
+        };
+        assert!(
+            client
+                .embed_documents_batch(&["bad input"], &options)
+                .err()
+                .expect("resident must return the inference error")
+                .to_string()
+                .contains("bad input")
+        );
+        let documents = client
+            .embed_documents_batch(&["first", "second"], &options)
+            .unwrap();
+        assert_eq!(documents.len(), 2);
+        for (document, text) in documents.iter().zip(["first", "second"]) {
+            assert_eq!(
+                document.chunks(),
+                expected.embed_document(text).unwrap().chunks()
+            );
+        }
+    }
+}

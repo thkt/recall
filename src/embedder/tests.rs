@@ -274,9 +274,9 @@ fn batch_splitting_stops_after_two_failures_and_retries_only_the_failing_half() 
     }
 }
 
-struct AfterInference<F: Fn(&mut [ChunkedEmbedding])>(F);
+struct AfterInference<F: Fn(&mut Vec<ChunkedEmbedding>)>(F);
 
-impl<F: Fn(&mut [ChunkedEmbedding]) + Send + Sync> Embed for AfterInference<F> {
+impl<F: Fn(&mut Vec<ChunkedEmbedding>) + Send + Sync> Embed for AfterInference<F> {
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
         MockEmbedder::new().embed_query(text)
     }
@@ -294,6 +294,22 @@ impl<F: Fn(&mut [ChunkedEmbedding]) + Send + Sync> Embed for AfterInference<F> {
         (self.0)(&mut result);
         Ok(result)
     }
+}
+
+#[test]
+fn incomplete_batch_leaves_its_chunks_pending() {
+    let (_dir, mut conn) = setup_test_db();
+    seed_chunks(&conn, 2, |id| format!("document {id}"));
+    let result = embed_pending(
+        &mut conn,
+        &AfterInference(|vectors| {
+            vectors.pop();
+        }),
+    )
+    .unwrap();
+    assert_eq!((result.embedded, result.failed_count), (0, 2));
+    assert_eq!(pending_count(&conn).unwrap(), 2);
+    assert_eq!(vec_chunk_count(&conn), 0);
 }
 
 fn saved_vector(conn: &Connection, id: i64) -> (i64, Vec<u8>) {
