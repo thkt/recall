@@ -9,10 +9,10 @@ fn real_model_boundaries_coverage_and_frozen_query_parity() {
     let (gemma, _) = verified_model();
     let mut checks = Vec::new();
     {
-        let model = gemma.model.lock().unwrap();
+        let mut model = gemma.model.lock().unwrap();
         for target in [511, 512, 513, 8192, 8193] {
-            let t = query_boundary(&gemma, &model, target);
-            let v = Gemma::encode(&model, &[(0, t)], &EmbedOptions::default()).unwrap();
+            let t = query_boundary(&gemma, model.borrow_owner(), target);
+            let v = Gemma::encode(&mut model, &[(0, t)], &EmbedOptions::default()).unwrap();
             assert_eq!(v[0].len(), 768);
             checks.push(serde_json::json!({"original_tokens":target,"encoded_tokens":target.min(MAX_TOKENS),"passed":true}));
         }
@@ -20,7 +20,7 @@ fn real_model_boundaries_coverage_and_frozen_query_parity() {
             "  {} 終端確認TAIL\n",
             "日本語🙂 e\u{301} token ".repeat(2500)
         );
-        let windows = check_document_windows(&gemma, &model, &doc);
+        let windows = check_document_windows(&gemma, model.borrow_owner(), &doc);
         checks.push(serde_json::json!({"long_document_UTF8_bytes":doc.len(),"windows":windows,"all_bytes_covered":true,"all_retokenized_within_8192":true}));
     }
     let input = env::var_os("RECALL_GEMMA_TEST_QUERIES").expect("frozen independent query input");

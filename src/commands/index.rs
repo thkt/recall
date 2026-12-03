@@ -12,7 +12,7 @@ use crate::commands::{open_or_create_db, resolve_db_path, search_degraded_note};
 use crate::db::{Compaction, compact, fix_orphan_embeddings};
 use crate::embedding::Embed;
 use crate::envelope::{CommandOutput, Note};
-use crate::model::{DegradedReason, ModelHost, degrade_with_warn};
+use crate::model::{DegradedReason, ModelHost, degrade_with_warn, resident};
 use crate::runtime::{done, home_dir, info as cli_info, warning};
 use crate::{ansi, embedder, index_observer, indexer};
 
@@ -58,7 +58,12 @@ pub(crate) fn index_and_report(
     index_and_report_observed(
         db_path,
         &opts,
-        || index_embedder(host),
+        || {
+            if !force && let Some(model) = resident::connect() {
+                return Ok(model);
+            }
+            index_embedder(host)
+        },
         embed_options_from_flags(flags.token_budget, flags.forward_pause_ms),
         index_observer::Observer::stderr(),
     )
@@ -282,7 +287,7 @@ where
     let loading = observer.stage("model_load_probe");
     let load_result = load_embedder().and_then(|embedder| {
         embedder
-            .embed_document("probe")
+            .probe_document()
             .map(|_| embedder)
             .map_err(degrade_with_warn(
                 "embedder inference probe: embed_document",

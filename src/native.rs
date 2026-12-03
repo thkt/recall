@@ -4,6 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use llama_cpp_2::{
+    context::LlamaContext,
     context::params::{LlamaAttentionType, LlamaContextParams, LlamaPoolingType},
     llama_backend::LlamaBackend,
     llama_batch::LlamaBatch,
@@ -47,8 +48,18 @@ pub fn capacity_for(tokens: usize) -> Result<u32> {
     Ok(u32::try_from(tokens.max(512).next_power_of_two())?)
 }
 
+type ContextSlot<'a> = Option<LlamaContext<'a>>;
+
+self_cell::self_cell! {
+    struct ModelContext {
+        owner: LlamaModel,
+        #[covariant]
+        dependent: ContextSlot,
+    }
+}
+
 pub struct Gemma {
-    model: Mutex<LlamaModel>,
+    model: Mutex<ModelContext>,
     tokenizer: OnceLock<Result<Tokenizer, String>>,
     tokenizer_path: PathBuf,
     spec: ModelSpec,
@@ -71,7 +82,7 @@ impl Gemma {
             "expected projected 768 dimensions"
         );
         Ok(Self {
-            model: Mutex::new(model),
+            model: Mutex::new(ModelContext::new(model, |_| None)),
             tokenizer: OnceLock::new(),
             tokenizer_path: tokenizer.to_path_buf(),
             spec,
@@ -87,7 +98,7 @@ impl Gemma {
 
     #[allow(clippy::cast_possible_truncation)]
     fn encode(
-        model: &LlamaModel,
+        state: &mut ModelContext,
         inputs: &[(usize, Vec<LlamaToken>)],
         options: &EmbedOptions,
     ) -> Result<Vec<Vec<f32>>> {
@@ -97,41 +108,49 @@ impl Gemma {
             "invalid embedding batch"
         );
         let capacity = capacity_for(total)?;
-        let params = LlamaContextParams::default()
-            .with_n_ctx(NonZeroU32::new(capacity))
-            .with_n_batch(capacity)
-            .with_n_ubatch(capacity)
-            .with_n_seq_max(32)
-            .with_n_threads(4)
-            .with_n_threads_batch(4)
-            .with_embeddings(true)
-            .with_pooling_type(LlamaPoolingType::Mean)
-            .with_attention_type(LlamaAttentionType::NonCausal);
-        let mut ctx = model.new_context(backend()?, params)?;
         let mut batch = LlamaBatch::new(total, 1);
         for (i, (_, tokens)) in inputs.iter().enumerate() {
             batch.add_sequence(tokens, i32::try_from(i)?, true)?;
         }
-        ctx.encode(&mut batch)?;
-        let result = (0..inputs.len())
-            .map(|i| {
-                let v = ctx.embeddings_seq_ith(i32::try_from(i)?)?;
-                ensure!(
-                    v.len() == EMBEDDING_DIMS && v.iter().all(|x| x.is_finite()),
-                    "invalid embedding"
-                );
-                let norm = v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
-                ensure!(norm > 0., "zero embedding");
-                Ok(v.iter().map(|x| (f64::from(*x) / norm) as f32).collect())
-            })
-            .collect();
+        let result = state.with_dependent_mut(|model, slot| -> Result<Vec<Vec<f32>>> {
+            if slot.as_ref().is_none_or(|ctx| ctx.n_batch() != capacity) {
+                let params = LlamaContextParams::default()
+                    .with_n_ctx(NonZeroU32::new(capacity))
+                    .with_n_batch(capacity)
+                    .with_n_ubatch(capacity)
+                    .with_n_seq_max(32)
+                    .with_n_threads(4)
+                    .with_n_threads_batch(4)
+                    .with_embeddings(true)
+                    .with_pooling_type(LlamaPoolingType::Mean)
+                    .with_attention_type(LlamaAttentionType::NonCausal);
+                *slot = Some(model.new_context(backend()?, params)?);
+            }
+            let ctx = slot.as_mut().expect("context initialized");
+            if let Err(error) = ctx.encode(&mut batch) {
+                *slot = None;
+                return Err(error.into());
+            }
+            (0..inputs.len())
+                .map(|i| {
+                    let v = ctx.embeddings_seq_ith(i32::try_from(i)?)?;
+                    ensure!(
+                        v.len() == EMBEDDING_DIMS && v.iter().all(|x| x.is_finite()),
+                        "invalid embedding"
+                    );
+                    let norm = v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+                    ensure!(norm > 0., "zero embedding");
+                    Ok(v.iter().map(|x| (f64::from(*x) / norm) as f32).collect())
+                })
+                .collect()
+        });
         if let Some(pause) = options.forward_pause {
             thread::sleep(pause);
         }
         result
     }
 
-    fn locked_model(&self) -> Result<MutexGuard<'_, LlamaModel>> {
+    fn locked_model(&self) -> Result<MutexGuard<'_, ModelContext>> {
         self.model
             .lock()
             .map_err(|_| anyhow::anyhow!("model lock poisoned"))
@@ -218,9 +237,9 @@ impl Gemma {
 
 impl Embed for Gemma {
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
-        let m = self.locked_model()?;
-        let t = self.query_tokens(&m, text)?;
-        Ok(Self::encode(&m, &[(0, t)], &EmbedOptions::default())?.remove(0))
+        let mut m = self.locked_model()?;
+        let t = self.query_tokens(m.borrow_owner(), text)?;
+        Ok(Self::encode(&mut m, &[(0, t)], &EmbedOptions::default())?.remove(0))
     }
     fn embed_document(&self, text: &str) -> Result<ChunkedEmbedding, EmbedError> {
         Ok(self
@@ -232,7 +251,7 @@ impl Embed for Gemma {
         texts: &[&str],
         options: &EmbedOptions,
     ) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
-        let m = self.locked_model()?;
+        let mut m = self.locked_model()?;
         let mut out = vec![Vec::new(); texts.len()];
         let budget = options
             .token_budget
@@ -240,27 +259,28 @@ impl Embed for Gemma {
             .clamp(1, MAX_TOKENS);
         let mut batch = Vec::new();
         let mut count = 0;
-        let mut flush = |batch: &mut Vec<(usize, Vec<LlamaToken>)>| -> Result<()> {
-            if !batch.is_empty() {
-                let vectors = Self::encode(&m, batch, options)?;
-                for ((owner, _), vector) in batch.drain(..).zip(vectors) {
-                    out[owner].push(vector);
+        let mut flush =
+            |state: &mut ModelContext, batch: &mut Vec<(usize, Vec<LlamaToken>)>| -> Result<()> {
+                if !batch.is_empty() {
+                    let vectors = Self::encode(state, batch, options)?;
+                    for ((owner, _), vector) in batch.drain(..).zip(vectors) {
+                        out[owner].push(vector);
+                    }
                 }
-            }
-            Ok(())
-        };
+                Ok(())
+            };
         for (i, text) in texts.iter().enumerate() {
-            for window in self.document_tokens(&m, text)? {
+            for window in self.document_tokens(m.borrow_owner(), text)? {
                 let tokens = window.tokens;
                 if !batch.is_empty() && (batch.len() == 32 || count + tokens.len() > budget) {
-                    flush(&mut batch)?;
+                    flush(&mut m, &mut batch)?;
                     count = 0;
                 }
                 count += tokens.len();
                 batch.push((i, tokens));
             }
         }
-        flush(&mut batch)?;
+        flush(&mut m, &mut batch)?;
         out.into_iter().map(ChunkedEmbedding::try_new).collect()
     }
 }

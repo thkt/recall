@@ -41,7 +41,10 @@ pub(super) fn backfill_rowid_ranges(conn: &mut Connection) -> Result<usize> {
             })?
             .filter_map(StdResult::transpose)
             .collect::<StdResult<Vec<_>, _>>()?;
-        let mut chunks = chunker::chunk_messages(&messages).into_iter();
+        // Rows predating source ranges were stored at the original Q&A boundaries.
+        let mut chunks = Vec::new();
+        chunker::visit_qa_chunks(&messages, |chunk| chunks.push(chunk));
+        let mut chunks = chunks.into_iter();
         drop(messages);
         let rederived = chunks.len();
         let updates = tx

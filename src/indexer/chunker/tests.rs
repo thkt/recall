@@ -56,7 +56,9 @@ fn assert_turn(question: &str, answers: &[&str], expected: impl IntoIterator<Ite
     }
     let hi = rows.last().unwrap().0;
     let expected: Vec<_> = expected.into_iter().map(|s| chunk(&s, 10, hi)).collect();
-    assert_eq!(chunk_messages(&rows), expected);
+    let mut actual = Vec::new();
+    visit_qa_chunks(&rows, |chunk| actual.push(chunk));
+    assert_eq!(actual, expected);
 }
 
 #[test]
@@ -107,4 +109,47 @@ fn the_question_is_repeated_if_the_answer_fits_or_any_utf8_character_can_fit() {
         };
         assert_turn(&question, &[answer], expected);
     }
+}
+
+#[test]
+fn only_qa_bodies_over_4096_bytes_are_split() {
+    for (bytes, lengths) in [
+        (4_095, vec![4_095]),
+        (4_096, vec![4_096]),
+        (4_097, vec![4_096, 1]),
+        (8_000, vec![4_096, 3_904]),
+        (8_001, vec![4_096, 3_905]),
+        (16_000, vec![4_096, 4_096, 4_096, 3_712]),
+        (16_001, vec![4_096, 4_096, 4_096, 3_712, 1]),
+    ] {
+        let text = "a".repeat(bytes);
+        let chunks = chunk_messages(&[row(1, User, &text)]);
+        assert_eq!(
+            chunks.iter().map(|c| c.content.len()).collect::<Vec<_>>(),
+            lengths
+        );
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|c| c.content.as_str())
+                .collect::<String>(),
+            text
+        );
+    }
+}
+
+#[test]
+fn fragments_keep_the_complete_qa_body_and_source_range() {
+    let question = "どこ？";
+    let answer = format!("{}\n\n{}🦀", "界".repeat(1_000), "界".repeat(2_000));
+    let chunks = chunk_messages(&[row(7, User, question), row(11, Assistant, &answer)]);
+    let first = format!("{question}\n{}\n\n", "界".repeat(1_000));
+    assert_eq!(
+        chunks,
+        [
+            chunk(&first, 7, 11),
+            chunk(&"界".repeat(1_365), 7, 11),
+            chunk(&format!("{}🦀", "界".repeat(635)), 7, 11)
+        ]
+    );
 }
