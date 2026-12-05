@@ -9,7 +9,6 @@ pub(crate) struct CommandOutput {
     #[serde(serialize_with = "serialize_data")]
     pub data: serde_json::Value,
     pub degraded: bool,
-    #[serde(serialize_with = "serialize_notes")]
     pub notes: Vec<Note>,
 }
 
@@ -36,31 +35,37 @@ impl Note {
 }
 
 impl CommandOutput {
-    pub(crate) fn ok(markdown: String, data: serde_json::Value) -> Self {
-        Self::with_notes(markdown, data, false, Vec::new())
+    #[must_use]
+    pub(crate) fn with_degraded_note(mut self, note: Option<Note>) -> Self {
+        if let Some(note) = note {
+            self.degraded = true;
+            self.notes.push(note);
+        }
+        self
     }
 
-    pub(crate) fn with_notes(
+    pub(crate) fn ok(markdown: String, data: serde_json::Value) -> Self {
+        Self::with_warnings(markdown, data, Vec::new())
+    }
+
+    pub(crate) fn with_warnings(
         markdown: String,
         data: serde_json::Value,
-        degraded: bool,
         notes: Vec<Note>,
     ) -> Self {
         Self {
             markdown,
             data,
-            degraded,
+            degraded: !notes.is_empty(),
             notes,
         }
     }
 }
 
-fn serialize_notes<S: Serializer>(notes: &[Note], serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(
-        notes
-            .iter()
-            .map(|note| ansi::strip_control_chars(&note.text)),
-    )
+impl Serialize for Note {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&ansi::strip_control_chars(&self.text))
+    }
 }
 
 fn serialize_data<S: Serializer>(
@@ -83,8 +88,4 @@ fn serialize_data<S: Serializer>(
         ),
         other => other.serialize(serializer),
     }
-}
-
-pub(crate) fn render_json_success(out: &CommandOutput) -> String {
-    serde_json::to_string(out).expect("CommandOutput is always serializable")
 }

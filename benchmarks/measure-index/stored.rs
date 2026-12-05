@@ -1,12 +1,12 @@
+use super::digest::sha256_hex;
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::ser::Formatter;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 
-// Match json.dumps separators for the ASCII corpus, so previous digests remain comparable.
 struct HistoricalJson;
 impl Formatter for HistoricalJson {
     fn begin_array_value<W: Write + ?Sized>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
@@ -19,60 +19,52 @@ impl Formatter for HistoricalJson {
         w.write_all(b": ")
     }
 }
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
 
-pub fn open(db: &Path) -> Result<Connection> {
-    Ok(Connection::open_with_flags(
-        db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?)
+#[derive(Serialize)]
+struct Message(#[serde(skip)] i64, String, String);
+
+#[derive(Default, Serialize)]
+struct Corpus {
+    chunks: Vec<(String, String, Option<String>, usize, usize)>,
+    messages: BTreeMap<String, Vec<Message>>,
 }
 
 pub fn snapshot(conn: &Connection) -> Result<Value> {
-    let mut sessions = BTreeMap::<String, Vec<(String, String)>>::new();
-    let mut positions = HashMap::new();
+    let mut corpus = Corpus::default();
     let mut messages = conn
         .prepare("SELECT rowid, session_id, role, text FROM messages ORDER BY session_id, rowid")?;
-    let mut rows = messages.query([])?;
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(1)?;
-        let body = sessions.entry(id.clone()).or_default();
-        positions.insert((id, row.get::<_, i64>(0)?), body.len());
-        body.push((row.get(2)?, row.get(3)?));
+    for row in messages.query_map([], |row| row.try_into())? {
+        let (rowid, id, role, text) = row?;
+        let session = corpus.messages.entry(id).or_default();
+        session.push(Message(rowid, role, text));
     }
-    let mut stmt = conn.prepare(
+    let mut chunks = conn.prepare(
         "SELECT session_id, content, timestamp, src_rowid_lo, src_rowid_hi FROM qa_chunks",
     )?;
-    let mut rows = stmt.query([])?;
-    let mut chunks = Vec::new();
+    let mut rows = chunks.query([])?;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
-        let position = |column: usize| -> Result<usize> {
-            Ok(*positions
-                .get(&(id.clone(), row.get(column)?))
-                .context("chunk endpoint missing from session")?)
+        let (content, timestamp) = (row.get(1)?, row.get(2)?);
+        let position = |col| -> Result<usize> {
+            let rowid = row.get(col)?;
+            corpus
+                .messages
+                .get(&id)
+                .and_then(|body| body.binary_search_by_key(&rowid, |msg| msg.0).ok())
+                .context("chunk endpoint missing from session")
         };
-        chunks.push((
-            id.clone(),
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            position(3)?,
-            position(4)?,
-        ));
+        let (lo, hi) = (position(3)?, position(4)?);
+        corpus.chunks.push((id, content, timestamp, lo, hi));
     }
-    chunks.sort_unstable();
-    let mut bytes = Vec::new();
-    json!({"chunks":chunks,"messages":sessions}).serialize(
-        &mut serde_json::Serializer::with_formatter(&mut bytes, HistoricalJson),
-    )?;
-    let hash = Sha256::digest(bytes);
+    corpus.chunks.sort_unstable();
+    let mut wire = serde_json::Serializer::with_formatter(Vec::new(), HistoricalJson);
+    corpus.serialize(&mut wire)?;
     let pragma = |sql| conn.query_row(sql, [], |r| r.get::<_, i64>(0));
     let pages = pragma("PRAGMA page_count")?;
     let size = pragma("PRAGMA page_size")?;
     Ok(
-        json!({"body_sha256":super::hex(&hash),"sessions":sessions.len(),
-        "messages":positions.len(),"chunks":chunks.len(),"database_allocated_bytes":pages*size,
+        json!({"body_sha256":sha256_hex(wire.into_inner()),"sessions":corpus.messages.len(),
+        "messages":corpus.messages.values().map(Vec::len).sum::<usize>(),"chunks":corpus.chunks.len(),"database_allocated_bytes":pages*size,
         "database_used_page_bytes":(pages-pragma("PRAGMA freelist_count")?)*size,
         "vector_values":"not inspected by this measurement; regression tests check exact retained blobs"}),
     )

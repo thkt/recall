@@ -2,56 +2,80 @@ use super::*;
 
 #[test]
 fn reported_errors_preserve_the_exit_code_message_hint_and_retry_policy() {
+    use crate::model::verify_download;
     use RecallError::{DataError, Internal, QuerySyntax, TempFailure, Usage};
 
-    let parameter = "日本語\"";
-    let message = format!("Invalid parameter name: {parameter}");
-    let help = "See `recall --help`; if the index is missing, run `recall index` first.";
-    let syntax = "Supported query syntax: words, \"quoted phrases\", uppercase AND / OR / NOT between terms, and parentheses for grouping. NOT needs a left term of at least 3 characters.";
-    let retry = "Retry the command; the failure may be transient.";
-    let cases: [(anyhow::Error, u8, &str, Option<&str>); 8] = [
-        (Usage(message.clone()).into(), 64, "USAGE_ERROR", Some(help)),
-        (
-            QuerySyntax(message.clone()).into(),
-            65,
-            "DATA_ERROR",
-            Some(syntax),
+    let usage = (
+        64,
+        "USAGE_ERROR",
+        Some("See `recall --help`; if the index is missing, run `recall index` first."),
+    );
+    let data = (65, "DATA_ERROR", None);
+    let syntax = (
+        65,
+        "DATA_ERROR",
+        Some(
+            "Supported query syntax: words, \"quoted phrases\", uppercase AND / OR / NOT between terms, and parentheses for grouping. NOT needs a left term of at least 3 characters.",
         ),
-        (DataError(message.clone()).into(), 65, "DATA_ERROR", None),
-        (Internal(message.clone()).into(), 70, "INTERNAL", None),
+    );
+    let retry = (
+        75,
+        "TEMP_FAILURE",
+        Some("Retry the command; the failure may be transient."),
+    );
+    let internal = (70, "INTERNAL", None);
+    let io = (74, "IO_ERROR", None);
+    let unknown = (104, "UNKNOWN", None);
+
+    let msg = "日本語\"";
+    assert!(verify_download(Ok(()), || Ok(true)).is_ok());
+    let typed = [
+        (Usage(msg.into()), msg, usage),
+        (QuerySyntax(msg.into()), msg, syntax),
+        (DataError(msg.into()), msg, data),
+        (Internal(msg.into()), msg, internal),
+        (TempFailure(msg.into()), msg, retry),
         (
-            TempFailure(message.clone()).into(),
-            75,
-            "TEMP_FAILURE",
-            Some(retry),
+            verify_download(Err(anyhow::anyhow!("net")), || {
+                panic!("probe after failed download")
+            })
+            .unwrap_err(),
+            "model download failed: net",
+            retry,
         ),
         (
-            io::Error::other(message.clone()).into(),
-            74,
-            "IO_ERROR",
-            None,
+            verify_download(Ok(()), || Err(anyhow::anyhow!("corrupt"))).unwrap_err(),
+            "model probe failed: corrupt",
+            retry,
         ),
         (
-            rusqlite::Error::InvalidParameterName(parameter.into()).into(),
-            74,
-            "IO_ERROR",
-            None,
+            verify_download(Ok(()), || Ok(false)).unwrap_err(),
+            "backend unavailable",
+            internal,
         ),
-        (anyhow::anyhow!(message.clone()), 104, "UNKNOWN", None),
     ];
-    for (error, exit, code, hint) in cases {
-        let contextual = match code {
-            "IO_ERROR" | "UNKNOWN" => format!("while searching: {message}"),
-            _ => message.clone(),
-        };
-        for (report, expected) in [
-            (error_envelope(&error), &message),
-            (
-                error_envelope(&error.context("while searching")),
-                &contextual,
-            ),
-        ] {
-            let message = serde_json::to_string(expected).unwrap();
+    let other: [(anyhow::Error, &str, _); 4] = [
+        (io::Error::other(msg).into(), msg, io),
+        (
+            rusqlite::Error::InvalidParameterName(msg.into()).into(),
+            "Invalid parameter name: 日本語\"",
+            io,
+        ),
+        (anyhow::anyhow!(msg), msg, unknown),
+        (
+            VocabLookupError(rusqlite::Error::InvalidQuery).into(),
+            "fts vocab lookup failed: Query is not read-only",
+            io,
+        ),
+    ];
+    let check = |error: anyhow::Error,
+                 message: &str,
+                 (exit, code, hint): (u8, &str, Option<&str>),
+                 prefix: &str| {
+        let bare = error_envelope(&error);
+        let contextual = error_envelope(&error.context("while searching"));
+        for (report, prefix) in [(bare, ""), (contextual, prefix)] {
+            let message = serde_json::to_string(&format!("{prefix}{message}")).unwrap();
             let hint = hint
                 .map(|s| format!(",\"next_step\":{}", serde_json::to_string(s).unwrap()))
                 .unwrap_or_default();
@@ -64,43 +88,11 @@ fn reported_errors_preserve_the_exit_code_message_hint_and_retry_policy() {
                 )
             );
         }
+    };
+    for (error, message, policy) in typed {
+        check(error.into(), message, policy, "");
     }
-}
-
-#[test]
-fn query_and_model_failures_report_their_cause_and_exit_code() {
-    use ModelDownloadError::{BackendUnavailable, DownloadFailed, ProbeFailed};
-    use SanitizeError::{EmptyInput, NoSearchableTerms, VocabLookupFailed};
-
-    let model = |failure| anyhow::Error::new(download_error(&failure));
-    for (error, exit, message) in [
-        (EmptyInput.into(), 65, "search query is empty"),
-        (
-            NoSearchableTerms.into(),
-            65,
-            "search query contains no searchable terms",
-        ),
-        (
-            VocabLookupFailed("disk".into()).into(),
-            74,
-            "fts vocab lookup failed: disk",
-        ),
-        (
-            model(DownloadFailed("net".into())),
-            75,
-            "model download failed: net",
-        ),
-        (
-            model(ProbeFailed("corrupt".into())),
-            75,
-            "model probe failed: corrupt",
-        ),
-        (model(BackendUnavailable), 70, "backend unavailable"),
-    ] {
-        let report = error_envelope(&error);
-        assert_eq!(report.exit_code(), ExitCode::from(exit));
-        let json: serde_json::Value = serde_json::from_str(&report.json()).unwrap();
-        assert_eq!(json["error"]["message"], message);
-        assert_eq!(json["error"]["retryable"], exit == 75);
+    for (error, message, policy) in other {
+        check(error, message, policy, "while searching: ");
     }
 }

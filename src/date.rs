@@ -1,5 +1,11 @@
 pub const MS_PER_DAY: i64 = 86_400_000;
 
+pub(crate) fn day_cutoff(now: i64, days: i64) -> i64 {
+    let cutoff = i128::from(now) - i128::from(days) * i128::from(MS_PER_DAY);
+    i64::try_from(cutoff.clamp(i128::from(i64::MIN), i128::from(i64::MAX)))
+        .expect("clamped timestamp")
+}
+
 pub fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
     let max_day = match month {
         2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
@@ -16,11 +22,9 @@ pub fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
     } else {
         (year, month - 3)
     };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
+    let preceding_years = y * 365 + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400);
     let doy = (153 * m + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146097 + doe - 719468)
+    Some(preceding_years + doy - 719468)
 }
 
 pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
@@ -37,23 +41,14 @@ pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (y, m, d)
 }
 
-fn parse_fractional_millis_before_z(fraction_and_zone: &str) -> Option<i64> {
-    let fraction = fraction_and_zone.strip_suffix('Z')?;
-    let digits = if fraction.is_empty() {
-        ""
-    } else {
-        fraction.strip_prefix('.')?
-    };
-    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+pub(crate) fn parse_calendar_date(date: &str) -> Option<i64> {
+    let (year, rest) = date.split_at_checked(4)?;
+    let (month, day) = rest.strip_prefix('-')?.split_at_checked(2)?;
+    let day = day.strip_prefix('-')?;
+    if day.len() != 2 {
         return None;
     }
-    Some(
-        digits
-            .bytes()
-            .zip([100, 10, 1])
-            .map(|(digit, place)| i64::from(digit - b'0') * place)
-            .sum(),
-    )
+    days_from_civil(year.parse().ok()?, month.parse().ok()?, day.parse().ok()?)
 }
 
 pub(crate) fn parse_iso_timestamp(s: &str) -> Option<i64> {
@@ -62,20 +57,30 @@ pub(crate) fn parse_iso_timestamp(s: &str) -> Option<i64> {
         return None;
     }
     let b = s.as_bytes();
-    if b[4] != b'-' || b[7] != b'-' || b[13] != b':' || b[16] != b':' {
+    if b[13] != b':' || b[16] != b':' {
         return None;
     }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: i64 = s[5..7].parse().ok()?;
-    let day: i64 = s[8..10].parse().ok()?;
+    let days = parse_calendar_date(&s[..10])?;
     let hour: i64 = s[11..13].parse().ok()?;
     let min: i64 = s[14..16].parse().ok()?;
     let sec: i64 = s[17..19].parse().ok()?;
     if !(0..24).contains(&hour) || !(0..60).contains(&min) || !(0..60).contains(&sec) {
         return None;
     }
-    let millis = parse_fractional_millis_before_z(&s[19..])?;
-    let days = days_from_civil(year, month, day)?;
+    let millis = match s[19..].strip_suffix('Z')? {
+        "" => 0,
+        suffix => {
+            let digits = suffix.strip_prefix('.')?;
+            if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            digits
+                .bytes()
+                .zip([100, 10, 1])
+                .map(|(b, place)| i64::from(b - b'0') * place)
+                .sum()
+        }
+    };
     Some(days * MS_PER_DAY + hour * 3_600_000 + min * 60_000 + sec * 1000 + millis)
 }
 

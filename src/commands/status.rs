@@ -1,21 +1,18 @@
+use crate::db;
 use std::fmt::Write;
-use std::path::PathBuf;
+use std::path::Path;
 
 use anyhow::Result;
 
-use crate::commands::{
-    ReadIndex, build_markdown, identity_mismatch_note, report_missing_index, resolve_db_path,
-};
+use crate::commands::{ReadIndex, identity_mismatch_note, report_missing_index};
 use crate::envelope::CommandOutput;
 use crate::model;
 
 pub(crate) fn run_status_with(
     verbose: bool,
-    db_path: &Option<PathBuf>,
+    path: &Path,
     model_ready: impl FnOnce() -> bool,
 ) -> Result<CommandOutput> {
-    let path = resolve_db_path(db_path)?;
-
     let model_ok = model_ready();
     let counts = |sessions: i64, chunks: i64, embedded: i64| {
         serde_json::json!({
@@ -27,53 +24,41 @@ pub(crate) fn run_status_with(
     };
 
     if !path.exists() {
-        report_missing_index(&path);
+        report_missing_index(path);
         return Ok(CommandOutput::ok(String::new(), counts(0, 0, 0)));
     }
 
-    let index = ReadIndex::open(&path)?;
+    let index = ReadIndex::open(path)?;
     let conn = &index.conn;
 
     let (sessions, chunks, embedded) = if index.is_never_indexed()? {
         (0, 0, 0)
     } else {
-        let sessions: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
-        let chunks: i64 = conn.query_row("SELECT COUNT(*) FROM qa_chunks", [], |r| r.get(0))?;
-        let embedded: i64 =
-            conn.query_row("SELECT COUNT(DISTINCT chunk_id) FROM vec_chunks", [], |r| {
-                r.get(0)
-            })?;
-        (sessions, chunks, embedded)
+        (
+            db::read_scalar::<i64>(conn, "SELECT COUNT(*) FROM sessions", [])?,
+            db::read_scalar::<i64>(conn, "SELECT COUNT(*) FROM qa_chunks", [])?,
+            db::read_scalar::<i64>(conn, "SELECT COUNT(DISTINCT chunk_id) FROM vec_chunks", [])?,
+        )
     };
 
-    let markdown = build_markdown(|buf| {
-        writeln!(buf, "Sessions: {sessions}")?;
-        writeln!(buf, "QA chunks: {chunks}")?;
-        writeln!(buf, "Embedded: {embedded}/{chunks}")?;
-        if model_ok {
-            writeln!(buf, "Model: ready")?;
-        } else {
-            writeln!(
-                buf,
-                "Model: not installed (run `{}`)",
-                model::DOWNLOAD_COMMAND
-            )?;
-        }
-        if verbose {
-            writeln!(buf, "DB: {}", path.display())?;
-        }
-        Ok(())
-    });
-
-    let mut out = index.snapshot.finish(CommandOutput::ok(
-        markdown,
-        counts(sessions, chunks, embedded),
-    ));
-    if let Err(error) = model::check_index(conn, model::selected()) {
-        out.degraded = true;
-        out.notes.push(identity_mismatch_note(&error));
+    let model = if model_ok {
+        format_args!("ready")
+    } else {
+        format_args!("not installed (run `{}`)", model::DOWNLOAD_COMMAND)
+    };
+    let mut markdown = format!(
+        "Sessions: {sessions}\nQA chunks: {chunks}\nEmbedded: {embedded}/{chunks}\nModel: {model}\n"
+    );
+    if verbose {
+        writeln!(markdown, "DB: {}", path.display())?;
     }
-    Ok(out)
+
+    let mismatch = model::check_index(conn, &model::selected().identity()).err();
+    Ok(
+        CommandOutput::ok(markdown, counts(sessions, chunks, embedded))
+            .with_degraded_note(index.stale_note)
+            .with_degraded_note(mismatch.as_ref().map(identity_mismatch_note)),
+    )
 }
 
 #[cfg(test)]

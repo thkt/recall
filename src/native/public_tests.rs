@@ -1,5 +1,6 @@
 use super::*;
 use crate::model::hash_file;
+use serde_json::{Value, json};
 use std::{env, time::Duration};
 
 fn unit_vector(v: &[f32]) {
@@ -14,19 +15,17 @@ pub(super) fn verified_model() -> (Gemma, PathBuf) {
         env::var_os("RECALL_GEMMA_TEST_ARTIFACT_DIR").expect("explicit public model directory");
     let root = PathBuf::from(root);
     let spec = ModelSpec::default();
-    assert_eq!(
-        hash_file(&root.join("model.gguf")).unwrap(),
-        spec.model_sha256
-    );
-    assert_eq!(
-        hash_file(&root.join("tokenizer.json")).unwrap(),
-        spec.tokenizer_sha256
-    );
+    for (name, checksum) in [
+        ("model.gguf", &spec.model_sha256),
+        ("tokenizer.json", &spec.tokenizer_sha256),
+    ] {
+        assert_eq!(&hash_file(&root.join(name)).unwrap(), checksum, "{name}");
+    }
     let gemma = Gemma::load(&root.join("model.gguf"), &root.join("tokenizer.json"), spec).unwrap();
     (gemma, root)
 }
 
-pub(super) fn query_boundary(gemma: &Gemma, model: &LlamaModel, target: usize) -> Vec<LlamaToken> {
+fn query_boundary(gemma: &Gemma, model: &LlamaModel, target: usize) -> Vec<LlamaToken> {
     let (text, expected) = (target - 40..=target)
         .map(|n| "a ".repeat(n))
         .find_map(|text| {
@@ -49,7 +48,7 @@ pub(super) fn query_boundary(gemma: &Gemma, model: &LlamaModel, target: usize) -
     tokens
 }
 
-pub(super) fn check_document_windows(gemma: &Gemma, model: &LlamaModel, text: &str) -> usize {
+fn check_document_windows(gemma: &Gemma, model: &LlamaModel, text: &str) -> usize {
     let windows = gemma.document_tokens(model, text).unwrap();
     assert!(windows.len() > 1);
     let mut end = 0;
@@ -69,6 +68,26 @@ pub(super) fn check_document_windows(gemma: &Gemma, model: &LlamaModel, text: &s
     }
     assert_eq!(end, text.len());
     windows.len()
+}
+
+pub(super) fn check_token_boundaries(gemma: &Gemma, all_lengths: bool, tail: &str) -> Vec<Value> {
+    let mut model = gemma.model.lock().unwrap();
+    assert!(Gemma::encode(&mut model, &[], &EmbedOptions::default()).is_err());
+    let mut checks = Vec::new();
+    for target in [511, 512, 513, 8192, 8193] {
+        let tokens = query_boundary(gemma, model.borrow_owner(), target);
+        if all_lengths || target == 513 {
+            let length = tokens.len();
+            let vectors =
+                Gemma::encode(&mut model, &[(0, tokens)], &EmbedOptions::default()).unwrap();
+            unit_vector(&vectors[0]);
+            checks.push(json!({"original_tokens":target,"encoded_tokens":length,"passed":true}));
+        }
+    }
+    let text = format!("  {} {tail}\n", "日本語🙂 e\u{301} token ".repeat(2500));
+    let windows = check_document_windows(gemma, model.borrow_owner(), &text);
+    checks.push(json!({"long_document_UTF8_bytes":text.len(),"windows":windows,"all_bytes_covered":true,"all_retokenized_within_8192":true}));
+    checks
 }
 
 #[test]
@@ -119,22 +138,7 @@ fn public_model_contract() {
             );
         }
     }
-    {
-        let mut model = gemma.model.lock().unwrap();
-        assert!(Gemma::encode(&mut model, &[], &EmbedOptions::default()).is_err());
-        for target in [511, 512, 513, 8192, 8193] {
-            let tokens = query_boundary(&gemma, model.borrow_owner(), target);
-            if target == 513 {
-                // why-not: no inference at the other lengths; it is quadratic on CPU CI, and M3 measures full length
-                unit_vector(
-                    &Gemma::encode(&mut model, &[(0, tokens)], &EmbedOptions::default()).unwrap()
-                        [0],
-                );
-            }
-        }
-        let long = format!("  {} 終端TAIL\n", "日本語🙂 e\u{301} token ".repeat(2500));
-        check_document_windows(&gemma, model.borrow_owner(), &long);
-    }
+    check_token_boundaries(&gemma, false, "終端TAIL");
     assert!(gemma.tokenizer.get().unwrap().is_ok());
     let broken = Gemma {
         model: gemma.model,

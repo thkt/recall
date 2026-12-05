@@ -1,8 +1,12 @@
-use super::{ModelSpec, digest_hex, hash_file, install_artifact, publish_artifact};
-use anyhow::{Result, ensure};
+use super::{
+    ARTIFACT_NAMES, ModelSpec, hash_file, install_artifact, record::publish_staged, sha256_hex,
+    verify_checksum,
+};
+use crate::runtime::private_file_options;
+use anyhow::Result;
 use reqwest::blocking::Client;
-use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     env,
     ffi::OsString,
     fs,
@@ -23,10 +27,10 @@ pub(super) fn cache_bases(home: Option<OsString>) -> impl Iterator<Item = PathBu
 }
 
 pub(super) fn artifact_identity(spec: &ModelSpec) -> String {
-    digest_hex(&Sha256::digest(format!(
+    sha256_hex(format!(
         "{}\n{}\n",
         spec.model_sha256, spec.tokenizer_sha256
-    )))
+    ))
 }
 
 pub(super) fn cache_dir(spec: &ModelSpec) -> PathBuf {
@@ -41,9 +45,11 @@ pub(super) fn cache_dir(spec: &ModelSpec) -> PathBuf {
         })
 }
 
-fn legacy_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    // Legacy artifacts also used a working-directory cache when HOME was unset.
+fn legacy_dirs_if(needed: impl FnOnce() -> bool) -> BTreeSet<PathBuf> {
+    let mut dirs = BTreeSet::new();
+    if env::var_os("RECALL_MODEL_DIR").is_some() || !needed() {
+        return dirs;
+    }
     for base in cache_bases(Some(env::var_os("HOME").unwrap_or_default())) {
         for path in [base.join("embedding-models"), base.join("recall/models")] {
             if let Ok(entries) = fs::read_dir(path) {
@@ -51,57 +57,39 @@ fn legacy_dirs() -> Vec<PathBuf> {
             }
         }
     }
-    dirs.sort();
-    dirs.dedup();
     dirs
 }
 
 fn artifacts(spec: &ModelSpec) -> [(&str, &str, &str); 2] {
+    let [weights, tokenizer] = ARTIFACT_NAMES;
     [
-        ("model.gguf", &spec.model_url, &spec.model_sha256),
-        (
-            "tokenizer.json",
-            &spec.tokenizer_url,
-            &spec.tokenizer_sha256,
-        ),
+        (weights, &spec.model_url, &spec.model_sha256),
+        (tokenizer, &spec.tokenizer_url, &spec.tokenizer_sha256),
     ]
 }
 
-fn has_artifact_pair(root: &Path, spec: &ModelSpec) -> bool {
-    artifacts(spec)
-        .iter()
-        .all(|(name, _, _)| root.join(name).is_file())
-}
-
-fn validate_at(root: &Path, spec: &ModelSpec) -> Result<Option<PathBuf>> {
-    if !has_artifact_pair(root, spec) {
-        return Ok(None);
-    }
-    for (name, _, expected) in artifacts(spec) {
-        ensure!(
-            hash_file(&root.join(name))? == expected,
-            "{name} checksum mismatch"
-        );
-    }
-    Ok(Some(root.to_path_buf()))
+fn has_artifact_pair(root: &Path) -> bool {
+    ARTIFACT_NAMES.iter().all(|name| root.join(name).is_file())
 }
 
 fn lock_cache(root: &Path) -> Result<fs::File> {
     fs::create_dir_all(root)?;
-    let mut options = fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let lock = options.open(root.join(".install.lock"))?;
+    let lock = private_file_options()
+        .read(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(".install.lock"))?;
     // why-not: never unlink the lock file; every waiter must lock the same inode
     lock.lock()?;
     Ok(lock)
 }
 
-fn reuse_artifact(root: &Path, name: &str, expected: &str, legacy: &[PathBuf]) -> Result<bool> {
+fn reuse_artifact(
+    root: &Path,
+    name: &str,
+    expected: &str,
+    legacy: &BTreeSet<PathBuf>,
+) -> Result<bool> {
     for dir in legacy {
         let source = dir.join(name);
         if !source.is_file() || hash_file(&source).ok().as_deref() != Some(expected) {
@@ -110,7 +98,8 @@ fn reuse_artifact(root: &Path, name: &str, expected: &str, legacy: &[PathBuf]) -
         let temporary = root.join(format!(".{name}.{}.reuse", process::id()));
         match fs::hard_link(&source, &temporary) {
             Ok(()) => {
-                publish_artifact(&temporary, &root.join(name), expected, "legacy", || Ok(()))?
+                let verified = verify_checksum(&temporary, expected, "legacy");
+                publish_staged(&temporary, &root.join(name), verified)?
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 return Err(error.into());
@@ -122,11 +111,8 @@ fn reuse_artifact(root: &Path, name: &str, expected: &str, legacy: &[PathBuf]) -
     Ok(false)
 }
 
-pub(super) fn cached_artifacts(spec: &ModelSpec, root: &Path) -> Result<Option<PathBuf>> {
-    if env::var_os("RECALL_MODEL_DIR").is_some() || has_artifact_pair(root, spec) {
-        return validate_at(root, spec);
-    }
-    let legacy = legacy_dirs();
+pub(super) fn cached_artifacts(spec: &ModelSpec, root: &Path) -> Result<bool> {
+    let legacy = legacy_dirs_if(|| !has_artifact_pair(root));
     if !legacy.is_empty() {
         let _lock = lock_cache(root)?;
         for (name, _, expected) in artifacts(spec) {
@@ -135,15 +121,17 @@ pub(super) fn cached_artifacts(spec: &ModelSpec, root: &Path) -> Result<Option<P
             }
         }
     }
-    validate_at(root, spec)
+    if !has_artifact_pair(root) {
+        return Ok(false);
+    }
+    for (name, _, expected) in artifacts(spec) {
+        verify_checksum(&root.join(name), expected, name)?;
+    }
+    Ok(true)
 }
 
 pub(super) fn download_artifacts(spec: &ModelSpec, root: &Path) -> Result<()> {
-    let legacy = if env::var_os("RECALL_MODEL_DIR").is_some() {
-        Vec::new()
-    } else {
-        legacy_dirs()
-    };
+    let legacy = legacy_dirs_if(|| true);
     let _lock = lock_cache(root)?;
     let mut client: Option<Client> = None;
     for (name, url, expected) in artifacts(spec) {

@@ -1,5 +1,6 @@
 use super::*;
-use crate::fts_query::SanitizeError;
+use crate::{error::error_envelope, fts_query::VocabLookupError};
+use std::process::ExitCode;
 
 #[test]
 fn combined_filters_apply_to_keyword_vector_and_file_results() {
@@ -17,28 +18,19 @@ fn combined_filters_apply_to_keyword_vector_and_file_results() {
     .enumerate()
     {
         insert_session(&conn, id, source, project, NOW_MS - days * MS_PER_DAY);
-        insert_message(&conn, id, "user", "authentication");
+        conn.seed_message(id, "user", "authentication");
         insert_chunk(&conn, chunk as i64 + 1, id, "vectoronly");
-        seed_session_file(&conn, id, file);
-        seed_session_file(&conn, id, "/all.rs");
+        conn.seed_session_file(id, file);
+        conn.seed_session_file(id, "/all.rs");
     }
-    set_session_type(&conn, "automated", "automated");
+    mark_automated(&conn, &["automated"]);
     let baseline = SearchOptions {
         file: Some("/all.rs".into()),
         include_automated: true,
         ..at_now()
     };
     let embedder = MockEmbedder::new();
-    let all_ids = [
-        "automated",
-        "current",
-        "file",
-        "keep",
-        "old",
-        "project",
-        "source",
-    ];
-    let check = |opts: &SearchOptions, expected: &[&str]| {
+    let check = |opts: &SearchOptions, expected: &[&str], excluded: usize| {
         for (query, model) in [
             (Some("authentication"), None),
             (Some("vectoronly"), Some(&embedder as &dyn Embed)),
@@ -46,12 +38,15 @@ fn combined_filters_apply_to_keyword_vector_and_file_results() {
         ] {
             let outcome = search_with_embedder(&conn, query, opts, model).unwrap();
             assert!(!outcome.vec_degraded && !outcome.results_incomplete);
-            let mut actual = ids(&outcome.results);
-            actual.sort_unstable();
-            assert_eq!(actual, expected, "query={query:?}");
+            assert_eq!(sorted(ids(&outcome.results)), expected, "query={query:?}");
+            if model.is_none() {
+                assert_eq!(
+                    count_excluded_automated(&conn, query, opts).unwrap(),
+                    excluded
+                );
+            }
         }
     };
-    check(&baseline, &all_ids);
     type SetFilter = fn(&mut SearchOptions);
     let filters: [(&str, SetFilter); 6] = [
         ("project", |o| o.project = Some("/proj".into())),
@@ -63,37 +58,45 @@ fn combined_filters_apply_to_keyword_vector_and_file_results() {
         }),
         ("automated", |o| o.include_automated = false),
     ];
-    let mut filtered = baseline.clone();
-    for (excluded, apply) in filters {
-        let mut single = baseline.clone();
-        apply(&mut single);
-        let wanted: Vec<_> = all_ids
-            .iter()
-            .copied()
-            .filter(|id| *id != excluded)
-            .collect();
-        check(&single, &wanted);
-        apply(&mut filtered);
-    }
-    let inclusive = SearchOptions {
-        include_automated: true,
-        ..filtered.clone()
-    };
-    let only_current = SearchOptions {
-        current: CurrentSession::Only("current".into()),
-        ..filtered.clone()
-    };
-    check(&filtered, &["keep"]);
-    check(&inclusive, &["automated", "keep"]);
-    check(&only_current, &["current"]);
     assert!(search(&conn, "vectoronly", &baseline).unwrap().is_empty());
-    for (opts, expected) in [(&filtered, 1), (&inclusive, 0), (&only_current, 0)] {
-        for query in [Some("authentication"), None] {
-            assert_eq!(
-                count_excluded_automated(&conn, query, opts).unwrap(),
-                expected
-            );
+    for mask in 0..(1 << filters.len()) {
+        let mut opts = baseline.clone();
+        let mut wanted = vec!["keep"];
+        for (bit, (excluded, apply)) in filters.iter().enumerate() {
+            if mask & (1 << bit) == 0 {
+                wanted.push(excluded);
+            } else {
+                apply(&mut opts);
+            }
         }
+        wanted.sort_unstable();
+        check(&opts, &wanted, usize::from(!opts.include_automated));
+        if wanted == ["keep"] {
+            opts.current = CurrentSession::Only("current".into());
+            check(&opts, &["current"], 0);
+        }
+    }
+    conn.batch("UPDATE messages SET text='weather' WHERE session_id IN ('current', 'old')");
+    mark_automated(&conn, &["current", "file"]);
+    let hybrid = search_with_embedder(&conn, "authentication", &baseline, Some(&embedder)).unwrap();
+    assert!(ids(&hybrid.results).contains(&"current"));
+    for (query, file, count) in [
+        (Some("authentication"), None, 2),
+        (Some("authentication"), Some("shared.rs"), 1),
+        (None, Some("shared.rs"), 2),
+        (None, Some("other.rs"), 1),
+        (None, None, 0),
+        (Some("!!"), None, 0),
+    ] {
+        let opts = SearchOptions {
+            file: file.map(str::to_owned),
+            ..at_now()
+        };
+        assert_eq!(
+            count_excluded_automated(&conn, query, &opts).unwrap(),
+            count,
+            "{query:?}, {file:?}"
+        );
     }
 }
 
@@ -111,8 +114,8 @@ fn project_prefix_and_file_path_match_literally_within_the_text_hits() {
         ("percent", "/other", "/src/a%b.rs", "authentication"),
     ] {
         insert_session(&conn, id, "claude", project, NOW_MS);
-        insert_message(&conn, id, "user", text);
-        seed_session_file(&conn, id, path);
+        conn.seed_message(id, "user", text);
+        conn.seed_session_file(id, path);
     }
     for (project, file, expected) in [
         (Some("%"), None, &["hit"][..]),
@@ -128,57 +131,10 @@ fn project_prefix_and_file_path_match_literally_within_the_text_hits() {
             ..at_now()
         };
         let results = search(&conn, "authentication", &opts).unwrap();
-        let mut actual = ids(&results);
-        actual.sort_unstable();
-        assert_eq!(actual, expected, "project={project:?} file={file:?}");
-    }
-}
-
-#[test]
-fn excluded_automated_sessions_are_counted_by_text_or_file() {
-    let (_dir, conn) = setup_test_db();
-    for (id, text, file, automated) in [
-        ("both", "authentication", "a.rs", true),
-        ("vector-only", "weather", "a.rs", true),
-        ("other-file", "authentication", "b.rs", true),
-        ("human", "authentication", "a.rs", false),
-        ("other-human", "weather", "a.rs", false),
-    ] {
-        insert_user_session(&conn, id, NOW_MS, text);
-        seed_session_file(&conn, id, file);
-        if automated {
-            set_session_type(&conn, id, "automated");
-        }
-    }
-    insert_chunk(&conn, 1, "vector-only", "authentication");
-    let all = SearchOptions {
-        include_automated: true,
-        ..at_now()
-    };
-    let hybrid = search_with_embedder(
-        &conn,
-        Some("authentication"),
-        &all,
-        Some(&MockEmbedder::new()),
-    )
-    .unwrap();
-    assert!(ids(&hybrid.results).contains(&"vector-only"));
-    for (query, file, count) in [
-        (Some("authentication"), None, 2),
-        (Some("authentication"), Some("a.rs"), 1),
-        (None, Some("a.rs"), 2),
-        (None, Some("b.rs"), 1),
-        (None, None, 0),
-        (Some("!!"), None, 0),
-    ] {
-        let opts = SearchOptions {
-            file: file.map(str::to_owned),
-            ..at_now()
-        };
         assert_eq!(
-            count_excluded_automated(&conn, query, &opts).unwrap(),
-            count,
-            "{query:?}, {file:?}"
+            sorted(ids(&results)),
+            expected,
+            "project={project:?} file={file:?}"
         );
     }
 }
@@ -186,18 +142,17 @@ fn excluded_automated_sessions_are_counted_by_text_or_file() {
 #[test]
 fn excluded_automated_count_reports_a_broken_vocab_table_as_an_error() {
     let (_dir, conn) = setup_test_db();
-    conn.execute_batch("DROP TABLE messages_vocab; CREATE TABLE messages_vocab (term TEXT);")
-        .unwrap();
+    conn.batch("DROP TABLE messages_vocab; CREATE TABLE messages_vocab (term TEXT);");
 
     let err = count_excluded_automated(&conn, Some("ab"), &SearchOptions::default()).unwrap_err();
 
-    assert!(
-        matches!(
-            err.downcast_ref::<SanitizeError>(),
-            Some(SanitizeError::VocabLookupFailed(_))
-        ),
-        "a vocab table without the cnt column must surface as a vocab lookup failure, got {err:?}"
-    );
+    assert!(err.is::<VocabLookupError>());
+    let expected = "fts vocab lookup failed: no such column: cnt in SELECT term FROM messages_vocab WHERE term >= ?1 AND term < ?2 ORDER BY cnt DESC, term LIMIT 25 at offset 72";
+    assert_eq!(format!("{err:#}"), expected);
+    let envelope = error_envelope(&err);
+    assert_eq!(envelope.exit_code(), ExitCode::from(74));
+    let json: serde_json::Value = serde_json::from_str(&envelope.json()).unwrap();
+    assert_eq!(json["error"]["message"], expected);
 }
 
 #[test]
@@ -210,51 +165,115 @@ fn file_listing_fills_the_limit_in_timestamp_order_and_reports_skipped_sources()
         ("decoy", 4000, "other.rs"),
     ] {
         insert_user_session(&conn, id, time, "searchable text");
-        seed_session_file(&conn, id, file);
+        conn.seed_session_file(id, file);
     }
-    for (source, time, limit, expected, incomplete) in [
-        (Some("claude"), 3000, 10, &["new", "mid", "old"][..], false),
-        (Some("claude"), 2000, 10, &["mid", "new", "old"], false),
-        (None, 500, 10, &["mid", "old"], true),
-        (Some("unknown"), 500, 10, &["mid", "old"], true),
-        (None, 3000, 1, &["mid"], true),
-        (None, 500, 1, &["mid"], false),
-    ] {
-        conn.execute(
-            "UPDATE sessions SET source=?1, timestamp=?2 WHERE session_id='new'",
-            rusqlite::params![source, time],
-        )
-        .unwrap();
+    let check = |limit, expected: &[&str], incomplete| {
         let opts = SearchOptions {
             file: Some("shared.rs".into()),
             limit,
             ..at_now()
         };
-        let outcome = search_with_embedder(&conn, None, &opts, None).unwrap();
-        let expected: Vec<_> = expected.iter().map(|id| (*id, "", None)).collect();
-        assert_eq!(found(&outcome.results), expected);
+        let (outcome, warnings) =
+            capture_warnings(|| search_with_embedder(&conn, None, &opts, None).unwrap());
         assert_eq!(
-            outcome.results_incomplete, incomplete,
-            "{source:?} at {time}, limit={limit}"
+            warnings.contains("rows dropped in --file list"),
+            incomplete,
+            "{warnings}"
         );
+        assert_outcome(&outcome, expected, (false, incomplete));
+        for hit in outcome.results {
+            assert!(hit.excerpt.is_empty() && hit.chunk_id.is_none());
+        }
+    };
+    let set_new_session = |source: Option<&str>, timestamp: i64| {
+        conn.run(
+            "UPDATE sessions SET source=?1, timestamp=?2 WHERE session_id='new'",
+            rusqlite::params![source, timestamp],
+        );
+    };
+    set_new_session(Some("claude"), 3000);
+    check(10, &["new", "mid", "old"], false);
+    set_new_session(Some("claude"), 2000);
+    check(10, &["mid", "new", "old"], false);
+    for unreadable in [None, Some("unknown")] {
+        set_new_session(unreadable, 500);
+        check(10, &["mid", "old"], true);
     }
+    set_new_session(None, 3000);
+    check(1, &["mid"], true);
+    set_new_session(None, 500);
+    check(1, &["mid"], false);
+    conn.batch("UPDATE sessions SET source='claude', timestamp=1000");
+    for id in ["b-undated", "a-undated"] {
+        insert_session(&conn, id, "claude", "/proj", None);
+        conn.seed_session_file(id, "/proj/src/shared.rs");
+    }
+    check(4, &["mid", "new", "old", "a-undated"], false);
 }
 
 #[test]
 fn file_on_an_index_without_scanned_files_asks_to_run_recall_index() {
     let (_dir, conn) = setup_test_db();
-    conn.execute_batch("DROP TABLE session_files;").unwrap();
+    conn.batch("DROP TABLE session_files;");
     let opts = SearchOptions {
         file: Some("/proj/a.rs".into()),
         ..at_now()
     };
     for query in [None, Some("auth")] {
-        let err = search_with_embedder(&conn, query, &opts, None)
-            .err()
-            .expect("missing session_files");
+        let err =
+            search_with_embedder(&conn, query, &opts, None).expect_err("missing session_files");
         assert_eq!(
             err.to_string(),
             "`--file` needs the scanned-files index; run `recall index` once to record it."
         );
     }
+}
+
+#[test]
+fn overflowing_duration_preserves_the_exact_inclusive_cutoff() {
+    let (_dir, conn) = setup_test_db();
+    let cutoff = -9_223_370_286_915_200_000_i64;
+    for (id, ts) in [
+        ("before", cutoff - 1),
+        ("on", cutoff),
+        ("after", cutoff + 1),
+        ("minimum", i64::MIN),
+    ] {
+        insert_user_session(&conn, id, ts, "needle");
+    }
+    for (days, expected) in [
+        (106_751_991_168, &["after", "on"][..]),
+        (i64::MAX, &["after", "before", "minimum", "on"][..]),
+    ] {
+        let options = SearchOptions {
+            days: Some(days),
+            ..at_now()
+        };
+        assert_eq!(
+            sorted(ids(&search(&conn, "needle", &options).unwrap())),
+            expected
+        );
+    }
+}
+
+#[test]
+fn duplicate_metadata_counts_each_keyword_row_but_displays_the_owner_once() {
+    let (_dir, conn) =
+        db_with_messages(&[("shared", "authentication"), ("other", "authentication")]);
+    conn.batch(
+        "CREATE TABLE duplicate AS SELECT * FROM sessions;
+                DROP TABLE sessions; ALTER TABLE duplicate RENAME TO sessions;
+                INSERT INTO sessions SELECT * FROM sessions WHERE session_id='shared';
+                UPDATE sessions SET session_type='automated' WHERE rowid=last_insert_rowid();",
+    );
+    let q = "authentication";
+    assert_eq!(
+        count_excluded_automated(&conn, Some(q), &at_now()).unwrap(),
+        1
+    );
+    let keyword = search_with_embedder(&conn, q, &at_now(), None).unwrap();
+    assert_outcome(&keyword, &["other", "shared"], INCOMPLETE);
+    insert_chunk(&conn, 1, "other", q);
+    insert_chunk(&conn, 2, "shared", q);
+    assert_outcome(&hybrid_search(&conn, q), &["shared", "other"], COMPLETE);
 }

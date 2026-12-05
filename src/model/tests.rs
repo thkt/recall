@@ -2,11 +2,12 @@
 use super::*;
 use crate::db::setup_test_db;
 use crate::embedder::MockEmbedder;
-use crate::error::error_envelope;
+use crate::error::{RecallError, error_envelope};
+use crate::test_support::TestSql as _;
+use crate::test_support::permissions::temporary_mode;
 use crate::test_support::seed_healthy_index;
-#[cfg(unix)]
+use crossbeam_utils::atomic::AtomicCell;
 use std::os::unix::fs::MetadataExt;
-use std::sync::{Mutex, PoisonError};
 #[test]
 fn checksum_format_and_the_persisted_identity_of_the_spec_fields_in_their_order_survive_digest_updates()
  {
@@ -53,7 +54,6 @@ fn process_model_selection_is_idempotent_and_cannot_change_mid_run() {
     );
     assert_eq!(selected().identity(), original.identity());
 }
-#[cfg(unix)]
 #[test]
 fn probe_distinguishes_success_unavailable_failure_and_reaps_timeouts() {
     for (script, expected) in [
@@ -116,6 +116,17 @@ fn public_model_contract_cache_and_loader() {
     );
     assert!(gpu_available().is_ok());
 }
+pub(super) fn assert_staging_collision(result: Result<()>, temp: &Path, dest: &Path) {
+    let error = result.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(temp).unwrap(), b"someone else");
+    assert!(!dest.exists());
+    fs::remove_file(temp).unwrap();
+}
+
 #[test]
 fn install_retries_after_checksum_and_stream_errors_without_replacing_the_previous_artifact() {
     struct Failed;
@@ -128,21 +139,14 @@ fn install_retries_after_checksum_and_stream_errors_without_replacing_the_previo
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("model.gguf");
     let bytes = b"verified weights";
-    let digest = digest_hex(&Sha256::digest(bytes));
+    let digest = sha256_hex(bytes);
     let install =
         |stream: &mut dyn Read| install_artifact(dir.path(), "model.gguf", &digest, stream);
     let temp = dir
         .path()
         .join(format!(".model.gguf.{}.download", process::id()));
     fs::write(&temp, b"someone else").unwrap();
-    let collision = install(&mut bytes.as_slice()).unwrap_err();
-    assert_eq!(
-        collision.downcast_ref::<io::Error>().unwrap().kind(),
-        io::ErrorKind::AlreadyExists
-    );
-    assert_eq!(fs::read(&temp).unwrap(), b"someone else");
-    assert!(!dest.exists());
-    fs::remove_file(temp).unwrap();
+    assert_staging_collision(install(&mut bytes.as_slice()), &temp, &dest);
 
     fs::write(&dest, b"old").unwrap();
     let mut interrupted = bytes.as_slice().chain(Failed);
@@ -158,7 +162,6 @@ fn install_retries_after_checksum_and_stream_errors_without_replacing_the_previo
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
     install(&mut bytes.as_slice()).unwrap();
-    #[cfg(unix)]
     assert_eq!(fs::metadata(&dest).unwrap().mode() & 0o077, 0);
     assert_eq!(fs::read(dest).unwrap(), bytes);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -166,10 +169,7 @@ fn install_retries_after_checksum_and_stream_errors_without_replacing_the_previo
 #[test]
 fn binding_an_index_whose_identity_cannot_be_read_exits_as_an_io_failure() {
     let mut c = Connection::open_in_memory().unwrap();
-    c.execute_batch(
-        "CREATE TABLE embedding_identity(singleton INTEGER PRIMARY KEY, manifest TEXT)",
-    )
-    .unwrap();
+    c.batch("CREATE TABLE embedding_identity(singleton INTEGER PRIMARY KEY, manifest TEXT)");
 
     let err = bind_index(&mut c, &ModelSpec::default()).unwrap_err();
 
@@ -188,12 +188,10 @@ fn changing_an_encoder_field_preserves_the_previous_index_and_binds_a_new_one() 
     bind_index(&mut saved, &old).unwrap();
     seed_healthy_index(&saved);
     let saved_bytes = |c: &Connection| {
-        c.query_row(
+        c.scalar::<Vec<u8>>(
             "SELECT embedding FROM vec_chunks WHERE chunk_id=1 AND sub_idx=0",
             [],
-            |r| r.get::<_, Vec<u8>>(0),
         )
-        .unwrap()
     };
     let original = saved_bytes(&saved);
     let changes: [fn(&mut ModelSpec); 5] = [
@@ -211,15 +209,15 @@ fn changing_an_encoder_field_preserves_the_previous_index_and_binds_a_new_one() 
             error.downcast_ref(),
             Some(IndexIdentityError::Mismatch)
         )));
-        check_index(&saved, &old).unwrap();
+        check_index(&saved, &old.identity()).unwrap();
         bind_index(&mut saved, &old).unwrap();
         assert_eq!(saved_bytes(&saved), original);
 
         let mut new = Connection::open_in_memory().unwrap();
         bind_index(&mut new, &next).unwrap();
-        check_index(&new, &next).unwrap();
+        check_index(&new, &next.identity()).unwrap();
         assert!(matches!(
-            check_index(&new, &old),
+            check_index(&new, &old.identity()),
             Err(IndexIdentityError::Mismatch)
         ));
     }
@@ -244,59 +242,38 @@ fn probe_child_uses_the_parent_verified_root_without_rehashing() {
     );
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum CachedArtifacts {
-    Verified,
-    NotInstalled,
-    Corrupt,
-}
-
-pub(crate) struct SharedCell<T>(Mutex<T>);
-
-impl<T: Copy> SharedCell<T> {
-    pub(crate) fn new(value: T) -> Self {
-        Self(Mutex::new(value))
-    }
-
-    pub(crate) fn get(&self) -> T {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub(crate) fn set(&self, value: T) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = value;
-    }
-}
-
 pub(crate) struct FakeHost {
-    pub(crate) artifacts: SharedCell<CachedArtifacts>,
+    pub(crate) artifacts: AtomicCell<Result<(), DegradedReason>>,
     pub(crate) probe_result: fn() -> Result<bool>,
     pub(crate) gpu: fn() -> Result<bool>,
     pub(crate) model: fn() -> Result<Arc<dyn Embed>>,
-    pub(crate) probes: SharedCell<usize>,
-    pub(crate) loads: SharedCell<usize>,
+    pub(crate) probes: AtomicCell<usize>,
+    pub(crate) loads: AtomicCell<usize>,
 }
 
 impl FakeHost {
     pub(crate) fn healthy() -> Self {
         Self {
-            artifacts: SharedCell::new(CachedArtifacts::Verified),
+            artifacts: AtomicCell::new(Ok(())),
             probe_result: || Ok(true),
             gpu: || Ok(true),
             model: || Ok(Arc::new(MockEmbedder::new())),
-            probes: SharedCell::new(0),
-            loads: SharedCell::new(0),
+            probes: AtomicCell::new(0),
+            loads: AtomicCell::new(0),
         }
     }
 
     pub(crate) fn not_installed() -> Self {
         Self {
-            artifacts: SharedCell::new(CachedArtifacts::NotInstalled),
+            artifacts: AtomicCell::new(Err(DegradedReason::NotInstalled)),
             ..Self::healthy()
         }
     }
 
-    pub(crate) fn install(&self) {
-        self.artifacts.set(CachedArtifacts::Verified);
+    pub(crate) fn install_if(&self, expected: bool) -> Result<(), RecallError> {
+        assert!(expected, "unexpected model recovery");
+        self.artifacts.store(Ok(()));
+        Ok(())
     }
 
     pub(crate) fn serve<R>(
@@ -305,13 +282,11 @@ impl FakeHost {
         records_dir: &Path,
         f: impl FnOnce(&ModelHost<'_>) -> R,
     ) -> R {
-        let resolve = |_: ArtifactCheck| match self.artifacts.get() {
-            CachedArtifacts::NotInstalled => Err(DegradedReason::NotInstalled),
-            CachedArtifacts::Corrupt => Err(DegradedReason::ProbeFailed),
-            CachedArtifacts::Verified => Ok(ResolvedArtifacts {
-                root: root.to_path_buf(),
+        let resolve = |_: ArtifactCheck| {
+            self.artifacts.load().map(|()| ResolvedArtifacts {
+                root: root.to_owned(),
                 trusted_record: None,
-            }),
+            })
         };
         self.serve_resolving(&resolve, records_dir, f)
     }
@@ -322,59 +297,39 @@ impl FakeHost {
         records_dir: &Path,
         f: impl FnOnce(&ModelHost<'_>) -> R,
     ) -> R {
-        let probe = |_: &Path| {
-            self.probes.set(self.probes.get() + 1);
-            (self.probe_result)()
-        };
-        let load = |_: &Path| {
-            self.loads.set(self.loads.get() + 1);
-            (self.model)()
-        };
         f(&ModelHost {
             resolve_when_needed: resolve,
-            probe_records: &|| {
-                Some(ProbeRecords::new(
-                    records_dir.to_path_buf(),
-                    "env".to_owned(),
-                ))
+            probe_records: &|| Some(ProbeRecords::new(records_dir, "env")),
+            probe: &|_| {
+                self.probes.fetch_add(1);
+                (self.probe_result)()
             },
-            steps: &LoadSteps {
-                probe: &probe,
-                gpu_available: &self.gpu,
-                load: &load,
+            gpu_available: &self.gpu,
+            open_model: &|_| {
+                self.loads.fetch_add(1);
+                (self.model)()
             },
         })
     }
 }
 
-pub(super) fn search_loader(host: &ModelHost<'_>) -> Result<Arc<dyn Embed>, DegradedReason> {
-    host.load_cached()
+pub(crate) fn no_recover() -> Result<(), RecallError> {
+    panic!("model recovery must not run")
 }
 
 #[test]
 fn probe_record_transitions_from_cold_to_trusted_and_stays_disabled_after_a_crash() {
     let dir = tempfile::tempdir().unwrap();
     let probe_dir = dir.path().join("probe");
-    let records = ProbeRecords::new(probe_dir.clone(), "env".to_owned());
+    let records = ProbeRecords::new(&probe_dir, "env");
     let model = Arc::new(MockEmbedder::new());
-    let loads = SharedCell::new(0);
-    let probes = SharedCell::new(0);
-    let host = ModelHost {
-        resolve_when_needed: &|_| {
-            Ok(ResolvedArtifacts {
-                root: dir.path().to_owned(),
-                trusted_record: None,
-            })
-        },
-        probe_records: &|| Some(ProbeRecords::new(probe_dir.clone(), "env".to_owned())),
-        steps: &LoadSteps {
-            load: &|_| {
-                loads.set(loads.get() + 1);
+    let loads = AtomicCell::new(0_usize);
+    let fixture = FakeHost::healthy();
+    fixture.serve(dir.path(), &probe_dir, |base| {
+        let host = ModelHost {
+            open_model: &|_| {
+                loads.fetch_add(1);
                 Ok(model.clone())
-            },
-            probe: &|_| {
-                probes.set(probes.get() + 1);
-                Ok(true)
             },
             gpu_available: &|| {
                 assert!(
@@ -384,56 +339,49 @@ fn probe_record_transitions_from_cold_to_trusted_and_stays_disabled_after_a_cras
                 );
                 Ok(true)
             },
-        },
-    };
+            ..*base
+        };
 
-    host.load_cached().unwrap();
-    host.load_cached().unwrap();
-    assert_eq!((probes.get(), loads.get(), model.calls()), (1, 2, 2));
-    assert!(
-        records.may_skip(),
-        "a finished skipped load keeps the record"
-    );
-
-    host.load_probing().unwrap();
-    assert_eq!(probes.get(), 2, "explicit validation always probes");
-    assert!(records.may_skip());
-
-    drop(records.begin_skipped_load().unwrap());
-    for count in [3, 4] {
         host.load_cached().unwrap();
-        assert_eq!(probes.get(), count);
-        assert!(!probe_dir.join("env.ok").exists());
-    }
-    ModelHost {
-        probe_records: &|| None,
-        ..host
-    }
-    .load_cached()
-    .unwrap();
-    assert_eq!((probes.get(), loads.get(), model.calls()), (5, 6, 3));
-}
+        host.load_cached().unwrap();
+        assert_eq!(
+            (fixture.probes.load(), loads.load(), model.calls()),
+            (1, 2, 2)
+        );
+        assert!(
+            records.may_skip(),
+            "a finished skipped load keeps the record"
+        );
 
-#[test]
-fn search_loader_runs_the_probe_when_the_running_marker_cannot_be_created() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let probe_dir = dir.path().join("probe");
-    let records = ProbeRecords::new(probe_dir.clone(), "env".to_owned());
-    records.record_success();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir.path().join("probe"), fs::Permissions::from_mode(0o500)).unwrap();
-    }
-    let host = FakeHost::healthy();
+        {
+            let _restore = temporary_mode(&probe_dir, 0o500);
+            host.load_cached()
+                .expect("an unwritable marker must fall back to a real probe");
+            assert_eq!(fixture.probes.load(), 2);
+        }
+        host.load_probing().unwrap();
+        assert_eq!(
+            fixture.probes.load(),
+            3,
+            "explicit validation always probes"
+        );
+        assert!(records.may_skip());
 
-    let loaded = host.serve(dir.path(), &probe_dir, search_loader);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir.path().join("probe"), fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    assert!(loaded.is_ok(), "search must not fail or degrade");
-    assert_eq!(host.probes.get(), 1);
+        records.leave_unlocked_marker();
+        for count in [4, 5] {
+            host.load_cached().unwrap();
+            assert_eq!(fixture.probes.load(), count);
+            assert!(!probe_dir.join("env.ok").exists());
+        }
+        ModelHost {
+            probe_records: &|| None,
+            ..host
+        }
+        .load_cached()
+        .unwrap();
+        assert_eq!(
+            (fixture.probes.load(), loads.load(), model.calls()),
+            (6, 7, 4)
+        );
+    });
 }

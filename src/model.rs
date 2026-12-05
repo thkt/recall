@@ -1,17 +1,16 @@
+use crate::db::read_scalar;
+use crate::error::RecallError;
 use crate::{
     embedding::{EMBEDDING_DIMS, Embed},
     native::{Gemma, MAX_TOKENS, gpu_available},
-    runtime::create_private_file,
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     env,
     ffi::OsString,
-    fmt::{self, Write as _},
-    fs,
+    fmt, fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
@@ -22,6 +21,9 @@ use std::{
 
 mod artifact_record;
 mod cache;
+mod digest;
+pub(crate) use digest::hash_file;
+use digest::sha256_hex;
 mod probe_record;
 mod record;
 pub(crate) mod resident;
@@ -29,6 +31,8 @@ use artifact_record::resolve_artifacts;
 pub(crate) use artifact_record::{ArtifactCheck, ResolvedArtifacts};
 pub(crate) use probe_record::ProbeRecords;
 use record::host_state_dir;
+
+const ARTIFACT_NAMES: [&str; 2] = ["model.gguf", "tokenizer.json"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,18 +118,8 @@ impl ModelSpec {
         Ok(())
     }
     pub fn identity(&self) -> String {
-        digest_hex(&Sha256::digest(
-            serde_json::to_vec(self).expect("model spec is serializable"),
-        ))
+        sha256_hex(serde_json::to_vec(self).expect("model spec is serializable"))
     }
-}
-
-fn digest_hex(bytes: &[u8]) -> String {
-    let mut hex = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(hex, "{byte:02x}").expect("writing to String is infallible");
-    }
-    hex
 }
 
 static SELECTED: OnceLock<ModelSpec> = OnceLock::new();
@@ -138,24 +132,11 @@ pub fn select(path: Option<&Path>) -> Result<()> {
         None => ModelSpec::default(),
     };
     spec.validate()?;
-    match SELECTED.set(spec.clone()) {
+    match SELECTED.set(spec) {
         Ok(()) => Ok(()),
-        Err(_) if selected().identity() == spec.identity() => Ok(()),
+        Err(spec) if selected().identity() == spec.identity() => Ok(()),
         Err(_) => anyhow::bail!("a different model is already selected in this process"),
     }
-}
-pub fn hash_file(path: &Path) -> Result<String> {
-    let mut h = Sha256::new();
-    let mut f = fs::File::open(path)?;
-    let mut buf = vec![0; 1024 * 1024];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(digest_hex(&h.finalize()))
 }
 pub fn cache_dir() -> PathBuf {
     #[cfg(test)]
@@ -167,40 +148,24 @@ pub fn cache_dir() -> PathBuf {
     );
     cache::cache_dir(selected())
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum DegradedReason {
+    #[error("model not installed")]
     NotInstalled,
+    #[error("model probe failed")]
     ProbeFailed,
+    #[error("backend unavailable")]
     BackendUnavailable,
-    #[cfg(test)]
-    Disabled,
-}
-impl fmt::Display for DegradedReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}",
-            match self {
-                Self::NotInstalled => "model not installed",
-                Self::ProbeFailed => "model probe failed",
-                Self::BackendUnavailable => "backend unavailable",
-                #[cfg(test)]
-                Self::Disabled => "model disabled",
-            }
-        )
-    }
 }
 pub const DOWNLOAD_COMMAND: &str = "recall model download";
 impl DegradedReason {
-    pub fn user_note(self) -> Option<String> {
+    pub fn user_note(self) -> String {
         match self {
-            #[cfg(test)]
-            DegradedReason::Disabled => None,
-            DegradedReason::NotInstalled => Some(format!(
+            DegradedReason::NotInstalled => format!(
                 "embedding model not installed; run `{DOWNLOAD_COMMAND}` to enable semantic search"
-            )),
+            ),
             DegradedReason::ProbeFailed | DegradedReason::BackendUnavailable => {
-                Some("embedding model unavailable; results from text search only".into())
+                "embedding model unavailable; results from text search only".into()
             }
         }
     }
@@ -211,13 +176,10 @@ impl DegradedReason {
         }
     }
 }
-pub fn degrade_with_warn<E: fmt::Display>(
-    stage: &'static str,
-    reason: DegradedReason,
-) -> impl FnOnce(E) -> DegradedReason {
+pub fn probe_failure<E: fmt::Display>(stage: &'static str) -> impl FnOnce(E) -> DegradedReason {
     move |e| {
         tracing::warn!(error=%e,stage,"model operation failed");
-        reason
+        DegradedReason::ProbeFailed
     }
 }
 
@@ -298,12 +260,6 @@ fn self_check(model: &dyn Embed) -> Result<()> {
     Ok(())
 }
 
-pub(crate) struct LoadSteps<'a> {
-    pub(crate) probe: &'a (dyn Fn(&Path) -> Result<bool> + Sync),
-    pub(crate) gpu_available: &'a (dyn Fn() -> Result<bool> + Sync),
-    pub(crate) load: &'a (dyn Fn(&Path) -> Result<Arc<dyn Embed>> + Sync),
-}
-
 fn load_verified(root: &Path) -> Result<Arc<dyn Embed>> {
     Ok(Arc::new(Gemma::load(
         &root.join("model.gguf"),
@@ -312,50 +268,40 @@ fn load_verified(root: &Path) -> Result<Arc<dyn Embed>> {
     )?))
 }
 
-const HOST_STEPS: LoadSteps<'static> = LoadSteps {
-    probe: &probe,
-    gpu_available: &gpu_available,
-    load: &load_verified,
-};
-
 type ResolveArtifacts<'a> =
     &'a (dyn Fn(ArtifactCheck) -> Result<ResolvedArtifacts, DegradedReason> + Sync);
+
+pub(crate) type EmbedderLoad = Result<Arc<dyn Embed>, DegradedReason>;
 
 pub(crate) struct ModelHost<'a> {
     pub(crate) resolve_when_needed: ResolveArtifacts<'a>,
     pub(crate) probe_records: &'a (dyn Fn() -> Option<ProbeRecords> + Sync),
-    pub(crate) steps: &'a LoadSteps<'a>,
+    pub(crate) probe: &'a (dyn Fn(&Path) -> Result<bool> + Sync),
+    pub(crate) gpu_available: &'a (dyn Fn() -> Result<bool> + Sync),
+    pub(crate) open_model: &'a (dyn Fn(&Path) -> Result<Arc<dyn Embed>> + Sync),
 }
 
 impl ModelHost<'_> {
-    pub(crate) fn load_probing(&self) -> Result<Arc<dyn Embed>, DegradedReason> {
+    pub(crate) fn load_probing(&self) -> EmbedderLoad {
         self.load(ArtifactCheck::HashAndRecord)
     }
 
-    pub(crate) fn load_cached(&self) -> Result<Arc<dyn Embed>, DegradedReason> {
+    pub(crate) fn load_cached(&self) -> EmbedderLoad {
         self.load(ArtifactCheck::TrustRecord)
     }
 
-    fn load(&self, check: ArtifactCheck) -> Result<Arc<dyn Embed>, DegradedReason> {
+    fn load(&self, check: ArtifactCheck) -> EmbedderLoad {
         let artifacts = (self.resolve_when_needed)(check)?;
         let records = (self.probe_records)();
-        let mut record = records.as_ref();
-        let marker = match check {
-            ArtifactCheck::TrustRecord => record.and_then(ProbeRecords::try_skipping),
-            _ => None,
+        let load_model = |available: bool| {
+            if !available {
+                return Err(DegradedReason::BackendUnavailable);
+            }
+            timed("model load", || (self.open_model)(&artifacts.root))
+                .map_err(probe_failure("model load"))
         };
-        let available = if marker.is_some() {
-            tracing::debug!("isolated model probe skipped: this environment already passed it");
-            timed("gpu check", self.steps.gpu_available)
-                .map_err(degrade_with_warn("gpu check", DegradedReason::ProbeFailed))
-        } else {
-            record = record.filter(|record| !record.no_skip());
-            tracing::debug!("starting the isolated model probe");
-            timed("isolated probe", || (self.steps.probe)(&artifacts.root)).map_err(
-                degrade_with_warn("model probe", DegradedReason::ProbeFailed),
-            )
-        };
-        let invalidate = || {
+        let check_parent = |model: &dyn Embed| timed("self-check embedding", || self_check(model));
+        let invalidate = |record: Option<&ProbeRecords>| {
             if let Some(record) = record {
                 record.clear();
             }
@@ -363,32 +309,39 @@ impl ModelHost<'_> {
                 record.clear();
             }
         };
-        let loaded = available.and_then(|available| {
-            if !available {
-                return Err(DegradedReason::BackendUnavailable);
-            }
-            let model = timed("model load", || (self.steps.load)(&artifacts.root))
-                .map_err(degrade_with_warn("model load", DegradedReason::ProbeFailed))?;
-            if let Some(record) = record {
-                let checked = timed("self-check embedding", || self_check(model.as_ref()));
-                if marker.is_some() {
-                    checked.map_err(degrade_with_warn(
-                        "model self-check",
-                        DegradedReason::ProbeFailed,
-                    ))?;
-                } else if let Err(error) = checked {
+
+        if check == ArtifactCheck::TrustRecord
+            && let Some(record) = &records
+            && let Some(marker) = record.try_skipping()
+        {
+            tracing::debug!("isolated model probe skipped: this environment already passed it");
+            let loaded = timed("gpu check", self.gpu_available)
+                .map_err(probe_failure("gpu check"))
+                .and_then(load_model)
+                .and_then(|model| {
+                    check_parent(model.as_ref()).map_err(probe_failure("model self-check"))?;
+                    Ok(model)
+                });
+            marker.finish();
+            return loaded.inspect_err(|_| invalidate(Some(record)));
+        }
+
+        let record = records.as_ref().filter(|record| !record.no_skip());
+        tracing::debug!("starting the isolated model probe");
+        let model = timed("isolated probe", || (self.probe)(&artifacts.root))
+            .map_err(probe_failure("model probe"))
+            .and_then(load_model)
+            .inspect_err(|_| invalidate(record))?;
+        if let Some(record) = record {
+            match check_parent(model.as_ref()) {
+                Ok(()) => record.record_success(),
+                Err(error) => {
                     tracing::warn!(%error, "parent model self-check failed");
-                    invalidate();
-                } else {
-                    record.record_success();
+                    invalidate(Some(record));
                 }
             }
-            Ok(model)
-        });
-        if let Some(marker) = marker {
-            marker.finish();
         }
-        loaded.inspect_err(|_| invalidate())
+        Ok(model)
     }
 
     pub(crate) fn artifacts_ready(&self) -> bool {
@@ -403,69 +356,50 @@ fn resolve_on_host(check: ArtifactCheck) -> Result<ResolvedArtifacts, DegradedRe
         &root,
         selected(),
         host_state_dir("verified-artifacts").as_deref(),
-        || {
-            timed("artifact sha256", || {
-                cache::cached_artifacts(selected(), &root)
-            })
-        },
+        |root, spec| timed("artifact sha256", || cache::cached_artifacts(spec, root)),
     )
-}
-
-fn probe_records_on_host() -> Option<ProbeRecords> {
-    ProbeRecords::host(&selected().identity())
 }
 
 pub(crate) const HOST: ModelHost<'static> = ModelHost {
     resolve_when_needed: &resolve_on_host,
-    probe_records: &probe_records_on_host,
-    steps: &HOST_STEPS,
+    probe_records: &|| ProbeRecords::host(&selected().identity()),
+    probe: &probe,
+    gpu_available: &gpu_available,
+    open_model: &load_verified,
 };
 
-#[derive(Debug, thiserror::Error)]
-pub enum ModelDownloadError {
-    #[error("model download failed: {0}")]
-    DownloadFailed(String),
-    #[error("model probe failed: {0}")]
-    ProbeFailed(String),
-    #[error("backend unavailable")]
-    BackendUnavailable,
+fn verify_checksum(path: &Path, expected: &str, label: &str) -> Result<()> {
+    ensure!(hash_file(path)? == expected, "{label} checksum mismatch");
+    Ok(())
 }
 
 fn install_artifact(root: &Path, name: &str, expected: &str, mut reader: impl Read) -> Result<()> {
     let temp = root.join(format!(".{name}.{}.download", process::id()));
-    let mut file = create_private_file(&temp)?;
-    publish_artifact(&temp, &root.join(name), expected, "download", || {
-        io::copy(&mut reader, &mut file)?;
+    record::publish_private_file(&temp, &root.join(name), |file| {
+        io::copy(&mut reader, file)?;
         file.flush()?;
-        file.sync_all()
+        file.sync_all()?;
+        verify_checksum(&temp, expected, "download")
+    })
+    .map(drop)
+}
+
+pub(crate) fn download_and_verify_model() -> Result<(), RecallError> {
+    let root = cache_dir();
+    verify_download(cache::download_artifacts(selected(), &root), || {
+        probe(&root)
     })
 }
 
-fn publish_artifact(
-    temp: &Path,
-    destination: &Path,
-    expected: &str,
-    source: &str,
-    prepare: impl FnOnce() -> io::Result<()>,
-) -> Result<()> {
-    let result = (|| -> Result<()> {
-        prepare()?;
-        ensure!(hash_file(temp)? == expected, "{source} checksum mismatch");
-        fs::rename(temp, destination)?;
-        Ok(())
-    })();
-    result.inspect_err(|_| {
-        let _ = fs::remove_file(temp);
-    })
-}
-pub fn download_and_verify_model() -> Result<(), ModelDownloadError> {
-    let root = cache_dir();
-    cache::download_artifacts(selected(), &root)
-        .map_err(|e| ModelDownloadError::DownloadFailed(e.to_string()))?;
-    match probe(&root) {
+pub(crate) fn verify_download(
+    download: Result<()>,
+    probe: impl FnOnce() -> Result<bool>,
+) -> Result<(), RecallError> {
+    download.map_err(|e| RecallError::TempFailure(format!("model download failed: {e}")))?;
+    match probe() {
         Ok(true) => Ok(()),
-        Ok(false) => Err(ModelDownloadError::BackendUnavailable),
-        Err(error) => Err(ModelDownloadError::ProbeFailed(error.to_string())),
+        Ok(false) => Err(RecallError::Internal("backend unavailable".into())),
+        Err(e) => Err(RecallError::TempFailure(format!("model probe failed: {e}"))),
     }
 }
 
@@ -479,34 +413,37 @@ pub enum IndexIdentityError {
     Unreadable(#[from] rusqlite::Error),
 }
 
-pub fn check_index(conn: &Connection, spec: &ModelSpec) -> Result<(), IndexIdentityError> {
-    let table:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='embedding_identity' AND type='table')",[],|r|r.get(0))?;
-    if table {
-        let saved: Option<String> = conn
-            .query_row(
-                "SELECT fingerprint FROM embedding_identity WHERE singleton=1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        return if saved.as_deref() == Some(spec.identity().as_str()) {
-            Ok(())
-        } else {
-            Err(IndexIdentityError::Mismatch)
-        };
+pub fn check_index(conn: &Connection, fingerprint: &str) -> Result<(), IndexIdentityError> {
+    let has_identity: bool = read_scalar(
+        conn,
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='embedding_identity' AND type='table')",
+        [],
+    )?;
+    if has_identity {
+        let saved: Option<String> = read_scalar(
+            conn,
+            "SELECT fingerprint FROM embedding_identity WHERE singleton=1",
+            [],
+        )
+        .optional()?;
+        if saved.as_deref() != Some(fingerprint) {
+            return Err(IndexIdentityError::Mismatch);
+        }
     }
     Ok(())
 }
 pub fn bind_index(conn: &mut Connection, spec: &ModelSpec) -> Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    check_index(&tx, spec).map_err(|e| match e {
+    let manifest = serde_json::to_string(spec)?;
+    let fingerprint = sha256_hex(&manifest);
+    check_index(&tx, &fingerprint).map_err(|e| match e {
         IndexIdentityError::Unreadable(sqlite) => anyhow::Error::from(sqlite),
         refusal => refusal.into(),
     })?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS embedding_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), fingerprint TEXT NOT NULL, manifest TEXT NOT NULL)")?;
     tx.execute(
         "INSERT OR IGNORE INTO embedding_identity VALUES(1,?1,?2)",
-        rusqlite::params![spec.identity(), serde_json::to_string(spec)?],
+        [fingerprint, manifest],
     )?;
     tx.commit()?;
     Ok(())

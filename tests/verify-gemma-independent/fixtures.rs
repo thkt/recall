@@ -6,12 +6,13 @@ use std::{
     path::Path,
 };
 
-pub fn write(root: &Path) -> Result<()> {
+pub const LONG_QUESTION: &str = "長文の末尾まで検索できるか";
+
+pub fn write(root: &Path) -> Result<String> {
     let claude = root.join("claude");
     let codex = root.join("codex");
     fs::create_dir(&claude)?;
     fs::create_dir(&codex)?;
-    // Deterministic printable ASCII stresses tokenizer windows without a stored corpus.
     let mut state = 20261016u32;
     let dense: String = (0..32000)
         .map(|_| {
@@ -43,7 +44,7 @@ pub fn write(root: &Path) -> Result<()> {
         (
             "gemma-long",
             "/fixture/recall",
-            "長文の末尾まで検索できるか",
+            LONG_QUESTION,
             long.as_str(),
         ),
         (
@@ -83,5 +84,5 @@ pub fn write(root: &Path) -> Result<()> {
             json!({"type":"response_item","timestamp":stamp,"payload":{"role":role,"content":[{"type":kind,"text":text}]}})
         )?;
     }
-    Ok(())
+    Ok(long)
 }

@@ -3,8 +3,6 @@ use rusqlite::Connection;
 use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
 
-// Replay a child's progress notifications against a real SQLite file. This makes
-// the comparison and signal protocol testable without loading a model in CI.
 #[test]
 fn measures_completed_interrupted_and_legacy_runs() -> Result<()> {
     let root = tempdir()?;
@@ -104,29 +102,16 @@ printf '{"degraded":false,"data":{"embedded":%s,"observations":{"counts":{"infer
             assert_eq!(reports[6][key], 7);
         }
     }
-    // An apparently healthy child can still reuse the wrong content or discard
-    // a partial save. Replay each regression at the corresponding invocation.
     let altered = root.path().join("altered.db");
     fs::copy(&template, &altered)?;
     Connection::open(altered)?.execute("UPDATE messages SET text='wrong body'", [])?;
+    let replace_db = r#"cp "$root/altered.db" "$RECALL_DB""#;
     for (stage, mutation, reason) in [
-        (
-            "mtime-only",
-            "cp \"$root/altered.db\" \"$RECALL_DB\"",
-            "mtime-only run changed",
-        ),
+        ("mtime-only", replace_db, "mtime-only run changed"),
         ("append-one", "n=0", "prefix reuse count mismatch"),
         ("unchanged", "n=1", "inferred again"),
-        (
-            "rebuild-final",
-            "cp \"$root/altered.db\" \"$RECALL_DB\"",
-            "differ from full rebuild",
-        ),
-        (
-            "resume",
-            "cp \"$root/altered.db\" \"$RECALL_DB\"",
-            "resumed bodies",
-        ),
+        ("rebuild-final", replace_db, "differ from full rebuild"),
+        ("resume", replace_db, "resumed bodies"),
         ("resume", "embedded=0", "preserved partial save"),
     ] {
         let output = root.path().join(stage).join("bounded");
@@ -143,7 +128,6 @@ printf '{"degraded":false,"data":{"embedded":%s,"observations":{"counts":{"infer
         );
         fs::remove_dir_all(output)?;
     }
-    // Recheck reports that look successful but would invalidate a timing sample.
     let output = root.path().join("bounded");
     let mut args = arguments(&output, &["--verify-bounded-pending"])?;
     let db = template;
@@ -188,5 +172,11 @@ printf '{"degraded":false,"data":{"embedded":%s,"observations":{"counts":{"infer
         "#!/bin/sh\necho 'index: embedding counts: {' >&2\nexec sleep 10\n",
     )?;
     assert!(args.run("initial", &db).is_err());
+    let conn = Connection::open(db)?;
+    conn.execute("UPDATE messages SET session_id='other' WHERE rowid=2", [])?;
+    assert_eq!(
+        stored::snapshot(&conn).unwrap_err().to_string(),
+        "chunk endpoint missing from session"
+    );
     Ok(())
 }

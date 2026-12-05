@@ -1,4 +1,5 @@
 use super::RangeOwners;
+use itertools::Itertools;
 
 #[test]
 fn rowid_lookup_returns_exactly_the_sole_inclusive_range_owner() {
@@ -16,24 +17,24 @@ fn rowid_lookup_returns_exactly_the_sole_inclusive_range_owner() {
         ("low", i64::MIN, i64::MIN),
         ("negative", -4, -2),
         ("high", i64::MAX - 1, i64::MAX),
-    ];
-    let owners = RangeOwners::from_ranges(
-        ranges
-            .iter()
-            .map(|&(id, lo, hi)| (id.to_owned(), lo, hi))
-            .collect(),
-    );
+    ]
+    .map(|(id, lo, hi)| (id.to_owned(), lo, hi));
+    for len in 0..=ranges.len() {
+        let ranges = &ranges[..len];
+        let owners = RangeOwners::from_ranges(ranges.to_vec());
 
-    for rowid in (-5..=26).chain([i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX]) {
-        let matches: Vec<_> = ranges
-            .iter()
-            .filter(|&&(_, lo, hi)| (lo..=hi).contains(&rowid))
-            .map(|&(id, _, _)| id)
-            .collect();
-        let expected = match matches.as_slice() {
-            [id] => Some(*id),
-            _ => None,
-        };
-        assert_eq!(owners.sole_owner(rowid), expected, "rowid {rowid}");
+        for rowid in (-5..=26).chain([i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX]) {
+            let expected = ranges
+                .iter()
+                .filter(|(_, lo, hi)| *lo <= rowid && rowid <= *hi)
+                .map(|(id, _, _)| id.as_str())
+                .exactly_one()
+                .ok();
+            assert_eq!(
+                owners.sole_owner(rowid),
+                expected,
+                "rowid {rowid}, ranges {ranges:?}"
+            );
+        }
     }
 }

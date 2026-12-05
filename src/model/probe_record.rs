@@ -1,10 +1,12 @@
-use super::record::{host_state_dir, next_nonce, record_key, write_atomically};
-use crate::runtime::create_private_file;
+use super::record::{
+    allow_missing, host_state_dir, next_nonce, publish_private_file, record_key,
+    warn_unless_missing, write_atomically,
+};
 use std::{
     env,
     ffi::{CStr, OsString},
     fs::{self, File, TryLockError},
-    io::{self, ErrorKind},
+    io,
     path::{Path, PathBuf},
     process, ptr,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -12,92 +14,66 @@ use std::{
 
 const HANG_AFTER_THE_PROBE_CHILD_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Snapshot {
-    pub(super) binary_len: u64,
-    pub(super) binary_modified_ns: u128,
-    pub(super) model_identity: String,
-    pub(super) os_build: String,
-    pub(super) hardware_model: String,
-    pub(super) ggml_vars: Vec<(OsString, OsString)>,
+pub(super) fn host_key(model: &str) -> io::Result<String> {
+    let binary = fs::metadata(env::current_exe()?)?;
+    let modified = binary
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    Ok(environment_key(
+        binary.len(),
+        modified.as_nanos(),
+        model,
+        &sysctl_string(c"kern.osversion")?,
+        &sysctl_string(c"hw.model")?,
+        env::vars_os(),
+    ))
 }
 
-impl Snapshot {
-    pub(super) fn host(model_identity: &str) -> io::Result<Self> {
-        let binary = fs::metadata(env::current_exe()?)?;
-        let modified = binary
-            .modified()?
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?;
-        Ok(Self {
-            binary_len: binary.len(),
-            binary_modified_ns: modified.as_nanos(),
-            model_identity: model_identity.to_owned(),
-            os_build: sysctl_string(c"kern.osversion")?,
-            hardware_model: sysctl_string(c"hw.model")?,
-            ggml_vars: ggml_vars(env::vars_os()),
-        })
-    }
-
-    pub(super) fn key(&self) -> String {
-        let fields: [&[u8]; 7] = [
-            b"recall-probe-record-v1",
-            &self.binary_len.to_le_bytes(),
-            &self.binary_modified_ns.to_le_bytes(),
-            self.model_identity.as_bytes(),
-            self.os_build.as_bytes(),
-            self.hardware_model.as_bytes(),
-            &self.ggml_vars.len().to_le_bytes(),
-        ];
-        let vars = self
-            .ggml_vars
-            .iter()
-            .flat_map(|(name, value)| [name.as_encoded_bytes(), value.as_encoded_bytes()]);
-        record_key(fields.into_iter().chain(vars))
-    }
-}
-
-pub(super) fn ggml_vars(
+fn environment_key(
+    binary_len: u64,
+    modified_ns: u128,
+    model: &str,
+    os_build: &str,
+    hardware: &str,
     vars: impl IntoIterator<Item = (OsString, OsString)>,
-) -> Vec<(OsString, OsString)> {
+) -> String {
     let mut ggml: Vec<_> = vars
         .into_iter()
         .filter(|(name, _)| name.as_encoded_bytes().starts_with(b"GGML_"))
         .collect();
     ggml.sort();
-    ggml
+    let fields: [&[u8]; 7] = [
+        b"recall-probe-record-v1",
+        &binary_len.to_le_bytes(),
+        &modified_ns.to_le_bytes(),
+        model.as_bytes(),
+        os_build.as_bytes(),
+        hardware.as_bytes(),
+        &ggml.len().to_le_bytes(),
+    ];
+    let vars = ggml
+        .iter()
+        .flat_map(|(name, value)| [name.as_encoded_bytes(), value.as_encoded_bytes()]);
+    record_key(fields.into_iter().chain(vars))
 }
 
 #[allow(unsafe_code)]
 fn sysctl_string(name: &CStr) -> io::Result<String> {
-    let mut len: libc::size_t = 0;
-    // SAFETY: `name` is NUL-terminated; a null output buffer asks only for the length.
-    let status = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            ptr::null_mut(),
-            &raw mut len,
-            ptr::null_mut(),
-            0,
-        )
+    let read = |buffer: Option<&mut [u8]>| {
+        let (out, mut len) = buffer.map_or((ptr::null_mut(), 0), |buf| {
+            (buf.as_mut_ptr().cast(), buf.len())
+        });
+        let status =
+            unsafe { libc::sysctlbyname(name.as_ptr(), out, &raw mut len, ptr::null_mut(), 0) };
+        if status == 0 {
+            Ok(len)
+        } else {
+            Err(io::Error::last_os_error())
+        }
     };
-    (status == 0)
-        .then_some(())
-        .ok_or_else(io::Error::last_os_error)?;
-    let mut buf = vec![0_u8; len];
-    // SAFETY: `buf` has `len` writable bytes, and the kernel writes at most `len` and updates it.
-    let status = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            buf.as_mut_ptr().cast(),
-            &raw mut len,
-            ptr::null_mut(),
-            0,
-        )
-    };
-    (status == 0)
-        .then_some(())
-        .ok_or_else(io::Error::last_os_error)?;
+    let mut buf = vec![0_u8; read(None)?];
+    let len = read(Some(&mut buf))?;
     buf.truncate(len);
     Ok(String::from_utf8_lossy(&buf)
         .trim_end_matches('\0')
@@ -110,16 +86,19 @@ pub(crate) struct ProbeRecords {
 }
 
 impl ProbeRecords {
-    pub(crate) fn new(dir: PathBuf, key: String) -> Self {
-        Self { dir, key }
+    pub(crate) fn new(dir: impl Into<PathBuf>, key: impl Into<String>) -> Self {
+        Self {
+            dir: dir.into(),
+            key: key.into(),
+        }
     }
 
     pub(super) fn host(model_identity: &str) -> Option<Self> {
         let dir = host_state_dir("probe")?;
-        let snapshot = Snapshot::host(model_identity)
+        let key = host_key(model_identity)
             .inspect_err(|error| tracing::warn!(%error, "probe record environment unavailable; the isolated probe runs"))
             .ok()?;
-        Some(Self::new(dir, snapshot.key()))
+        Some(Self::new(dir, key))
     }
 
     fn path(&self, suffix: &str) -> PathBuf {
@@ -156,25 +135,16 @@ impl ProbeRecords {
     }
 
     pub(super) fn no_skip(&self) -> bool {
-        match fs::symlink_metadata(self.path("no-skip")) {
-            Ok(_) => true,
-            Err(error) if error.kind() == ErrorKind::NotFound => false,
-            Err(error) => {
-                tracing::warn!(%error, "could not check the model probe no-skip marker; the isolated probe runs");
-                true
-            }
-        }
+        !allow_missing(fs::symlink_metadata(self.path("no-skip")))
+            .inspect_err(|error| tracing::warn!(%error, "could not check the model probe no-skip marker; the isolated probe runs"))
+            .is_ok_and(|marker| marker.is_none())
     }
 
     fn recorded(&self) -> bool {
-        match fs::read_to_string(self.path("ok")) {
-            Ok(content) => content.trim() == self.key,
-            Err(error) if error.kind() == ErrorKind::NotFound => false,
-            Err(error) => {
-                tracing::warn!(%error, "could not read the model probe record; the isolated probe runs");
-                false
-            }
-        }
+        warn_unless_missing(fs::read_to_string(self.path("ok")), |error| {
+            tracing::warn!(%error, "could not read the model probe record; the isolated probe runs");
+        })
+        .is_some_and(|content| content.trim() == self.key)
     }
 
     fn found_abandoned_marker(&self) -> io::Result<bool> {
@@ -185,10 +155,8 @@ impl ProbeRecords {
             if !(name.starts_with(&prefix) && name.ends_with(".running")) {
                 continue;
             }
-            let file = match File::open(&path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+            let Some(file) = allow_missing(File::open(&path))? else {
+                continue;
             };
             if marker_is_abandoned(&path, &file)? {
                 return Ok(true);
@@ -211,27 +179,18 @@ impl ProbeRecords {
     }
 
     pub(super) fn clear(&self) {
-        match fs::remove_file(self.path("ok")) {
-            Err(error) if error.kind() != ErrorKind::NotFound => {
-                tracing::warn!(%error, "could not clear the model probe record");
-            }
-            _ => {}
-        }
+        warn_unless_missing(fs::remove_file(self.path("ok")), |error| {
+            tracing::warn!(%error, "could not clear the model probe record");
+        });
     }
 
     pub(super) fn begin_skipped_load(&self) -> io::Result<RunningMarker> {
         fs::create_dir_all(&self.dir)?;
         let id = format!("{}.{}", process::id(), next_nonce());
         let staging = self.dir.join(format!(".{}.{id}.starting", self.key));
-        let file = create_private_file(&staging)?;
         let path = self.path(&format!("{id}.running"));
-        match file.lock().and_then(|()| fs::rename(&staging, &path)) {
-            Ok(()) => Ok(RunningMarker { path, _lock: file }),
-            Err(error) => {
-                let _ = fs::remove_file(&staging);
-                Err(error)
-            }
-        }
+        let lock = publish_private_file(&staging, &path, |file| file.lock())?;
+        Ok(RunningMarker { path, _lock: lock })
     }
 }
 
@@ -250,8 +209,14 @@ impl RunningMarker {
 }
 
 fn marker_is_abandoned(path: &Path, file: &File) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
     match file.try_lock() {
-        Ok(()) => still_linked(path, file),
+        Ok(()) => {
+            let opened = file.metadata()?;
+            Ok(allow_missing(fs::metadata(path))?.is_some_and(|current| {
+                (current.dev(), current.ino()) == (opened.dev(), opened.ino())
+            }))
+        }
         Err(TryLockError::WouldBlock) => {
             let age = SystemTime::now()
                 .duration_since(file.metadata()?.modified()?)
@@ -259,16 +224,6 @@ fn marker_is_abandoned(path: &Path, file: &File) -> io::Result<bool> {
             Ok(age > HANG_AFTER_THE_PROBE_CHILD_TIMEOUT)
         }
         Err(TryLockError::Error(error)) => Err(error),
-    }
-}
-
-fn still_linked(path: &Path, file: &File) -> io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let opened = file.metadata()?;
-    match fs::metadata(path) {
-        Ok(current) => Ok((current.dev(), current.ino()) == (opened.dev(), opened.ino())),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
     }
 }
 

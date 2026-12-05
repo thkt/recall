@@ -2,9 +2,8 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use rusqlite::Connection;
-use rusqlite::types::ValueRef;
 
-use crate::db::table_def;
+use crate::db::{json_ids, read_rows, table_def};
 
 pub(super) struct TextHit {
     pub(super) rank: f64,
@@ -22,22 +21,19 @@ pub(super) struct TextHits {
 }
 
 impl TextHits {
-    pub(super) fn session_ids(&self) -> Vec<Option<&str>> {
-        self.sessions
+    pub(super) fn session_ids_json(&self) -> String {
+        let ids = self
+            .sessions
             .keys()
-            .map(|id| Some(id.as_str()))
-            .chain(self.has_null_id.then_some(None))
-            .collect()
+            .map(Some)
+            .chain(self.has_null_id.then_some(None));
+        json_ids(ids)
     }
 
     fn record(&mut self, id: &str, rowid: i64, rank: f64) {
         if let Some(hit) = self.sessions.get_mut(id) {
             hit.first_row = hit.first_row.min(rowid);
-            if rank
-                .total_cmp(&hit.rank)
-                .then(rowid.cmp(&hit.best_row))
-                .is_lt()
-            {
+            if super::earlier_keyword_hit(rank, &rowid, hit.rank, &hit.best_row) {
                 hit.rank = rank;
                 hit.best_row = rowid;
             }
@@ -66,7 +62,6 @@ pub(super) enum MessageSessions {
 
 pub(super) struct RangeOwners {
     ranges: Vec<(String, i64, i64)>,
-    // For each prefix ordered by start, the farthest-reaching owner and the next farthest end.
     leaders: Vec<(usize, i64)>,
 }
 
@@ -75,17 +70,11 @@ impl RangeOwners {
         ranges.retain(|&(_, lo, hi)| lo <= hi);
         ranges.sort_unstable_by_key(|range| range.1);
         let mut leaders = Vec::with_capacity(ranges.len());
-        let mut farthest = 0;
-        let mut second = i64::MIN;
+        let (mut farthest, mut best, mut second) = (0, i64::MIN, i64::MIN);
         for (i, &(_, _, end)) in ranges.iter().enumerate() {
-            if i > 0 {
-                let previous = ranges[farthest].2;
-                if end > previous {
-                    second = previous;
-                    farthest = i;
-                } else {
-                    second = second.max(end);
-                }
+            second = second.max(best.min(end));
+            if end > best {
+                (farthest, best) = (i, end);
             }
             leaders.push((farthest, second));
         }
@@ -105,21 +94,15 @@ impl MessageSessions {
         if !table_def(conn, "sessions")?.is_some_and(|sql| sql.contains("message_rowid_lo")) {
             return Ok(Self::StoredPerRow);
         }
-        let mut stmt =
-            conn.prepare("SELECT session_id, message_rowid_lo, message_rowid_hi FROM sessions")?;
-        let mut rows = stmt.query([])?;
-        let mut ranges = Vec::new();
-        while let Some(row) = rows.next()? {
-            let (Ok(id), Ok(lo), Ok(hi)) = (
-                row.get_ref(0)?.as_str(),
-                row.get_ref(1)?.as_i64(),
-                row.get_ref(2)?.as_i64(),
-            ) else {
-                return Ok(Self::StoredPerRow);
-            };
-            ranges.push((id.to_owned(), lo, hi));
-        }
-        Ok(Self::RowidRanges(RangeOwners::from_ranges(ranges)))
+        let ranges: Option<Vec<_>> = read_rows(
+            conn,
+            "SELECT session_id, message_rowid_lo, message_rowid_hi FROM sessions",
+            [],
+            |row| Ok(row.try_into().ok()),
+        )?;
+        Ok(ranges.map_or(Self::StoredPerRow, |ranges| {
+            Self::RowidRanges(RangeOwners::from_ranges(ranges))
+        }))
     }
 
     pub(super) fn matches(&self, conn: &Connection, query: &str) -> TextHits {
@@ -156,20 +139,18 @@ impl MessageSessions {
                 let rowid = row.get(0)?;
                 let rank = row.get(1)?;
                 let mut fallback_rows;
-                let stored = if let Some((owners, lookup)) = &mut lookup {
-                    if let Some(owner) = owners.sole_owner(rowid) {
-                        hits.record(owner, rowid, rank);
-                        return Ok(());
+                let stored = match &mut lookup {
+                    None => row.get_ref(2)?.as_str_or_null(),
+                    Some((owners, _)) if let Some(id) = owners.sole_owner(rowid) => Ok(Some(id)),
+                    Some((_, lookup)) => {
+                        fallback_rows = lookup.query([rowid])?;
+                        match fallback_rows.next()? {
+                            Some(row) => row.get_ref(0)?.as_str_or_null(),
+                            None => Ok(None),
+                        }
                     }
-                    fallback_rows = lookup.query([rowid])?;
-                    match fallback_rows.next()? {
-                        Some(row) => row.get_ref(0)?,
-                        None => ValueRef::Null,
-                    }
-                } else {
-                    row.get_ref(2)?
                 };
-                match stored.as_str_or_null() {
+                match stored {
                     Ok(Some(id)) => hits.record(id, rowid, rank),
                     Ok(None) => hits.has_null_id = true,
                     Err(_) => hits.not_text_ids += 1,

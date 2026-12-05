@@ -15,10 +15,9 @@ impl Write for FailingWriter {
 
 #[test]
 fn text_output_preserves_trailing_newlines_and_emits_only_pending_notes() {
-    let mut out = CommandOutput::with_notes(
+    let mut out = CommandOutput::with_warnings(
         String::new(),
         serde_json::Value::Null,
-        true,
         vec![
             Note::shown("already printed"),
             Note::new("see /work/\x1b]0;PROJ\x07app"),
@@ -45,25 +44,18 @@ fn text_output_preserves_trailing_newlines_and_emits_only_pending_notes() {
 #[test]
 fn json_stdout_preserves_keys_and_scalars_and_strips_all_string_values_and_notes() {
     let data = serde_json::json!({"key\u{7}": [null, false, 2, {"slug": "fix-\x1b[1mlogin\x1b[0m", "text": "回答\t\n\"引用\""}]});
+    let mut info = CommandOutput::ok(String::new(), serde_json::Value::Null);
+    info.notes.push(Note::shown("a\x07"));
     for (out, expected) in [
         (
             CommandOutput::ok("Sessions: 5".into(), serde_json::json!({"sessions":5})),
             r#"{"data":{"sessions":5},"degraded":false,"notes":[]}"#,
         ),
+        (info, r#"{"data":null,"degraded":false,"notes":["a"]}"#),
         (
-            CommandOutput::with_notes(
-                String::new(),
-                serde_json::Value::Null,
-                false,
-                vec![Note::shown("a\x07")],
-            ),
-            r#"{"data":null,"degraded":false,"notes":["a"]}"#,
-        ),
-        (
-            CommandOutput::with_notes(
+            CommandOutput::with_warnings(
                 "text output only".into(),
                 data,
-                true,
                 vec![
                     Note::new("first\nline"),
                     Note::shown("see /work/\x1b]0;PROJ\x07app"),
@@ -75,16 +67,22 @@ fn json_stdout_preserves_keys_and_scalars_and_strips_all_string_values_and_notes
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         write_success(&out, true, &mut stdout, &mut stderr).unwrap();
         assert_eq!(stdout, format!("{expected}\n").as_bytes());
+        for capacity in [expected.len() / 2, expected.len()] {
+            let mut partial = vec![0; capacity];
+            let error =
+                write_success(&out, true, &mut partial.as_mut_slice(), &mut stderr).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::WriteZero);
+            assert_eq!(partial, stdout[..capacity]);
+        }
         assert!(stderr.is_empty());
     }
 }
 
 #[test]
 fn a_closed_stdout_allows_notes_but_other_write_errors_stop_output() {
-    let out = CommandOutput::with_notes(
+    let out = CommandOutput::with_warnings(
         "result".into(),
         serde_json::Value::Null,
-        true,
         vec![Note::shown("already printed"), Note::new("stale snapshot")],
     );
     for (failure, expected_notes) in [

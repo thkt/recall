@@ -1,10 +1,10 @@
 use super::*;
+use crate::test_support::{files::write as seed, test_process, wait_for};
 use std::{
-    io::{BufRead, BufReader, Error, Write as _},
+    io::{BufRead, BufReader, Write as _},
     net::TcpListener,
     process::{Command, Stdio},
     thread,
-    time::Instant,
 };
 
 const WEIGHTS: &[u8] = b"shared weights";
@@ -15,8 +15,8 @@ fn spec() -> ModelSpec {
     let server =
         env::var("__MODEL_CACHE_TEST_SERVER").unwrap_or_else(|_| "http://127.0.0.1:1".into());
     ModelSpec {
-        model_sha256: digest_hex(&Sha256::digest(WEIGHTS)),
-        tokenizer_sha256: digest_hex(&Sha256::digest(TOKENIZER)),
+        model_sha256: sha256_hex(WEIGHTS),
+        tokenizer_sha256: sha256_hex(TOKENIZER),
         model_url: format!("{server}/model"),
         tokenizer_url: format!("{server}/tokenizer"),
         ..ModelSpec::default()
@@ -24,9 +24,8 @@ fn spec() -> ModelSpec {
 }
 
 fn child(root: &Path, mode: &str) -> Command {
-    let mut command = Command::new(env::current_exe().unwrap());
+    let mut command = test_process("model::cache::tests::cache_child");
     command.env_remove("__MODEL_CACHE_TEST_SERVER");
-    command.args(["--exact", "model::cache::tests::cache_child", "--nocapture"]);
     for key in ["HF_HOME", "XDG_CACHE_HOME", "RECALL_MODEL_DIR"] {
         command.env_remove(key);
     }
@@ -38,14 +37,11 @@ fn child(root: &Path, mode: &str) -> Command {
     command
 }
 
-fn seed(dir: &Path, files: &[(&str, &[u8])]) {
-    fs::create_dir_all(dir).unwrap();
-    for (name, bytes) in files {
-        fs::write(dir.join(name), bytes).unwrap();
-    }
+#[track_caller]
+fn run(command: &mut Command) {
+    assert!(command.status().unwrap().success(), "{command:?}");
 }
 
-#[cfg(unix)]
 fn same_file(left: &Path, right: &Path) {
     use std::os::unix::fs::MetadataExt;
     let left = fs::metadata(left).unwrap();
@@ -61,6 +57,14 @@ fn cache_child() {
     let home = PathBuf::from(env::var_os("__MODEL_CACHE_TEST_ROOT").unwrap());
     let spec = spec();
     let cache = cache_dir(&spec);
+    let model_file = cache.join("model.gguf");
+    let cached = || cached_artifacts(&spec, &cache);
+    let assert_bad_weights = || {
+        assert_eq!(
+            cached().unwrap_err().to_string(),
+            "model.gguf checksum mismatch"
+        )
+    };
     match mode.as_str() {
         "paths" => {
             let expected = env::var_os("__MODEL_CACHE_TEST_BASE").map(PathBuf::from);
@@ -80,75 +84,52 @@ fn cache_child() {
                 super::super::host_state_dir("probe"),
                 Some(home.join("hf/recall/probe"))
             );
-            assert!(cached_artifacts(&spec, &cache).unwrap().is_none());
+            assert!(!cached().unwrap());
             assert!(!cache.exists());
-            fs::create_dir(&cache).unwrap();
-            fs::write(cache.join("model.gguf"), b"corrupt").unwrap();
-            assert_eq!(cached_artifacts(&spec, &cache).unwrap(), None);
+            seed(&model_file, b"corrupt");
+            assert!(!cached().unwrap());
             fs::write(cache.join("tokenizer.json"), TOKENIZER).unwrap();
-            assert_eq!(
-                cached_artifacts(&spec, &cache).unwrap_err().to_string(),
-                "model.gguf checksum mismatch"
-            );
-            assert_eq!(fs::read(cache.join("model.gguf")).unwrap(), b"corrupt");
+            assert_bad_weights();
+            assert_eq!(fs::read(model_file).unwrap(), b"corrupt");
         }
         "reuse" => {
-            assert_eq!(
-                cached_artifacts(&spec, &cache).unwrap(),
-                Some(cache.clone())
-            );
+            assert!(cached().unwrap());
             let weights = home.join(LEGACY).join("model.gguf");
             assert_eq!(fs::read(&weights).unwrap(), WEIGHTS);
-            #[cfg(unix)]
-            same_file(&cache.join("model.gguf"), &weights);
-            fs::rename(cache.join("model.gguf"), cache.join("saved-model")).unwrap();
-            fs::write(cache.join("model.gguf"), b"corrupt").unwrap();
-            assert_eq!(
-                cached_artifacts(&spec, &cache).unwrap_err().to_string(),
-                "model.gguf checksum mismatch"
-            );
+            same_file(&model_file, &weights);
+            fs::rename(&model_file, cache.join("saved-model")).unwrap();
+            fs::write(&model_file, b"corrupt").unwrap();
+            assert_bad_weights();
             let next = ModelSpec {
-                tokenizer_sha256: digest_hex(&Sha256::digest(b"updated tokenizer")),
+                tokenizer_sha256: sha256_hex(b"updated tokenizer"),
                 ..spec.clone()
             };
             let next_cache = cache_dir(&next);
-            fs::create_dir_all(&next_cache).unwrap();
             let staging = next_cache.join(format!(".model.gguf.{}.reuse", process::id()));
-            fs::write(&staging, b"someone else").unwrap();
-            let collision = download_artifacts(&next, &next_cache).unwrap_err();
-            assert_eq!(
-                collision.downcast_ref::<Error>().unwrap().kind(),
-                ErrorKind::AlreadyExists
+            seed(&staging, b"someone else");
+            super::super::tests::assert_staging_collision(
+                download_artifacts(&next, &next_cache),
+                &staging,
+                &next_cache.join("model.gguf"),
             );
-            assert_eq!(fs::read(&staging).unwrap(), b"someone else");
-            assert!(!next_cache.join("model.gguf").exists());
-            fs::remove_file(staging).unwrap();
 
             for (spec, root, tokenizer_dir) in [(&spec, cache, "old"), (&next, next_cache, "new")] {
                 download_artifacts(spec, &root).unwrap();
-                assert_eq!(validate_at(&root, spec).unwrap().as_ref(), Some(&root));
+                assert!(has_artifact_pair(&root));
+                assert!(cached_artifacts(spec, &root).unwrap());
                 let source = home.join(format!(
                     "xdg/embedding-models/{tokenizer_dir}/tokenizer.json"
                 ));
                 assert_eq!(hash_file(&source).unwrap(), spec.tokenizer_sha256);
-                #[cfg(unix)]
-                {
-                    same_file(&root.join("model.gguf"), &weights);
-                    same_file(&root.join("tokenizer.json"), &source);
-                }
+                same_file(&root.join("model.gguf"), &weights);
+                same_file(&root.join("tokenizer.json"), &source);
             }
         }
-        "download" | "checksum-error" => {
-            let result = download_artifacts(&spec, &cache);
-            if mode == "checksum-error" {
-                assert_eq!(
-                    result.unwrap_err().to_string(),
-                    "download checksum mismatch"
-                );
-            } else {
-                result.unwrap();
-            }
-        }
+        "download" => download_artifacts(&spec, &cache).unwrap(),
+        "checksum-error" => assert_eq!(
+            download_artifacts(&spec, &cache).unwrap_err().to_string(),
+            "download checksum mismatch"
+        ),
         "exit-with-lock" => {
             let _lock = lock_cache(&cache).unwrap();
             process::exit(0);
@@ -160,6 +141,10 @@ fn cache_child() {
 #[test]
 fn cache_key_ignores_encoder_identity_but_separates_different_artifacts() {
     let original = spec();
+    assert_eq!(
+        artifact_identity(&original),
+        "0477fc9ddbff8cf5374f877d4c2fa015a5d7ec4061bd615fd745e7aca40e36eb"
+    );
     let mut other = original.clone();
     other.implementation = "other-implementation".into();
     other.query_prefix.push_str("different prefix");
@@ -205,7 +190,7 @@ fn cache_respects_hf_xdg_and_home_precedence() {
                 command.env_remove(name);
             }
         }
-        assert!(command.status().unwrap().success());
+        run(&mut command);
     }
 }
 
@@ -215,18 +200,17 @@ fn legacy_recall_cache_is_verified_and_reused_offline_without_copying() {
     let root = dir.path();
     let tokenizer = root.join("xdg/embedding-models/old");
     let corrupt = root.join(".cache/recall/models/corrupt");
-    seed(&root.join(LEGACY), &[("model.gguf", WEIGHTS)]);
     seed(
-        &corrupt,
-        &[
-            ("model.gguf", b"invalid legacy model"),
-            ("tokenizer.json", b"invalid legacy tokenizer"),
-        ],
+        root.join("new-hf/embedding-models/valid/model.gguf"),
+        WEIGHTS,
     );
-    seed(&tokenizer, &[("tokenizer.json", TOKENIZER)]);
+    seed(root.join(LEGACY).join("model.gguf"), WEIGHTS);
+    seed(corrupt.join("model.gguf"), b"invalid legacy model");
+    seed(corrupt.join("tokenizer.json"), b"invalid legacy tokenizer");
+    seed(tokenizer.join("tokenizer.json"), TOKENIZER);
     seed(
-        &root.join("xdg/embedding-models/new"),
-        &[("tokenizer.json", b"updated tokenizer")],
+        root.join("xdg/embedding-models/new/tokenizer.json"),
+        b"updated tokenizer",
     );
     for hf in ["new-hf", "without-home"] {
         let mut command = child(root, "reuse");
@@ -235,14 +219,9 @@ fn legacy_recall_cache_is_verified_and_reused_offline_without_copying() {
         } else {
             command.current_dir(&tokenizer);
         }
-        assert!(
-            command
-                .env("HF_HOME", root.join(hf))
-                .env("XDG_CACHE_HOME", root.join("xdg"))
-                .status()
-                .unwrap()
-                .success()
-        );
+        run(command
+            .env("HF_HOME", root.join(hf))
+            .env("XDG_CACHE_HOME", root.join("xdg")));
     }
     assert_eq!(
         fs::read(corrupt.join("model.gguf")).unwrap(),
@@ -259,21 +238,17 @@ fn concurrent_downloads_share_a_lock_and_retry_only_the_damaged_artifact() {
     let server = thread::spawn(move || {
         for (path, body) in [
             ("/model", WEIGHTS),
+            ("/tokenizer", &b"wrong bytes"[..]),
+            ("/model", WEIGHTS),
             ("/tokenizer", TOKENIZER),
             ("/tokenizer", &b"wrong bytes"[..]),
             ("/tokenizer", TOKENIZER),
         ] {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "missing request {path}");
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(error) => panic!("{error}"),
-                }
-            };
+            let mut stream = wait_for(15, || match listener.accept() {
+                Ok((stream, _)) => Some(stream),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => None,
+                Err(e) => panic!("accepting {path}: {e}"),
+            });
             stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -296,10 +271,9 @@ fn concurrent_downloads_share_a_lock_and_retry_only_the_damaged_artifact() {
     });
     let root = dir.path();
     let explicit = root.join("explicit-recall");
-    seed(
-        &root.join(LEGACY),
-        &[("model.gguf", WEIGHTS), ("tokenizer.json", TOKENIZER)],
-    );
+    let legacy = root.join(LEGACY);
+    seed(legacy.join("model.gguf"), WEIGHTS);
+    seed(legacy.join("tokenizer.json"), TOKENIZER);
     let command = |mode| {
         let mut command = child(root, mode);
         command
@@ -308,13 +282,21 @@ fn concurrent_downloads_share_a_lock_and_retry_only_the_damaged_artifact() {
             .env("__MODEL_CACHE_TEST_SERVER", &address);
         command
     };
-    assert!(command("override").status().unwrap().success());
+    let partial = root.join("partial");
+    run(command("checksum-error").env("RECALL_MODEL_DIR", &partial));
+    assert_eq!(fs::read(partial.join("model.gguf")).unwrap(), WEIGHTS);
+    assert!(!partial.join("tokenizer.json").exists());
+    run(&mut command("override"));
     fs::remove_file(explicit.join("tokenizer.json")).unwrap();
-    assert!(command("exit-with-lock").status().unwrap().success());
+    run(&mut command("exit-with-lock"));
     let lock_path = explicit.join(".install.lock");
-    let mut options = fs::OpenOptions::new();
-    options.read(true).write(true);
-    let open_lock = || options.open(&lock_path).unwrap();
+    let open_lock = || {
+        fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap()
+    };
     let lock = open_lock();
     lock.try_lock()
         .expect("exiting a process must release its lock");
@@ -330,13 +312,12 @@ fn concurrent_downloads_share_a_lock_and_retry_only_the_damaged_artifact() {
     let weights = explicit.join("model.gguf");
     let tokenizer = explicit.join("tokenizer.json");
     fs::write(&tokenizer, b"needs repair").unwrap();
-    assert!(command("checksum-error").status().unwrap().success());
+    run(&mut command("checksum-error"));
     assert_eq!(fs::read(&tokenizer).unwrap(), b"needs repair");
     assert_eq!(fs::read(&weights).unwrap(), b"shared weights");
-    assert!(command("download").status().unwrap().success());
+    run(&mut command("download"));
     server.join().unwrap();
     assert_eq!(fs::read(tokenizer).unwrap(), b"shared tokenizer");
-    #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         assert_eq!(

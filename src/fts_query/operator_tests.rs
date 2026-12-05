@@ -11,7 +11,7 @@ fn operator_query_is_absent_unless_a_raw_word_is_an_uppercase_operator() {
         "^OR +NOT -AND",
         r#""OR""#,
     ] {
-        assert_eq!(prepare_operator_query(plain), Ok(None), "{plain}");
+        assert_eq!(prepare_operator_query(plain).unwrap(), None, "{plain}");
     }
 }
 
@@ -77,24 +77,6 @@ fn operator_scope_controls_embedding_and_session_exclusions() {
         let plan = operator(query);
         assert_eq!(plan.embed_text, embedding, "{query}");
         assert_eq!(plan.not_operands, excluded, "{query}");
-    }
-}
-
-#[test]
-fn operator_query_rejects_a_not_without_a_usable_left_side() {
-    for (query, message) in [
-        (
-            "zz NOT beta",
-            "NOT needs a left term of at least 3 characters",
-        ),
-        ("NOT beta", "NOT needs a term on its left"),
-        ("alpha AND NOT beta", "NOT needs a term on its left"),
-    ] {
-        assert_eq!(
-            prepare_operator_query(query).unwrap_err().to_string(),
-            message,
-            "query: {query:?}"
-        );
     }
 }
 

@@ -1,45 +1,46 @@
-use std::collections::BTreeMap;
+use crate::test_support::{
+    SessionLogs, TestSql as _, files, permissions::temporary_mode, stored_session_rows,
+};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
+use itertools::Itertools;
 use rusqlite::Connection;
 use serde_json::json;
 
+use super::tests::labels;
 use super::{open_classification_file, read_classification_origin, reclassify_sessions};
 use crate::commands::classify::run_classify;
-use crate::db::{CHUNK_ROWS, Refusal, collect_strings, setup_test_db};
+use crate::db::{Refusal, SESSIONS_V0_14, setup_test_db};
 use crate::embedder::{MockEmbedder, embed_pending};
+use crate::envelope::CommandOutput;
 use crate::error::RecallError;
-use crate::indexer::{IndexOptions, index_chunks, index_from_dirs};
+use crate::indexer::index_chunks;
+use crate::parser::Source;
 use crate::search::{SearchOptions, search, search_with_embedder};
 
-fn labels(conn: &Connection) -> Vec<String> {
-    collect_strings(
-        conn,
-        "SELECT json_array(session_id, session_type) FROM sessions ORDER BY session_id",
-    )
+fn origin(path: &Path, source: &str, id: &str) -> Result<bool, &'static str> {
+    let (_, file) = open_classification_file(path);
+    read_classification_origin(file?, path, Source::from_db(source), id)
 }
 
-fn bodies_and_vectors(conn: &Connection) -> Vec<Vec<String>> {
-    [
-        "SELECT json_array(session_id, source, file_path, project, slug, timestamp, mtime, file_size, files_scanned, chunks_indexed, message_rowid_lo, message_rowid_hi) FROM sessions ORDER BY session_id",
-        "SELECT json_array(rowid, session_id, role, text) FROM messages ORDER BY rowid",
-        CHUNK_ROWS,
-        "SELECT json_array(rowid, chunk_id, sub_idx, hex(embedding)) FROM vec_chunks ORDER BY rowid",
-        "SELECT json_array(session_id, path) FROM session_files ORDER BY session_id, path",
-    ].iter().map(|sql| collect_strings(conn, sql)).collect()
-}
-
-fn persistent_files(path: &Path) -> Vec<Option<(Vec<u8>, fs::Permissions)>> {
-    [path.to_path_buf(), path.with_extension("db-wal")]
-        .iter()
-        .map(|p| match fs::read(p) {
+fn preview_preserving_files(path: &Path, all: bool) -> anyhow::Result<CommandOutput> {
+    let snapshot = || {
+        [path.to_owned(), path.with_extension("db-wal")].map(|p| match fs::read(&p) {
             Ok(bytes) => Some((bytes, fs::metadata(p).unwrap().permissions())),
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => panic!("cannot snapshot {}: {error}", p.display()),
         })
-        .collect()
+    };
+    let before = snapshot();
+    let result = run_classify(all, true, path);
+    assert!(
+        snapshot() == before,
+        "preview changed the DB or WAL at {}",
+        path.display()
+    );
+    result
 }
 
 #[test]
@@ -47,31 +48,19 @@ fn classify_preview_preserves_the_schema_and_mtime_before_explicit_apply() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("recall.db");
     let conn = Connection::open(&path).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE sessions (
-            session_id TEXT PRIMARY KEY, source TEXT, file_path TEXT,
-            project TEXT, slug TEXT, timestamp INTEGER, mtime REAL, file_size INTEGER,
-            session_type TEXT, files_scanned INTEGER, chunks_indexed INTEGER
-         );
-         CREATE VIRTUAL TABLE messages USING fts5(session_id UNINDEXED, role, text, tokenize='trigram');
+    conn.batch(SESSIONS_V0_14);
+    conn.batch("CREATE VIRTUAL TABLE messages USING fts5(session_id UNINDEXED, role, text, tokenize='trigram');
          INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime, session_type)
              VALUES ('synthetic', 'claude', '/missing-synthetic.jsonl', '/p', 's', 0, 123, 'interactive');
-         INSERT INTO messages VALUES ('synthetic', 'user', '<command-message>run</command-message>');",
-    ).unwrap();
+         INSERT INTO messages VALUES ('synthetic', 'user', '<command-message>run</command-message>');");
     drop(conn);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-    }
+    let _restore = temporary_mode(&path, 0o640);
     for (label, count) in [(Some("interactive"), 0), (None, 1)] {
         Connection::open(&path)
             .unwrap()
-            .execute("UPDATE sessions SET session_type = ?1", [label])
-            .unwrap();
-        let before = persistent_files(&path);
+            .run("UPDATE sessions SET session_type = ?1", [label]);
         for all in [false, true] {
-            let out = run_classify(all, true, &Some(path.clone())).unwrap();
+            let out = preview_preserving_files(&path, all).unwrap();
             assert_eq!(
                 out.data,
                 json!({"classified":count,"automated":count,"interactive":0,"dry_run":true})
@@ -81,44 +70,30 @@ fn classify_preview_preserves_the_schema_and_mtime_before_explicit_apply() {
                     .contains("synthetic [automated] <command-message>"),
                 count == 1
             );
-            assert!(
-                persistent_files(&path) == before,
-                "DB/WAL contents and permissions changed"
-            );
         }
     }
-    let applied = run_classify(false, false, &Some(path.clone())).unwrap();
+    let applied = run_classify(false, false, &path).unwrap();
     assert_eq!(applied.data["automated"], 1);
     let conn = Connection::open(&path).unwrap();
-    assert_eq!(
-        collect_strings(
-            &conn,
-            "SELECT json_array(mtime, session_type) FROM sessions"
-        ),
-        ["[123.0,\"automated\"]"]
+    conn.assert_strings(
+        "SELECT json_array(mtime, session_type) FROM sessions",
+        &["[123.0,\"automated\"]"],
     );
-    assert_eq!(
-        collect_strings(
-            &conn,
-            "SELECT name FROM sqlite_master WHERE name = 'parse_diagnostics'"
-        ),
-        ["parse_diagnostics"]
+    conn.assert_strings(
+        "SELECT name FROM sqlite_master WHERE name = 'parse_diagnostics'",
+        &["parse_diagnostics"],
     );
-    assert_eq!(
-        collect_strings(&conn, "SELECT text FROM messages"),
-        ["<command-message>run</command-message>"]
+    conn.assert_strings(
+        "SELECT text FROM messages",
+        &["<command-message>run</command-message>"],
     );
 }
 
 #[test]
 fn preview_refuses_missing_or_unsupported_schema_without_changing_db_or_wal() {
-    let current_sessions =
-        "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, source TEXT, file_path TEXT,
-           project TEXT, slug TEXT, timestamp INTEGER, mtime REAL, file_size INTEGER,
-           session_type TEXT, files_scanned INTEGER, chunks_indexed INTEGER)";
     for (ddl, unsupported) in [
         ("", false),
-        (current_sessions, false),
+        (SESSIONS_V0_14, false),
         (
             "CREATE TABLE sessions (session_id TEXT, source TEXT, file_path TEXT, session_type TEXT)",
             true,
@@ -134,10 +109,9 @@ fn preview_refuses_missing_or_unsupported_schema_without_changing_db_or_wal() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("recall.db");
-        Connection::open(&path).unwrap().execute_batch(ddl).unwrap();
-        let before = persistent_files(&path);
+        Connection::open(&path).unwrap().batch(ddl);
         for all in [false, true] {
-            let err = run_classify(all, true, &Some(path.clone())).unwrap_err();
+            let err = preview_preserving_files(&path, all).unwrap_err();
             if unsupported {
                 assert_eq!(err.to_string(), Refusal::Unsupported.error().to_string());
             } else {
@@ -146,148 +120,128 @@ fn preview_refuses_missing_or_unsupported_schema_without_changing_db_or_wal() {
                     if ["classify --dry-run","recall rebuild","no such"].iter().all(|s| message.contains(s)))
                 );
             }
-            assert!(
-                persistent_files(&path) == before,
-                "DB/WAL changed for {ddl}"
-            );
         }
     }
 }
 #[test]
 fn provenance_classification_removes_synthetic_contamination_without_human_omissions() {
-    let (db_dir, mut conn) = setup_test_db();
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=0;")
-        .unwrap();
-    let root = tempfile::tempdir().unwrap();
-    let claude = root.path().join("claude");
-    let codex = root.path().join("codex");
+    let (logs, mut conn) = SessionLogs::with_index("claude", "side.jsonl");
+    conn.batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=0;");
     let parent = "01234567-89ab-cdef-0123-456789abcdef";
     let help = "authentication help";
     let sample = "Review this sample authentication module.";
     let claimed_parent = "11111111-1111-4111-8111-111111111111";
-    let mut expected = BTreeMap::new();
-    for (id, mut record, text, label) in [
-        ("side", json!({"isSidechain":true}), help, "automated"),
-        (
-            "agent-child",
-            json!({"sessionId":parent}),
-            help,
-            "automated",
-        ),
+    let mut ids = Vec::new();
+    for (id, mut record, text) in [
+        ("side", json!({"isSidechain":true}), help),
+        ("agent-child", json!({"sessionId":parent}), help),
         (
             "agent-example",
             json!({"sessionId":claimed_parent,"agentId":"example","isSidechain":true}),
             sample,
-            "interactive",
         ),
         (
             "agent-mismatch",
             json!({"sessionId":parent,"agentId":"other","isSidechain":true}),
             sample,
-            "interactive",
         ),
-        ("human", json!({"isSidechain":false}), help, "interactive"),
+        ("human", json!({"isSidechain":false}), help),
         (
             "quote",
             json!({}),
             "Explain <command-message> in authentication logs",
-            "interactive",
         ),
         (
             "unknown",
             json!({"isSidechain":"true","agentId":"worker"}),
             help,
-            "interactive",
         ),
     ] {
-        let dir = if id == "agent-child" {
-            claude.join(parent).join("subagents")
+        let file = format!("{id}.jsonl");
+        let path = if id == "agent-child" {
+            logs.claude.join(parent).join("subagents").join(file)
         } else {
-            claude.clone()
+            logs.claude.join(file)
         };
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(format!("{id}.jsonl"));
         record["type"] = json!("user");
         record["message"] = json!({"content":text});
-        fs::write(&path, record.to_string()).unwrap();
-        expected.insert(id, label);
+        files::write(&path, record.to_string());
+        ids.push(id);
         if id == "agent-example" {
             assert_eq!(
-                read_classification_origin(
-                    fs::File::open(&path).unwrap(),
-                    path.to_str().unwrap(),
-                    "claude",
-                    claimed_parent
-                ),
+                origin(&path, "claude", claimed_parent),
                 Err("session ID mismatch")
             );
         }
     }
-    fs::create_dir_all(&codex).unwrap();
-    for (id, mut meta, (role, text, label)) in [
+    for (id, mut meta, role, text) in [
         (
             "old-review",
             json!({"source":{"subagent":{"other":"guardian"}}}),
-            ("user", help, "automated"),
+            "user",
+            help,
         ),
         (
             "no-user",
             json!({"thread_source":"guardian_review"}),
-            ("assistant", "authentication answer", "automated"),
+            "assistant",
+            "authentication answer",
         ),
         (
             "feature",
             json!({"source":{"subagent":{"other":"future"}},"thread_source":"agent_created_thread"}),
-            ("user", help, "interactive"),
+            "user",
+            help,
         ),
         (
             "quoted-origin",
             json!({"source":"vscode"}),
-            (
-                "user",
-                r#"Explain {"thread_source":"guardian_review"} for authentication"#,
-                "interactive",
-            ),
+            "user",
+            r#"Explain {"thread_source":"guardian_review"} for authentication"#,
         ),
     ] {
         meta["id"] = json!(id);
         let header = json!({"type":"session_meta","payload":meta});
         let turn = json!({"type":"response_item","payload":{"role":role,"content":text}});
-        fs::write(
-            codex.join(format!("rollout-{id}.jsonl")),
+        files::write(
+            logs.codex.join(format!("rollout-{id}.jsonl")),
             format!("{header}\n{turn}\n"),
-        )
-        .unwrap();
-        expected.insert(id, label);
+        );
+        ids.push(id);
     }
-    let opts = IndexOptions::incremental(&claude, &codex);
-    assert_eq!(index_from_dirs(&mut conn, &opts, true).unwrap().indexed, 11);
+    assert_eq!(logs.opts(false).scan(&mut conn, true).indexed, 11);
     index_chunks(&mut conn).unwrap();
     embed_pending(&mut conn, &MockEmbedder::new()).unwrap();
-    let expected_labels: Vec<_> = expected
+    ids.sort_unstable();
+    let automated = ["side", "agent-child", "old-review", "no-user"];
+    let expected: Vec<_> = ids
         .iter()
-        .map(|(id, label)| json!([id, label]).to_string())
+        .map(|&id| {
+            let label = if automated.contains(&id) {
+                "automated"
+            } else {
+                "interactive"
+            };
+            (id.to_owned(), Some(label.to_owned()))
+        })
         .collect();
-    assert_eq!(labels(&conn), expected_labels);
-    let before = bodies_and_vectors(&conn);
+    assert_eq!(labels(&conn), expected);
+    let before = stored_session_rows(&conn, None);
     assert!(
         !before[3].is_empty(),
         "preservation check must include actual vectors"
     );
-    conn.execute("UPDATE sessions SET session_type = 'interactive'", [])
-        .unwrap();
-    let path = db_dir.path().join("test.db");
-    let files = persistent_files(&path);
-    assert!(!files[1].as_ref().unwrap().0.is_empty(), "live WAL fixture");
+    conn.batch("UPDATE sessions SET session_type = 'interactive'");
+    let path = logs.tmp.path().join("test.db");
+    assert!(
+        fs::metadata(path.with_extension("db-wal")).unwrap().len() > 0,
+        "live WAL fixture"
+    );
     for (all, count) in [(false, 0), (true, 9)] {
-        let planned = run_classify(all, true, &Some(path.clone())).unwrap();
+        let planned = preview_preserving_files(&path, all).unwrap();
         assert_eq!(planned.data["classified"], count);
         assert_eq!(planned.data["automated"], if all { 4 } else { 0 });
         assert!(!planned.degraded);
-        assert!(
-            persistent_files(&path) == files,
-            "DB/WAL contents and permissions changed"
-        );
     }
     assert!(
         reclassify_sessions(&mut conn, false, false)
@@ -300,12 +254,12 @@ fn provenance_classification_removes_synthetic_contamination_without_human_omiss
             reclassify_sessions(&mut conn, true, false).unwrap().len(),
             9,
         );
-        assert_eq!(labels(&conn), expected_labels);
-        assert_eq!(bodies_and_vectors(&conn), before);
+        assert_eq!(labels(&conn), expected);
+        assert_eq!(stored_session_rows(&conn, None), before);
         if repeat {
             assert_eq!(conn.total_changes(), changes);
         } else {
-            conn.execute_batch("CREATE TEMP TRIGGER reject_redundant BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'redundant update'); END;").unwrap();
+            conn.batch("CREATE TEMP TRIGGER reject_redundant BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'redundant update'); END;");
         }
     }
     let query = "unmatchedvectorquery";
@@ -320,37 +274,30 @@ fn provenance_classification_removes_synthetic_contamination_without_human_omiss
             include_automated,
             ..Default::default()
         };
-        let mut actual: Vec<_> = search(&conn, "authentication", &options)
-            .unwrap()
-            .into_iter()
-            .map(|r| r.session.session_id)
-            .collect();
-        actual.sort();
-        let wanted: Vec<_> = expected
-            .iter()
-            .filter(|(_, label)| include_automated || **label == "interactive")
-            .map(|(id, _)| *id)
-            .collect();
-        assert_eq!(actual, wanted);
-        let outcome =
+        let keyword = search(&conn, "authentication", &options).unwrap();
+        let vector =
             search_with_embedder(&conn, query, &options, Some(&MockEmbedder::new())).unwrap();
-        assert!(!outcome.vec_degraded);
-        let ids: Vec<_> = outcome
-            .results
-            .iter()
-            .map(|r| r.session.session_id.as_str())
-            .collect();
-        assert_eq!(ids.contains(&"agent-child"), include_automated);
-        assert!(ids.contains(&"agent-example"));
-        assert!(ids.contains(&"agent-mismatch"));
-        assert!(ids.contains(&"human"));
+        assert!(!vector.vec_degraded);
+        for (results, vector_only) in [(keyword, false), (vector.results, true)] {
+            let actual = results
+                .into_iter()
+                .map(|r| r.session.session_id)
+                .sorted()
+                .collect_vec();
+            let wanted = ids
+                .iter()
+                .copied()
+                .filter(|id| include_automated || !automated.contains(id))
+                .filter(|id| !vector_only || *id != "no-user")
+                .collect_vec();
+            assert_eq!(actual, wanted);
+        }
     }
 }
 
 #[test]
 fn reclassification_retains_unverifiable_labels_and_falls_back_only_for_null_rows() {
-    let (_db_dir, mut conn) = setup_test_db();
-    let root = tempfile::tempdir().unwrap();
+    let (root, mut conn) = setup_test_db();
     for (id, source, contents, reason) in [
         ("missing", "claude", None, "missing file"),
         ("broken", "claude", Some("{broken\n"), "invalid format"),
@@ -369,34 +316,18 @@ fn reclassification_retains_unverifiable_labels_and_falls_back_only_for_null_row
         if let Some(contents) = contents {
             fs::write(&path, contents).unwrap();
         }
-        let path = path.to_str().unwrap();
-        assert_eq!(
-            open_classification_file(path)
-                .1
-                .and_then(|file| read_classification_origin(file, path, source, id)),
-            Err(reason)
-        );
-        conn.execute("INSERT INTO sessions (session_id, source, file_path, session_type) VALUES (?1, ?2, ?3, 'automated')", rusqlite::params![id, source, path]).unwrap();
-        conn.execute(
-            "INSERT INTO messages (session_id, role, text) VALUES (?1, 'user', 'human question')",
-            [id],
-        )
-        .unwrap();
+        assert_eq!(origin(&path, source, id), Err(reason));
+        conn.run("INSERT INTO sessions (session_id, source, file_path, session_type) VALUES (?1, ?2, ?3, 'automated')", rusqlite::params![id, source, path.to_str().unwrap()]);
+        conn.seed_message(id, "user", "human question");
     }
-    conn.execute("INSERT INTO sessions (session_id, source, file_path) VALUES ('null', 'claude', '/missing-source.jsonl')", []).unwrap();
-    conn.execute("INSERT INTO messages (session_id, role, text) VALUES ('null', 'user', '<command-message>run</command-message>')", []).unwrap();
-    conn.execute(
-        "INSERT INTO messages (session_id, role, text) VALUES ('null', 'user', 'human question')",
-        [],
-    )
-    .unwrap();
+    conn.batch("INSERT INTO sessions (session_id, source, file_path) VALUES ('null', 'claude', '/missing-source.jsonl')");
+    for turn in ["<command-message>run</command-message>", "human question"] {
+        conn.seed_message("null", "user", turn);
+    }
     for expected_count in [1, 0] {
         let outcomes = reclassify_sessions(&mut conn, true, false).unwrap();
         assert_eq!(outcomes.len(), expected_count);
-        assert_eq!(
-            collect_strings(&conn, "SELECT DISTINCT session_type FROM sessions"),
-            ["automated"]
-        );
+        conn.assert_strings("SELECT DISTINCT session_type FROM sessions", &["automated"]);
     }
     let path = root.path().join("broken.jsonl");
     fs::write(
@@ -405,12 +336,9 @@ fn reclassification_retains_unverifiable_labels_and_falls_back_only_for_null_row
     )
     .unwrap();
     reclassify_sessions(&mut conn, true, false).unwrap();
-    let label: String = conn
-        .query_row(
-            "SELECT session_type FROM sessions WHERE session_id = 'broken'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let label: String = conn.scalar(
+        "SELECT session_type FROM sessions WHERE session_id = 'broken'",
+        [],
+    );
     assert_eq!(label, "interactive");
 }

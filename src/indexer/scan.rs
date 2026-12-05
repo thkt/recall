@@ -1,22 +1,22 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, DirEntry};
 use std::io;
+use std::iter;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tracing::{debug, warn};
 
 use super::IndexOptions;
 use crate::parser::{Source, is_compressed_log, is_session_log};
 
-pub(crate) struct SessionRoots {
-    pub claude: PathBuf,
-    pub codex: PathBuf,
-    pub archive: Option<PathBuf>,
-}
-
-impl SessionRoots {
-    pub(crate) fn resolve(home: &Path, get: impl Fn(&str) -> Option<OsString>) -> Self {
+impl IndexOptions {
+    pub(crate) fn resolve(
+        home: &Path,
+        force: bool,
+        get: impl Fn(&str) -> Option<OsString>,
+    ) -> Self {
         let claude = get("RECALL_CLAUDE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -33,14 +33,15 @@ impl SessionRoots {
                 .then(|| home.join(".codex/archived_sessions")),
         };
         Self {
-            claude,
-            codex: codex.unwrap_or_else(|| home.join(".codex/sessions")),
-            archive,
+            force,
+            claude_dir: claude,
+            codex_dir: codex.unwrap_or_else(|| home.join(".codex/sessions")),
+            codex_archived_dir: archive,
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct SkippedRoot {
     pub source: Source,
     pub preserved_sessions: usize,
@@ -68,25 +69,19 @@ impl SkippedRoot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SkippedReason {
+    #[serde(rename = "missing_root")]
     AllRootsMissing,
+    #[serde(rename = "missing_root")]
     SomeRootsMissing,
     IncompleteEnumeration,
 }
 
-impl SkippedReason {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            SkippedReason::AllRootsMissing | SkippedReason::SomeRootsMissing => "missing_root",
-            SkippedReason::IncompleteEnumeration => "incomplete_enumeration",
-        }
-    }
-}
-
 pub(super) enum RootScan {
     ReadExcept(Vec<PathBuf>),
-    Missing,
+    Missing(Vec<PathBuf>),
     Incomplete,
 }
 
@@ -97,21 +92,22 @@ pub(super) enum LogPresence {
     Unverified,
 }
 
+pub(super) type LogInput = (Arc<Path>, Source);
+
 pub(super) struct ScanCoverage {
-    pub(super) inputs: Vec<(PathBuf, Source)>,
-    seen: HashSet<PathBuf>,
-    roots: HashMap<Source, RootScan>,
+    pub(super) inputs: Vec<LogInput>,
+    pub(super) seen: HashSet<Arc<Path>>,
+    roots: BTreeMap<Source, RootScan>,
+}
+
+pub(super) fn shadowed(path: &Path, seen: &HashSet<Arc<Path>>) -> bool {
+    is_compressed_log(path) && seen.contains(path.with_extension("").as_path())
 }
 
 impl ScanCoverage {
-    pub(super) fn new(
-        mut inputs: Vec<(PathBuf, Source)>,
-        roots: HashMap<Source, RootScan>,
-    ) -> Self {
+    pub(super) fn new(mut inputs: Vec<LogInput>, roots: BTreeMap<Source, RootScan>) -> Self {
         let seen: HashSet<_> = inputs.iter().map(|(path, _)| path.clone()).collect();
-        inputs.retain(|(path, _)| {
-            !is_compressed_log(path) || !seen.contains(&path.with_extension(""))
-        });
+        inputs.retain(|(path, _)| !shadowed(path, &seen));
         Self {
             inputs,
             seen,
@@ -120,13 +116,15 @@ impl ScanCoverage {
     }
 
     pub(super) fn skipped_roots(&self, unverified: &HashMap<Source, usize>) -> Vec<SkippedRoot> {
-        [Source::Claude, Source::Codex]
-            .into_iter()
-            .filter_map(|source| {
+        self.roots
+            .iter()
+            .filter_map(|(&source, scan)| {
                 let preserved_sessions = unverified.get(&source).copied().unwrap_or(0);
-                let reason = match self.roots.get(&source)? {
+                let reason = match scan {
                     RootScan::Incomplete => SkippedReason::IncompleteEnumeration,
-                    RootScan::Missing if preserved_sessions > 0 => SkippedReason::AllRootsMissing,
+                    RootScan::Missing(_) if preserved_sessions > 0 => {
+                        SkippedReason::AllRootsMissing
+                    }
                     RootScan::ReadExcept(paths) if preserved_sessions > 0 && !paths.is_empty() => {
                         SkippedReason::SomeRootsMissing
                     }
@@ -141,11 +139,11 @@ impl ScanCoverage {
             .collect()
     }
 
-    pub(super) fn presence(&self, source: Option<Source>, path: &Path) -> LogPresence {
+    pub(super) fn presence(&self, source: Source, path: &Path) -> LogPresence {
         if self.seen.contains(path) {
             return LogPresence::Seen;
         }
-        match source.and_then(|s| self.roots.get(&s)) {
+        match self.roots.get(&source) {
             Some(RootScan::ReadExcept(missing))
                 if !missing.iter().any(|root| path.starts_with(root)) =>
             {
@@ -158,26 +156,28 @@ impl ScanCoverage {
 
 pub(super) fn collect_sources(opts: &IndexOptions) -> ScanCoverage {
     let mut sources = Vec::new();
-    let claude = scan_roots(Source::Claude, [opts.claude_dir], &mut sources);
-    let codex = scan_roots(
-        Source::Codex,
-        [opts.codex_dir].into_iter().chain(opts.codex_archived_dir),
-        &mut sources,
-    );
-    ScanCoverage::new(
-        sources,
-        HashMap::from([(Source::Claude, claude), (Source::Codex, codex)]),
-    )
+    let roots = [
+        (Source::Claude, &opts.claude_dir, None),
+        (
+            Source::Codex,
+            &opts.codex_dir,
+            opts.codex_archived_dir.as_deref(),
+        ),
+    ]
+    .map(|(source, live, archive)| {
+        let roots = iter::once(live.as_path()).chain(archive);
+        (source, scan_roots(source, roots, &mut sources))
+    });
+    ScanCoverage::new(sources, roots.into())
 }
 
 fn scan_roots<'a>(
     source: Source,
     roots: impl IntoIterator<Item = &'a Path>,
-    logs: &mut Vec<(PathBuf, Source)>,
+    logs: &mut Vec<LogInput>,
 ) -> RootScan {
-    let mut missing = Vec::new();
-    let mut any_present = false;
-    let mut all_read = true;
+    use RootScan::{Incomplete, Missing, ReadExcept};
+    let mut state = Missing(Vec::new());
     for root in roots {
         if !root.is_absolute() {
             warn!(
@@ -185,13 +185,16 @@ fn scan_roots<'a>(
                 "session root is not an absolute path; not reading it and keeping every {source} session",
                 source = source.as_str(),
             );
-            all_read = false;
+            state = Incomplete;
             continue;
         }
         match fs::metadata(root) {
             Ok(meta) if meta.is_dir() => {
-                any_present = true;
-                all_read &= collect_jsonl_files(root, logs, source, 0);
+                let complete = collect_jsonl_files(root, logs, source, 0, &|dir| fs::read_dir(dir));
+                state = match (complete, state) {
+                    (true, Missing(paths) | ReadExcept(paths)) => ReadExcept(paths),
+                    _ => Incomplete,
+                };
             }
             Err(e)
                 if !matches!(
@@ -200,27 +203,26 @@ fn scan_roots<'a>(
                 ) =>
             {
                 warn!(path = %root.display(), error = %e, "cannot inspect root");
-                all_read = false;
+                state = Incomplete;
             }
-            _ => missing.push(root.to_path_buf()),
+            _ => {
+                if let Missing(paths) | ReadExcept(paths) = &mut state {
+                    paths.push(root.to_path_buf());
+                }
+            }
         }
     }
-    if !all_read {
-        RootScan::Incomplete
-    } else if any_present {
-        RootScan::ReadExcept(missing)
-    } else {
-        RootScan::Missing
-    }
+    state
 }
 
 const MAX_DIR_DEPTH: usize = 10;
 
-fn collect_jsonl_files(
+pub(super) fn collect_jsonl_files<I: Iterator<Item = io::Result<DirEntry>>>(
     dir: &Path,
-    out: &mut Vec<(PathBuf, Source)>,
+    out: &mut Vec<LogInput>,
     source: Source,
     depth: usize,
+    read_dir: &impl Fn(&Path) -> io::Result<I>,
 ) -> bool {
     if depth >= MAX_DIR_DEPTH {
         warn!(
@@ -230,23 +232,13 @@ fn collect_jsonl_files(
         );
         return false;
     }
-    let entries = match fs::read_dir(dir) {
+    let entries = match read_dir(dir) {
         Ok(e) => e,
         Err(e) => {
             warn!(path = %dir.display(), error = %e, "cannot read dir");
             return false;
         }
     };
-    collect_from_entries(entries, dir, out, source, depth)
-}
-
-pub(super) fn collect_from_entries(
-    entries: impl Iterator<Item = io::Result<DirEntry>>,
-    dir: &Path,
-    out: &mut Vec<(PathBuf, Source)>,
-    source: Source,
-    depth: usize,
-) -> bool {
     let mut fully_read = true;
     for entry in entries {
         let (entry, ft) = match entry.and_then(|e| e.file_type().map(|ft| (e, ft))) {
@@ -263,9 +255,9 @@ pub(super) fn collect_from_entries(
         }
         let path = entry.path();
         if ft.is_dir() {
-            fully_read &= collect_jsonl_files(&path, out, source, depth + 1);
+            fully_read &= collect_jsonl_files(&path, out, source, depth + 1, read_dir);
         } else if is_session_log(&path, source) {
-            out.push((path, source));
+            out.push((path.into(), source));
         }
     }
     fully_read

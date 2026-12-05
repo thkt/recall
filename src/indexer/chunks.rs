@@ -1,20 +1,20 @@
 use std::collections::HashMap;
-use std::result::Result as StdResult;
 
 use anyhow::Result;
+use itertools::Itertools as _;
 use rusqlite::{Connection, Row, Transaction, TransactionBehavior};
 use tracing::{debug, info};
 
 use super::ReuseStats;
 use super::chunk_state::{self, chunks_pending};
-use super::chunker;
+use super::chunker::{ChunkFormat, visit_chunks};
 use crate::batch::split_batch;
-use crate::db::ChunkRemoval;
+use crate::db::{ChunkRemoval, json_ids, read_tuples};
 use crate::index_observer::Observer;
 use crate::parser::{Message, Role};
 use std::time::Instant;
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct ChunkStats {
     pub chunks_created: usize,
     pub message_batches: usize,
@@ -47,8 +47,6 @@ pub(super) const READ_CHUNK_BATCH: &str = "SELECT r.session_id, m.rowid, m.role,
      WHERE r.session_id >= ?1 AND r.session_id <= ?2
      ORDER BY r.session_id, r.message_rowid";
 
-type PendingChunkSession = (String, Option<i64>, i64);
-
 #[cfg(test)]
 pub(crate) fn index_chunks(conn: &mut Connection) -> Result<ChunkStats> {
     index_chunks_observed(conn, &Observer::default())
@@ -58,19 +56,41 @@ pub(super) fn index_chunks_observed(
     conn: &mut Connection,
     observer: &Observer,
 ) -> Result<ChunkStats> {
-    let stage = observer.stage("chunking");
-    observer.count("sessions_chunked_committed", 0);
-    observer.count("chunks_created_committed", 0);
+    let mut stage = observer.stage("chunking");
+    observer.set_counts([
+        ("sessions_chunked_committed", 0),
+        ("chunks_created_committed", 0),
+    ]);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let sessions = stage_pending_sessions(&tx)?;
-    let total = sessions.len();
-    observer.count("sessions_chunk_pending", total);
-    observer.count("sessions_chunk_remaining", total);
-    if sessions.is_empty() {
-        observer.count("sessions_chunked_empty", 0);
+    if !tx
+        .prepare(concat!("SELECT 1 FROM sessions WHERE ", chunks_pending!()))?
+        .exists([])?
+    {
+        observer.set_counts([
+            ("sessions_chunk_pending", 0),
+            ("sessions_chunk_remaining", 0),
+            ("sessions_chunked_empty", 0),
+        ]);
         stage.finish("no pending sessions");
         return Ok(ChunkStats::default());
     }
+    tx.execute_batch(CREATE_CHUNK_MESSAGE_ROWS)?;
+    tx.execute(STAGE_CHUNK_MESSAGES, [])?;
+    let sessions: Vec<(String, Option<i64>, i64)> = read_tuples(
+        &tx,
+        concat!(
+            "SELECT s.session_id, s.timestamp, COALESCE(SUM(r.text_bytes), 0)
+             FROM sessions s LEFT JOIN chunk_message_rows r ON r.session_id = s.session_id
+             WHERE ",
+            chunks_pending!(),
+            " GROUP BY s.session_id ORDER BY s.session_id"
+        ),
+    )?;
+    let total = sessions.len();
+    observer.set_counts([
+        ("sessions_chunk_pending", total),
+        ("sessions_chunk_remaining", total),
+    ]);
     let mut empty = 0;
     info!(count = total, "Chunking sessions");
 
@@ -78,19 +98,23 @@ pub(super) fn index_chunks_observed(
     let mut remaining = sessions.as_slice();
     while !remaining.is_empty() {
         let (batch, rest) = split_batch(remaining, CHUNK_BATCH_SESSIONS, |session| session.2);
-        let mut messages = read_chunk_batch(&tx, batch, &mut stats)?;
+        let mut stmt = tx.prepare_cached(READ_CHUNK_BATCH)?;
+        let rows = stmt.query_map([&batch[0].0, &batch[batch.len() - 1].0], |row| {
+            let session: String = row.get(0)?;
+            let message = read_chunk_message(row, 1, &session)?;
+            stats.messages_read += 1;
+            Ok(message.map(|m| (session, m)))
+        })?;
+        let mut messages = rows.process_results(|rows| rows.flatten().into_group_map())?;
         stats.message_batches += 1;
         let completed_before_batch = total - remaining.len();
         for (offset, (session_id, timestamp, _)) in batch.iter().enumerate() {
             let body = messages.remove(session_id).unwrap_or_default();
-            let chunks = chunker::chunk_messages(&body);
-            if chunks.is_empty() {
-                empty += 1;
-            }
-            for chunk in &chunks {
-                insert_chunk(&tx, session_id, *timestamp, chunk)?;
-            }
-            stats.chunks_created += chunks.len();
+            let created = visit_chunks(&body, ChunkFormat::Fragmented, |text, lo, hi| {
+                insert_chunk(&tx, session_id, *timestamp, text, lo, hi)
+            })?;
+            stats.chunks_created += created;
+            empty += usize::from(created == 0);
             chunk_state::record_chunked(&tx, session_id)?;
             stage.progress(completed_before_batch + offset + 1, total);
         }
@@ -98,10 +122,12 @@ pub(super) fn index_chunks_observed(
     }
     tx.execute_batch("DROP TABLE chunk_message_rows;")?;
     tx.commit()?;
-    observer.count("sessions_chunk_remaining", 0);
-    observer.count("sessions_chunked_committed", total);
-    observer.count("sessions_chunked_empty", empty);
-    observer.count("chunks_created_committed", stats.chunks_created);
+    observer.set_counts([
+        ("sessions_chunk_remaining", 0),
+        ("sessions_chunked_committed", total),
+        ("sessions_chunked_empty", empty),
+        ("chunks_created_committed", stats.chunks_created),
+    ]);
     stage.finish("committed");
     debug!(
         sessions = total,
@@ -113,77 +139,34 @@ pub(super) fn index_chunks_observed(
     Ok(stats)
 }
 
-fn stage_pending_sessions(tx: &Transaction) -> Result<Vec<PendingChunkSession>> {
-    if !tx
-        .prepare(concat!("SELECT 1 FROM sessions WHERE ", chunks_pending!()))?
-        .exists([])?
-    {
-        return Ok(Vec::new());
-    }
-    tx.execute_batch(CREATE_CHUNK_MESSAGE_ROWS)?;
-    tx.execute(STAGE_CHUNK_MESSAGES, [])?;
-    let mut stmt = tx.prepare(concat!(
-        "SELECT s.session_id, s.timestamp, COALESCE(SUM(r.text_bytes), 0)
-             FROM sessions s LEFT JOIN chunk_message_rows r ON r.session_id = s.session_id
-             WHERE ",
-        chunks_pending!(),
-        " GROUP BY s.session_id ORDER BY s.session_id"
-    ))?;
-    let rows = stmt.query_map([], |r| r.try_into())?;
-    Ok(rows.collect::<StdResult<_, _>>()?)
-}
-
 pub(super) fn read_chunk_message(
     row: &Row<'_>,
     start: usize,
-    unknown_role: impl FnOnce(&str),
+    session_id: &str,
 ) -> rusqlite::Result<Option<(i64, Message)>> {
     let rowid = row.get(start)?;
     let role_str: String = row.get(start + 1)?;
     let text = row.get(start + 2)?;
     let Some(role) = Role::from_db(&role_str) else {
-        unknown_role(&role_str);
+        debug!(role = %role_str, session_id, "unknown role");
         return Ok(None);
     };
     Ok(Some((rowid, Message { role, text })))
-}
-
-fn read_chunk_batch(
-    tx: &Transaction,
-    batch: &[PendingChunkSession],
-    stats: &mut ChunkStats,
-) -> Result<HashMap<String, Vec<(i64, Message)>>> {
-    let mut messages: HashMap<String, Vec<(i64, Message)>> = HashMap::new();
-    let mut stmt = tx.prepare_cached(READ_CHUNK_BATCH)?;
-    let mut rows = stmt.query(rusqlite::params![batch[0].0, batch[batch.len() - 1].0])?;
-    while let Some(row) = rows.next()? {
-        let session_id: String = row.get(0)?;
-        let message = read_chunk_message(row, 1, |role| debug!(%role, session_id, "unknown role"))?;
-        stats.messages_read += 1;
-        if let Some(message) = message {
-            messages.entry(session_id).or_default().push(message);
-        }
-    }
-    Ok(messages)
 }
 
 fn insert_chunk(
     tx: &Transaction,
     session_id: &str,
     timestamp: Option<i64>,
-    chunk: &chunker::QAChunk,
+    text: &str,
+    lo: i64,
+    hi: i64,
 ) -> Result<()> {
     tx.prepare_cached(
         "INSERT INTO qa_chunks (session_id, content, timestamp, src_rowid_lo, src_rowid_hi)
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?
-    .execute(rusqlite::params![
-        session_id,
-        chunk.content,
-        timestamp,
-        chunk.src_rowid_lo,
-        chunk.src_rowid_hi
-    ])?;
+    .execute(rusqlite::params![session_id, text, timestamp, lo, hi])?;
     Ok(())
 }
 
@@ -193,41 +176,50 @@ pub(super) fn reconcile_chunks(
     messages: &[(i64, Message)],
     timestamp: Option<i64>,
     known_unembedded: bool,
-) -> Result<ReuseStats> {
+    stats: &mut ReuseStats,
+) -> Result<()> {
     let start = Instant::now();
-    let mut stored = HashMap::<String, Vec<(i64, bool)>>::new();
+    let mut copies = HashMap::<String, [Vec<i64>; 2]>::new();
     {
         let mut stmt = tx.prepare_cached(
-            "SELECT content, id, vec_rowid_lo IS NOT NULL FROM qa_chunks WHERE session_id = ? ORDER BY id DESC",
+            "SELECT content, id, NOT ?2 AND vec_rowid_lo IS NOT NULL
+             FROM qa_chunks WHERE session_id = ?1 ORDER BY id DESC",
         )?;
-        let mut rows = stmt.query([session_id])?;
-        while let Some(row) = rows.next()? {
-            let embedded = !known_unembedded && row.get(2)?;
-            stored
-                .entry(row.get(0)?)
-                .or_default()
-                .push((row.get(1)?, embedded));
+        let params = rusqlite::params![session_id, known_unembedded];
+        for row in stmt.query_map(params, |r| r.try_into())? {
+            let (text, id, has_vector): (_, _, bool) = row?;
+            copies.entry(text).or_default()[usize::from(has_vector)].push(id);
         }
     }
-    for copies in stored.values_mut() {
-        copies.sort_by_key(|&(_, embedded)| embedded);
-    }
-    let mut stats = ReuseStats::default();
-    for chunk in chunker::chunk_messages(messages) {
-        if let Some((id, embedded)) = stored.get_mut(&chunk.content).and_then(Vec::pop) {
+    visit_chunks(messages, ChunkFormat::Fragmented, |text, lo, hi| {
+        let reused = copies.get_mut(text).and_then(|[plain, embedded]| {
+            embedded
+                .pop()
+                .map(|id| (id, true))
+                .or_else(|| plain.pop().map(|id| (id, false)))
+        });
+        if let Some((id, has_vector)) = reused {
             tx.prepare_cached("UPDATE qa_chunks SET timestamp = ?1, src_rowid_lo = ?2, src_rowid_hi = ?3 WHERE id = ?4")?.execute(
-                rusqlite::params![timestamp, chunk.src_rowid_lo, chunk.src_rowid_hi, id])?;
+                rusqlite::params![timestamp, lo, hi, id])?;
             stats.matched += 1;
-            stats.embedded += usize::from(embedded);
+            stats.embedded += usize::from(has_vector);
         } else {
-            insert_chunk(tx, session_id, timestamp, &chunk)?;
+            insert_chunk(tx, session_id, timestamp, text, lo, hi)?;
             stats.created += 1;
         }
+        Ok(())
+    })?;
+    let has_vectors = copies.values().any(|[_, embedded]| !embedded.is_empty());
+    let ids = json_ids(copies.into_values().flatten().flatten());
+    if ids != "[]" {
+        stats.removed += ChunkRemoval::Unmatched {
+            ids: &ids,
+            has_vectors,
+        }
+        .execute(tx)?;
     }
-    stats.removed =
-        ChunkRemoval::Unmatched(stored.into_values().flatten().collect()).execute(tx)?;
 
     chunk_state::record_chunked(tx, session_id)?;
-    stats.seconds = start.elapsed().as_secs_f64();
-    Ok(stats)
+    stats.seconds += start.elapsed().as_secs_f64();
+    Ok(())
 }

@@ -1,15 +1,17 @@
-//! Run with cargo run --example measure-index -- BINARY OUTPUT --model ID --conditions NOTES.
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
+use rusqlite::{Connection, OpenFlags};
+use serde::Serialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::env::current_dir;
-use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+#[path = "../../src/model/digest.rs"]
+mod digest;
+use digest::{hash_file, sha256_hex};
 mod process;
 mod stored;
 
@@ -48,21 +50,12 @@ struct Args {
     baseline: bool,
 }
 
-fn hex(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        write!(&mut output, "{b:02x}").unwrap();
-    }
-    output
-}
-
 fn turn(out: &mut File, number: u64, profile: Profile) -> Result<()> {
     let long =
         matches!(profile, Profile::Long) || matches!(profile, Profile::Mixed) && number % 2 == 1;
     for role in ["user", "assistant"] {
         let content = format!("Synthetic {role} turn {number}: indexing measurement only.")
             .repeat(if long { 64 } else { 1 });
-        // Match the original JSONL bytes, including spaces, for comparable parse workloads.
         writeln!(
             out,
             r#"{{"type": "{role}", "message": {{"role": "{role}", "content": "{content}"}}}}"#
@@ -71,7 +64,7 @@ fn turn(out: &mut File, number: u64, profile: Profile) -> Result<()> {
     Ok(())
 }
 
-fn record(path: &Path, value: &Value) -> Result<()> {
+fn record(path: &Path, value: &impl Serialize) -> Result<()> {
     let mut file = File::create(path)?;
     serde_json::to_writer_pretty(&mut file, value)?;
     writeln!(file)?;
@@ -82,37 +75,37 @@ impl Args {
     fn run(&self, name: &str, db: &Path) -> Result<Value> {
         let interrupt = name == "interrupted";
         let mut cmd = Command::new(&self.binary);
-        cmd.args([
-            if name == "rebuild-final" {
-                "rebuild"
-            } else {
-                "index"
-            },
-            "--json",
-        ])
-        .env("RECALL_DB", db)
-        .env("RECALL_CLAUDE_DIR", self.output.join("synthetic-claude"))
-        .env("RECALL_CODEX_DIR", self.output.join("absent-codex"))
-        .env("RECALL_CODEX_ARCHIVED_DIR", "")
-        .env_remove("RECALL_TOKEN_BUDGET")
-        .env_remove("RECALL_FORWARD_PAUSE_MS")
-        .env_remove("CLAUDE_CODE_SESSION_ID");
+        let action = if name == "rebuild-final" {
+            "rebuild"
+        } else {
+            "index"
+        };
+        cmd.args([action, "--json"])
+            .env("RECALL_DB", db)
+            .env("RECALL_CLAUDE_DIR", self.output.join("synthetic-claude"))
+            .env("RECALL_CODEX_DIR", self.output.join("absent-codex"))
+            .env("RECALL_CODEX_ARCHIVED_DIR", "")
+            .env_remove("RECALL_TOKEN_BUDGET")
+            .env_remove("RECALL_FORWARD_PAUSE_MS")
+            .env_remove("CLAUDE_CODE_SESSION_ID");
         let mut report = process::observe(&mut cmd, &self.output, name, interrupt)?;
         if report["exit_code"] == 0 {
-            let envelope: Value =
+            let mut envelope: Value =
                 serde_json::from_reader(File::open(self.output.join(format!("{name}.stdout")))?)?;
-            report["data"] = envelope.get("data").context("missing index data")?.clone();
-            report["degraded"] = json!(
-                envelope["degraded"]
-                    .as_bool()
-                    .context("missing degraded flag")?
-            );
-            let conn = stored::open(db)?;
+            let data = envelope
+                .get_mut("data")
+                .context("missing index data")?
+                .take();
+            report["degraded"] = envelope["degraded"]
+                .as_bool()
+                .context("missing degraded flag")?
+                .into();
+            let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             report["stored"] = stored::snapshot(&conn)?;
             if matches!(name, "initial" | "rebuild-final" | "resume")
                 && (self.verify_bounded_pending || self.all_body_baseline)
             {
-                let counts = &envelope["data"]["observations"]["counts"];
+                let counts = &data["observations"]["counts"];
                 let count = |key: &str| {
                     counts[key]
                         .as_u64()
@@ -158,6 +151,7 @@ impl Args {
                     );
                 }
             }
+            report["data"] = data;
         }
         record(&self.output.join(format!("{name}.json")), &report)?;
         ensure!(
@@ -204,25 +198,22 @@ fn benchmark(mut args: Args) -> Result<()> {
             }
         }
     }
-    let hash = Sha256::digest(fs::read(&args.binary)?);
+    let hash = hash_file(&args.binary)?;
     let uname = |flag: &str| -> Result<String> {
         let result = Command::new("uname").arg(flag).output()?;
         ensure!(result.status.success(), "uname {flag} failed");
         Ok(String::from_utf8(result.stdout)?.trim().to_owned())
     };
-    // Fingerprint every source compiled into this measurement tool.
-    let mut script = Sha256::new();
-    for bytes in [
-        include_bytes!("main.rs").as_slice(),
-        include_bytes!("stored.rs"),
-        include_bytes!("process.rs"),
-    ] {
-        script.update(bytes);
-    }
+    let script = concat!(
+        include_str!("main.rs"),
+        include_str!("stored.rs"),
+        include_str!("process.rs"),
+        include_str!("../../src/model/digest.rs"),
+    );
     record(
         &args.output.join("conditions.json"),
         &json!({
-        "binary_sha256":hex(&hash),"script_sha256":hex(&script.finalize()),
+        "binary_sha256":hash,"script_sha256":sha256_hex(script),
         "platform":uname("-srm")?,"machine":uname("-m")?,"model":args.model,"conditions":args.conditions,
         "sessions":args.sessions,"data":"synthetic Q&A pairs; one pair appended to the first file",
         "long_session_turns":args.long_session_turns,"body_profile":args.body_profile.to_possible_value().unwrap().get_name(),
@@ -293,7 +284,7 @@ fn benchmark(mut args: Args) -> Result<()> {
         );
         results.extend([interrupted, resumed]);
     }
-    record(&args.output.join("comparison.json"), &json!(results))
+    record(&args.output.join("comparison.json"), &results)
 }
 
 #[cfg(test)]

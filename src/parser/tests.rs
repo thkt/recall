@@ -1,38 +1,29 @@
+use crate::test_support::{files, parse_checked_session, turns};
 use std::fs;
 
 use serde_json::json;
 
 use super::*;
 
-pub(super) fn write_test_jsonl(lines: &[impl AsRef<str>]) -> tempfile::NamedTempFile {
-    use std::io::Write;
-    let mut tmp = tempfile::NamedTempFile::new().unwrap();
-    for line in lines {
-        writeln!(tmp, "{}", line.as_ref()).unwrap();
-    }
-    tmp.flush().unwrap();
-    tmp
+pub(super) fn parse_at(path: &Path, source: Source, contents: impl AsRef<[u8]>) -> ParseResult {
+    files::write(path, contents);
+    parse_checked_session(path, source)
 }
 
-pub(super) fn turns(parsed: &ParseResult) -> Vec<(Role, &str)> {
-    parsed
-        .messages
+pub(super) fn parse_lines(source: Source, lines: &[impl AsRef<str>]) -> ParseResult {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let text: String = lines
         .iter()
-        .map(|m| (m.role, m.text.as_str()))
-        .collect()
+        .flat_map(|line| [line.as_ref(), "\n"])
+        .collect();
+    parse_at(tmp.path(), source, text)
 }
 
-pub(super) fn parse_checked_session(path: &Path, source: Source) -> ParseResult {
-    let parsed = parse_session_including_empty(path, source)
-        .unwrap()
-        .unwrap();
-    let classification = parse_classification(File::open(path).unwrap(), path, source)
-        .unwrap()
-        .unwrap();
-    assert_eq!(classification.session_id, parsed.metadata.session_id);
-    assert_eq!(classification.origin, parsed.origin);
-    assert_eq!(classification.diagnostics, parsed.diagnostics);
-    parsed
+fn turn(source: Source, role: &str, content: &Value) -> Value {
+    match source {
+        Source::Claude => json!({"type":role,"message":{"content":content}}),
+        Source::Codex => json!({"type":"response_item","payload":{"role":role,"content":content}}),
+    }
 }
 
 pub(super) const DATED_ROLLOUT: &str =
@@ -73,13 +64,8 @@ fn sessions_with_or_without_turns_keep_the_first_project_and_resolved_slug() {
             };
             body.push_str(&format!("{header}\n"));
         }
-        let turn = match source {
-            Source::Claude => r#"{"type":"user","message":{"content":"q"}}"#,
-            Source::Codex => r#"{"type":"response_item","payload":{"role":"user","content":"q"}}"#,
-        };
-        for tail in ["", turn] {
-            fs::write(&path, format!("{body}{tail}")).unwrap();
-            let parsed = parse_checked_session(&path, source);
+        for tail in ["", &turn(source, "user", &json!("q")).to_string()] {
+            let parsed = parse_at(&path, source, format!("{body}{tail}"));
             assert_eq!(parsed.messages.len(), usize::from(!tail.is_empty()));
             assert_eq!(parsed.metadata.session_id, id);
             assert_eq!(parsed.metadata.slug, slug);
@@ -87,18 +73,6 @@ fn sessions_with_or_without_turns_keep_the_first_project_and_resolved_slug() {
             assert_eq!(parsed.metadata.project, " \t ");
         }
     }
-}
-
-fn session_time_of_a_log_whose_only_entry_carries(timestamp: &Value) -> Option<i64> {
-    let line = json!({
-        "type": "user",
-        "timestamp": timestamp,
-        "message": {"role": "user", "content": "q"},
-    });
-    let log = write_test_jsonl(&[line.to_string()]);
-    parse_checked_session(log.path(), Source::Claude)
-        .metadata
-        .timestamp
 }
 
 #[test]
@@ -122,21 +96,13 @@ fn both_log_formats_keep_text_blocks_in_order_and_only_claude_collects_tool_path
     let remaining = "hello <system-reminder><command-name>no closing tag";
     let body = "beforeafter\n<local-command-stdout>output</local-command-stdout>\n";
     for (source, files) in [(Source::Claude, &["b", "a", "c"][..]), (Source::Codex, &[])] {
-        let entry = |role, content: &Value| {
-            match source {
-                Source::Claude => json!({"type":role,"message":{"content":content}}),
-                Source::Codex => {
-                    json!({"type":"response_item","payload":{"role":role,"content":content}})
-                }
-            }
-            .to_string()
-        };
-        let log = write_test_jsonl(&[
-            entry("user", &content),
-            entry("assistant", &tools),
-            entry("assistant", &json!(crossed)),
-        ]);
-        let parsed = parse_checked_session(log.path(), source);
+        let entries = [
+            ("user", &content),
+            ("assistant", &tools),
+            ("assistant", &json!(crossed)),
+        ]
+        .map(|(role, text)| turn(source, role, text).to_string());
+        let parsed = parse_lines(source, &entries);
         assert_eq!(
             turns(&parsed),
             [(Role::User, body), (Role::Assistant, remaining)]
@@ -146,24 +112,17 @@ fn both_log_formats_keep_text_blocks_in_order_and_only_claude_collects_tool_path
 }
 
 #[test]
-fn iso_timestamps_set_the_session_time_in_utc_milliseconds() {
-    for (timestamp, expected) in [
-        ("2026-03-01T00:00:00Z", 1_772_323_200_000),
+fn session_time_accepts_only_supported_utc_timestamps_in_both_formats() {
+    let valid = [
+        ("2026-03-01T00:00:00Z", 1_772_323_200_000_i64),
         ("2026-03-01T12:30:45.123Z", 1_772_368_245_123),
         ("2026-03-01T12:30:45.5Z", 1_772_368_245_500),
         ("2026-03-01T12:30:45.12Z", 1_772_368_245_120),
-    ] {
-        assert_eq!(
-            session_time_of_a_log_whose_only_entry_carries(&json!(timestamp)),
-            Some(expected),
-            "{timestamp}"
-        );
-    }
-}
-
-#[test]
-fn invalid_timestamps_leave_the_session_without_a_time() {
-    for timestamp in [
+        ("2026-03-01T12:30:45.12399Z", 1_772_368_245_123),
+        ("2026-+3-01X00:00:00.Z", 1_772_323_200_000),
+    ]
+    .map(|(input, millis)| (json!(input), Some(millis)));
+    let invalid = [
         json!("2026-03-01T12:00:00+09:00"),
         json!("2026-03-01T12:00:00+0900"),
         json!("2026-03-01T12:00:00-05:00"),
@@ -179,12 +138,23 @@ fn invalid_timestamps_leave_the_session_without_a_time() {
         json!("2026-03-01T12:60:00Z"),
         json!("2026-03-01T12:00:60Z"),
         json!("1900-02-29T00:00:00Z"),
-    ] {
-        assert_eq!(
-            session_time_of_a_log_whose_only_entry_carries(&timestamp),
-            None,
-            "{timestamp}"
-        );
+    ];
+    for (timestamp, expected) in valid.into_iter().chain(invalid.map(|ts| (ts, None))) {
+        for (source, mut entry) in [
+            (
+                Source::Claude,
+                json!({"type":"user", "message":{"role":"user","content":"q"}}),
+            ),
+            (Source::Codex, turn(Source::Codex, "user", &json!("q"))),
+            (Source::Codex, json!({"type":"event_msg"})),
+        ] {
+            entry["timestamp"] = timestamp.clone();
+            let session = parse_lines(source, &[entry.to_string()]);
+            assert_eq!(
+                session.metadata.timestamp, expected,
+                "{source}: {timestamp}"
+            );
+        }
     }
 }
 
@@ -202,6 +172,10 @@ fn every_source_round_trips_through_its_stored_name() {
     use clap::ValueEnum;
     for &variant in Source::value_variants() {
         assert_eq!(Source::from_db(variant.as_str()), Some(variant));
+        assert_eq!(
+            variant.to_possible_value().unwrap().get_name(),
+            variant.as_str()
+        );
     }
     assert_eq!(Source::from_db("gemini"), None);
     assert_eq!(Source::from_db(""), None);
@@ -254,18 +228,8 @@ fn a_bad_line_counts_once_and_leaves_prior_evidence_intact_for_both_readers() {
                 } else {
                     [prefix.as_bytes(), b"\n", tail].concat()
                 };
-                fs::write(&path, bytes).unwrap();
-                let parsed = parse_checked_session(&path, source);
-                let d = parsed.diagnostics;
-                assert_eq!(
-                    [
-                        d.invalid_json_lines,
-                        d.invalid_utf8_lines,
-                        d.incomplete_tail_lines
-                    ],
-                    errors,
-                    "{source} {tail:?}"
-                );
+                let parsed = parse_at(&path, source, bytes);
+                assert_eq!(parsed.diagnostics, errors.into(), "{source} {tail:?}");
                 assert_eq!(parsed.origin.has_records, !prefix.is_empty() || conflict);
                 assert_eq!(
                     parsed.origin.identity_conflict, conflict,
@@ -278,5 +242,12 @@ fn a_bad_line_counts_once_and_leaves_prior_evidence_intact_for_both_readers() {
                 );
             }
         }
+        fs::write(&path, first).unwrap();
+        let opened = File::open(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let classified = parse_log(&path, source, Some(opened)).unwrap().unwrap();
+        assert_eq!(classified.metadata.session_id, "sample");
+        assert!(classified.origin.automated() && classified.diagnostics.is_empty());
+        assert!(parse_log(&path, source, None).is_err());
     }
 }
