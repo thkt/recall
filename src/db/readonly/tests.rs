@@ -98,6 +98,8 @@ fn read_only_opens_follow_the_live_wal_or_checkpoint_in_the_named_directory() {
         "file is not a database"
     );
     assert_read_only_sessions(&db, OpenTier::Immutable, &["s1"]);
+    let doubled_root = PathBuf::from(format!("/{}", db.display()));
+    assert_read_only_sessions(&doubled_root, OpenTier::Immutable, &["s1"]);
     assert!(fs::read(&db).unwrap() == before);
 }
 

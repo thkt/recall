@@ -1,62 +1,58 @@
-private def sqlNotIn [DecidableEq α] (key : Option α) : List (Option α) → Option Bool
-  | [] => some true
-  | id :: rest => match key, id with
-    | none, _ => none
-    | some k, some i => if i = k then some false else sqlNotIn key rest
-    | some _, none => if sqlNotIn key rest = some false then some false else none
+private def keyMatches [DecidableEq α] (key parent : Option α) : Bool :=
+  match key, parent with
+  | some k, some p => decide (k = p)
+  | _, _ => false
 
-theorem orphan_counted_iff [DecidableEq α] (owner : α) (sessions : List (Option α)) :
-    sqlNotIn (some owner) sessions = some true ↔
-      none ∉ sessions ∧ some owner ∉ sessions := by
-  induction sessions with
-  | nil => simp [sqlNotIn]
+private def orphan [DecidableEq α] (key : Option α) (parents : List (Option α)) : Bool :=
+  !parents.any (keyMatches key)
+
+theorem null_key_is_orphan [DecidableEq α] (parents : List (Option α)) :
+    orphan none parents = true := by
+  simp [orphan, keyMatches]
+
+theorem keyed_orphan_iff_missing [DecidableEq α] (key : α) (parents : List (Option α)) :
+    orphan (some key) parents = true ↔ some key ∉ parents := by
+  induction parents with
+  | nil => simp [orphan]
   | cons head rest ih =>
     cases head with
-    | none => simp [sqlNotIn]
+    | none => simpa [orphan, keyMatches] using ih
     | some id =>
-      by_cases h : id = owner
-      · subst id; simp [sqlNotIn]
-      · simp [sqlNotIn, h, ih, Ne.symm h]
+      by_cases h : key = id
+      · subst id; simp [orphan, keyMatches]
+      · simpa [orphan, keyMatches, h] using ih
 
-private def vectorNotIn (key : Option Int) (ids : List Int) :=
-  sqlNotIn key (ids.map some)
+theorem null_parent_hides_no_orphan [DecidableEq α] (key : Option α) (parents : List (Option α)) :
+    orphan key (none :: parents) = orphan key parents := by
+  cases key <;> simp [orphan, keyMatches]
 
-theorem null_vector_removed_iff_no_chunks (ids : List Int) :
-    vectorNotIn none ids = some true ↔ ids = [] := by
-  cases ids <;> simp [vectorNotIn, sqlNotIn]
+private def repair {β : Type} [DecidableEq α] (parents : List (Option α))
+    (rows : List (Option α × β)) :=
+  rows.filter (fun row => !orphan row.1 parents)
 
-theorem keyed_vector_removed_iff_missing (key : Int) (ids : List Int) :
-    vectorNotIn (some key) ids = some true ↔ key ∉ ids := by
-  simpa [vectorNotIn] using orphan_counted_iff key (ids.map some)
+theorem repair_idempotent {β : Type} [DecidableEq α] (parents : List (Option α))
+    (rows : List (Option α × β)) :
+    repair parents (repair parents rows) = repair parents rows := by
+  simp [repair, List.filter_filter]
 
-private def repairVectors {α : Type} (ids : List Int) (rows : List (Option Int × α)) :=
-  rows.filter (fun row => vectorNotIn row.1 ids != some true)
-
-theorem repair_idempotent {α : Type} (ids : List Int) (rows : List (Option Int × α)) :
-    repairVectors ids (repairVectors ids rows) = repairVectors ids rows := by
-  simp [repairVectors, List.filter_filter]
-
-theorem repaired_row_accounting {α : Type} (ids : List Int) (rows : List (Option Int × α)) :
-    (repairVectors ids rows).length +
-      (rows.filter (fun row => vectorNotIn row.1 ids == some true)).length = rows.length := by
-  simpa [repairVectors, bne, ← beq_iff_eq, List.countP_eq_length_filter, Nat.add_comm] using
-    (List.length_eq_countP_add_countP (l := rows) (fun row => vectorNotIn row.1 ids == some true)).symm
+theorem repaired_row_accounting {β : Type} [DecidableEq α] (parents : List (Option α))
+    (rows : List (Option α × β)) :
+    (repair parents rows).length + (rows.filter (fun row => orphan row.1 parents)).length =
+      rows.length := by
+  simpa [repair, List.countP_eq_length_filter, Nat.add_comm] using
+    (List.length_eq_countP_add_countP (l := rows) (fun row => orphan row.1 parents)).symm
 
 namespace DoctorReport
 
-def health (checks : List (Option String)) : Bool :=
-  !checks.isEmpty && (checks.filterMap id).isEmpty
+def health (checks others : List (Option String)) : Bool :=
+  !checks.isEmpty && (checks.filterMap id ++ others.filterMap id).isEmpty
 
-def notes (checks repairs : List (Option String)) : List String :=
+def notes (checks others : List (Option String)) : List String :=
   if checks.isEmpty then ["no index: run `recall index`"]
-  else checks.filterMap id ++ repairs.filterMap id
+  else checks.filterMap id ++ others.filterMap id
 
-theorem healthy_with_degraded_output_iff (checks repairs : List (Option String)) :
-    (health checks = true ∧ (notes checks repairs).isEmpty = false) ↔
-    (checks ≠ [] ∧ checks.filterMap id = [] ∧ repairs.filterMap id ≠ []) := by
-  cases checks with
-  | nil => simp [health]
-  | cons head rest =>
-    cases head <;> simp [health, notes, List.filterMap] <;> grind
+theorem healthy_iff_no_notes (checks others : List (Option String)) :
+    health checks others = true ↔ (notes checks others).isEmpty = true := by
+  cases checks <;> simp [health, notes]
 
 end DoctorReport

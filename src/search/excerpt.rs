@@ -28,13 +28,7 @@ pub(super) fn fetch_chunks(
     }
     let mut ranged = conn.prepare(
         "SELECT MAX(c.content), c.id FROM qa_chunks c \
-        WHERE c.session_id = ?1 AND c.src_rowid_lo IS NOT NULL \
-          AND ?2 BETWEEN c.src_rowid_lo AND c.src_rowid_hi HAVING COUNT(*) = 1",
-    )?;
-    let mut legacy = conn.prepare(
-        "SELECT MAX(c.content), NULL FROM qa_chunks c \
-        WHERE c.session_id = ?1 AND c.src_rowid_lo IS NULL \
-          AND instr(c.content, (SELECT text FROM messages WHERE rowid = ?2)) > 0 \
+        WHERE c.session_id = ?1 AND ?2 BETWEEN c.src_rowid_lo AND c.src_rowid_hi \
         HAVING COUNT(*) = 1",
     )?;
     let mut snippet = conn.prepare(
@@ -47,11 +41,9 @@ pub(super) fn fetch_chunks(
             let session_id = &session.session_id;
             let text = hits.sessions.get(session_id).and_then(|hit| {
                 let best = params![session_id, hit.best_row];
-                lookup(&mut ranged, best, session_id)
-                    .or_else(|| lookup(&mut legacy, best, session_id))
-                    .or_else(|| {
-                        lookup(&mut snippet, params![fts_query?, hit.first_row], session_id)
-                    })
+                lookup(&mut ranged, best, session_id).or_else(|| {
+                    lookup(&mut snippet, params![fts_query?, hit.first_row], session_id)
+                })
             });
             let (excerpt, chunk_id) = text
                 .or_else(|| lookup(&mut vector, [nearest?], session_id))

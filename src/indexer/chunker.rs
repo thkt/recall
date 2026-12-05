@@ -7,7 +7,7 @@ const MAX_QA_BYTES: usize = 16_000;
 const FRAGMENT_BYTES: usize = 4_096;
 
 #[derive(Clone, Copy)]
-pub(super) enum ChunkFormat {
+enum ChunkFormat {
     Original,
     Fragmented,
 }
@@ -42,14 +42,23 @@ impl ChunkFormat {
 
 pub(super) fn visit_chunks(
     messages: &[(i64, Message)],
-    format: ChunkFormat,
     mut emit: impl FnMut(&str, i64, i64) -> anyhow::Result<()>,
 ) -> anyhow::Result<usize> {
     let mut count = 0;
-    let fragment_limit = match format {
-        ChunkFormat::Original => usize::MAX,
-        ChunkFormat::Fragmented => FRAGMENT_BYTES,
-    };
+    visit_qa_bodies(messages, |body, lo, hi| {
+        for fragment in ChunkFormat::Fragmented.pieces(body, FRAGMENT_BYTES) {
+            emit(fragment, lo, hi)?;
+            count += 1;
+        }
+        Ok(())
+    })?;
+    Ok(count)
+}
+
+fn visit_qa_bodies(
+    messages: &[(i64, Message)],
+    mut emit: impl FnMut(&str, i64, i64) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     for turn in messages.chunk_by(|_, next| next.1.role == Role::Assistant) {
         let (lo, question) = &turn[0];
         if question.role != Role::User || question.text.is_empty() {
@@ -76,15 +85,11 @@ pub(super) fn visit_chunks(
             let limit = MAX_QA_BYTES - prefix.len() - usize::from(!prefix.is_empty());
             for part in ChunkFormat::Original.pieces(text, limit) {
                 let prefixed = (!prefix.is_empty()).then(|| format!("{prefix}\n{part}"));
-                let body = prefixed.as_deref().unwrap_or(part);
-                for fragment in format.pieces(body, fragment_limit) {
-                    emit(fragment, *lo, hi)?;
-                    count += 1;
-                }
+                emit(prefixed.as_deref().unwrap_or(part), *lo, hi)?;
             }
         }
     }
-    Ok(count)
+    Ok(())
 }
 
 #[cfg(test)]

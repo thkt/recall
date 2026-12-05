@@ -49,7 +49,8 @@ fn db_checks(conn: &Connection) -> Vec<DoctorCheck> {
             "orphan_chunks",
             FIX_ORPHAN_CHUNKS,
             count(
-                "FROM qa_chunks WHERE session_id NOT IN (SELECT session_id FROM sessions)",
+                "FROM qa_chunks c WHERE NOT EXISTS
+                 (SELECT 1 FROM sessions s WHERE s.session_id = c.session_id)",
                 "chunk(s) reference a missing session",
             ),
         ),
@@ -96,7 +97,7 @@ pub(crate) fn run_doctor(
 ) -> Result<CommandOutput> {
     if !path.exists() {
         report_missing_index(path);
-        return render_doctor_report(verbose, path, &[], None, None);
+        return render_doctor_report(verbose, path, &[], None, None, None);
     }
 
     let mut orphan_repair = None;
@@ -158,14 +159,14 @@ pub(crate) fn run_doctor(
         });
     checks.push(("model", model_check));
 
-    let output = render_doctor_report(
+    render_doctor_report(
         verbose,
         path,
         &checks,
         orphan_repair.as_ref(),
         model_recovery.as_ref(),
-    )?;
-    Ok(output.with_degraded_note(stale_note))
+        stale_note,
+    )
 }
 
 #[cfg(test)]

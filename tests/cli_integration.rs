@@ -393,7 +393,8 @@ fn read_commands_preserve_data_and_distinguish_stale_snapshots_from_foreign_inde
             assert_read(recall(path).args(args), output, &notes, "", None);
         }
         if !foreign {
-            let doctor = doctor_report::healthy_report(false);
+            let mut doctor = doctor_report::healthy_report(false);
+            doctor["data"]["healthy"] = json!(!stale);
             let text = doctor_report::report_text(&doctor);
             assert_read(
                 recall(path).args(["doctor"]),
@@ -960,11 +961,7 @@ fn index_reports_parse_loss_on_json_and_human_surfaces_until_source_repair() {
     );
     assert_warnings(&first_text, &notes);
     assert!(!first_text.contains("secret-"));
-    assert_in_order(
-        &first_text,
-        "\nindex: legacy_backfill: committed",
-        &notes[0],
-    );
+    assert_in_order(&first_text, "\nindex: chunking: committed", &notes[0]);
     assert_in_order(&first_text, &notes[1], "\nCreated 1 chunks\n");
 
     for (command, counts) in [
@@ -1070,45 +1067,28 @@ fn assert_in_order(stderr: &str, first: &str, second: &str) {
 }
 
 #[test]
-fn index_logs_session_counts_for_chunk_creation_and_legacy_backfills() {
+fn index_logs_session_counts_for_chunk_creation() {
     let dir = TempDir::new().unwrap();
-    let assistant = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"editing"},{"type":"tool_use","name":"Edit","input":{"file_path":"/proj/a.rs"}}]}}"#;
-    let claude = write_sessions(
-        dir.path(),
-        &[("s1", &format!("{SESSION_LINE}\n{assistant}"))],
-    );
+    let claude = write_sessions(dir.path(), S1);
     fs::copy(claude.join("s1.jsonl"), claude.join("s2.jsonl")).unwrap();
-    let index_logs = || {
-        let stderr = successful_stderr(
-            recall(dir.path())
-                .arg("index")
-                .env("RUST_LOG", "recall::indexer=debug")
-                .env("NO_COLOR", "1"),
-        );
-        stderr
-            .lines()
-            .filter_map(|line| {
-                line.find("DEBUG recall::indexer")
-                    .map(|start| &line[start..])
-            })
-            .filter(|event| event.contains("Chunking complete") || event.contains("legacy"))
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
-    let mut events = index_logs();
-    fixture_sql(
-        dir.path(),
-        "UPDATE sessions SET files_scanned = NULL;
-         DELETE FROM session_files;
-         UPDATE qa_chunks SET src_rowid_lo = NULL, src_rowid_hi = NULL;",
+    let stderr = successful_stderr(
+        recall(dir.path())
+            .arg("index")
+            .env("RUST_LOG", "recall::indexer=debug")
+            .env("NO_COLOR", "1"),
     );
-    events.extend(index_logs());
+    let events: Vec<_> = stderr
+        .lines()
+        .filter_map(|line| {
+            line.find("DEBUG recall::indexer")
+                .map(|start| &line[start..])
+        })
+        .filter(|event| event.contains("Chunking complete"))
+        .collect();
     assert_eq!(
         events,
         [
-            "DEBUG recall::indexer::chunks: Chunking complete sessions=2 batches=1 scans=1 messages=4",
-            "DEBUG recall::indexer: linked legacy chunks to rowid ranges sessions=2",
-            "DEBUG recall::indexer: recorded scanned files for legacy sessions sessions=2",
+            "DEBUG recall::indexer::chunks: Chunking complete sessions=2 batches=1 scans=1 messages=2"
         ]
     );
 }

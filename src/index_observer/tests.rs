@@ -4,7 +4,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::thread;
 
 use super::*;
-use crate::db::{open_db, open_db_readonly};
+use crate::db::open_db_readonly;
 use crate::model::{DegradedReason, EmbedderLoad};
 use crate::test_support::{
     SessionLogs, failing_model, mock_loader, printed_json_without_stage_timings,
@@ -82,13 +82,11 @@ enum Run {
     Unchanged,
     Appended,
     Unavailable,
-    FailedBackfill,
 }
 
 impl Run {
     fn expected(self) -> Vec<String> {
         let start = "started (not yet complete)";
-        let unfinished = "unfinished; only earlier commit notifications confirm saves";
         let one = "processed=1/1 unprocessed=0 committed=0";
         let mut trace = Vec::new();
         let mut stage = |name, events: &[&str]| {
@@ -118,12 +116,6 @@ impl Run {
         } else {
             stage("chunking", &[start, "no pending sessions"]);
         }
-        if self == Self::FailedBackfill {
-            stage("legacy_backfill", &[start, unfinished]);
-            stage("total", &[unfinished]);
-            return trace;
-        }
-        stage("legacy_backfill", &[start, "committed"]);
         stage("pending_extraction", &[start, extracted]);
         stage("embedding counts", &["<counts>"]);
         if matches!(self, Self::First | Self::Appended) {
@@ -240,13 +232,4 @@ fn index_announces_its_work_in_order_and_each_commit_is_visible_to_another_reade
             );
         }
     }
-
-    let conn = open_db(&logs.db_path()).unwrap();
-    conn.batch("UPDATE sessions SET files_scanned=NULL; UPDATE qa_chunks SET src_rowid_lo=NULL, src_rowid_hi=NULL;");
-    run(Run::Unchanged, 2, mock_loader()).unwrap();
-    let unlinked: i64 = conn.scalar("SELECT (SELECT count(*) FROM sessions WHERE files_scanned IS NULL) + (SELECT count(*) FROM qa_chunks WHERE src_rowid_lo IS NULL)", []);
-    assert_eq!(unlinked, 0, "both legacy backfills must complete");
-    conn.batch("UPDATE sessions SET files_scanned=NULL; CREATE TRIGGER fail_backfill BEFORE UPDATE OF files_scanned ON sessions BEGIN SELECT RAISE(ABORT, 'injected backfill failure'); END;");
-    let err = run(Run::FailedBackfill, 2, mock_loader()).unwrap_err();
-    assert!(err.to_string().contains("injected backfill failure"));
 }

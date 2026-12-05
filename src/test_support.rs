@@ -130,13 +130,6 @@ impl SessionLogs {
     }
 }
 
-pub(crate) const LOG_THAT_EDITS_A_FILE: &str = concat!(
-    r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"edit it"}}"#,
-    "\n",
-    r#"{"type":"assistant","cwd":"/proj","message":{"role":"assistant","content":[{"type":"text","text":"editing"},{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"/proj/edited.rs","old_string":"x","new_string":"y"}}]}}"#,
-    "\n",
-);
-
 pub(crate) fn capture_warnings<T>(run: impl FnOnce() -> T) -> (T, String) {
     let log = tempfile::NamedTempFile::new().unwrap();
     let subscriber = tracing_subscriber::fmt()
@@ -334,6 +327,14 @@ pub(crate) const QUANTIZATION_CASES: [([f32; 4], [i8; 4]); 5] = [
     ([0.43, -0.43, 1.0, -1.0], [127, -127, 127, -127]),
 ];
 
+pub(crate) fn read_column<T: FromSql, C: FromIterator<T>>(
+    conn: &Connection,
+    sql: &str,
+    params: impl Params,
+) -> rusqlite::Result<C> {
+    db::read_rows(conn, sql, params, |row| row.get(0))
+}
+
 pub(crate) trait TestSql: Borrow<Connection> {
     #[track_caller]
     fn query_plan(&self, sql: &str, params: impl Params) -> Vec<String> {
@@ -343,7 +344,7 @@ pub(crate) trait TestSql: Borrow<Connection> {
     }
 
     fn strings(&self, sql: &str) -> Vec<String> {
-        db::read_column(self.borrow(), sql, []).unwrap_or_else(|e| panic!("{sql}: {e}"))
+        read_column(self.borrow(), sql, []).unwrap_or_else(|e| panic!("{sql}: {e}"))
     }
 
     #[track_caller]

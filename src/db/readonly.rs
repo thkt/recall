@@ -78,7 +78,8 @@ fn immutable_uri(path: &Path) -> String {
         .remove(b'~')
         .remove(b'/');
     let encoded = percent_encode(path.as_os_str().as_encoded_bytes(), PATH);
-    format!("file:{encoded}?immutable=1")
+    let empty_authority = if path.is_absolute() { "//" } else { "" };
+    format!("file:{empty_authority}{encoded}?immutable=1")
 }
 
 fn wal_path(path: &Path) -> PathBuf {

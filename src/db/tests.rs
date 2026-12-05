@@ -44,7 +44,11 @@ fn a_missing_path_becomes_an_empty_then_current_index_and_reopen_removes_obsolet
     );
     let indexes =
         "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name";
-    let expected = ["idx_qa_chunks_session", "idx_sessions_timestamp"];
+    let expected = [
+        "idx_qa_chunks_pending",
+        "idx_qa_chunks_session",
+        "idx_sessions_timestamp",
+    ];
     assert_eq!(conn.strings(indexes), expected);
     assert_eq!(schema_state(&conn).unwrap(), SchemaState::Current);
     assert!(
@@ -136,6 +140,10 @@ fn old_indexes_recover_message_owners_and_keep_their_rows_and_chunks_on_reopen()
         conn.assert_strings(
             "SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
             &["qa_chunks_insert_generation"],
+        );
+        conn.assert_strings(
+            "SELECT sql FROM sqlite_master WHERE name = 'idx_qa_chunks_pending'",
+            &["CREATE INDEX idx_qa_chunks_pending ON qa_chunks(id) WHERE vec_rowid_lo IS NULL"],
         );
         let conn = reopen_migrated_index(conn, tmp.path());
         conn.assert_strings(
@@ -394,9 +402,11 @@ fn upgrading_int8_ranges_keeps_contiguous_and_orphan_vectors_and_requeues_gapped
     assert_eq!(kept.len(), 7);
     check_nearest(&conn);
     conn.batch(
-        "ALTER TABLE qa_chunks DROP COLUMN vec_rowid_lo;
+        "DROP INDEX idx_qa_chunks_pending;
+         ALTER TABLE qa_chunks DROP COLUMN vec_rowid_lo;
          ALTER TABLE qa_chunks DROP COLUMN vec_rowid_hi;",
     );
+    conn.drop_message_ranges();
     conn.batch(
         "CREATE TEMP TABLE vec_chunks AS SELECT rowid,
              CASE WHEN rowid=91 THEN x'ff' ELSE chunk_id END AS chunk_id FROM main.vec_chunks;

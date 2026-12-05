@@ -17,6 +17,7 @@ pub(super) fn render_doctor_report(
     checks: &[DoctorCheck],
     orphan_repair: Option<&Result<usize>>,
     recovery: Option<&Result<(), RecallError>>,
+    stale_note: Option<Note>,
 ) -> Result<CommandOutput> {
     let mut notes = Vec::new();
     let mut check_lines = String::new();
@@ -41,6 +42,26 @@ pub(super) fn render_doctor_report(
             "name": name, "ok": remedy.is_none(), "detail": detail, "remedy": remedy,
         }));
     }
+    let mut repair_lines = String::new();
+    match orphan_repair {
+        Some(Ok(n)) => writeln!(repair_lines, "Repaired orphan_embeddings: {n} row(s)")?,
+        Some(Err(e)) => {
+            writeln!(repair_lines, "Repair failed orphan_embeddings: {e}")?;
+            notes.push(Note::shown(format!(
+                "fix: orphan_embeddings: repair failed: {e}"
+            )));
+        }
+        None => {}
+    }
+    match recovery {
+        Some(Ok(())) => writeln!(repair_lines, "Recovered model")?,
+        Some(Err(e)) => {
+            writeln!(repair_lines, "Model recovery failed: {e}")?;
+            notes.push(Note::shown(format!("fix: model: recovery failed: {e}")));
+        }
+        None => {}
+    }
+    notes.extend(stale_note);
     let healthy = !checks.is_empty() && notes.is_empty();
     let mut buf = String::new();
     if checks.is_empty() {
@@ -51,24 +72,7 @@ pub(super) fn render_doctor_report(
             "Health: {}",
             if healthy { "healthy" } else { "degraded" }
         )?;
-        match orphan_repair {
-            Some(Ok(n)) => writeln!(buf, "Repaired orphan_embeddings: {n} row(s)")?,
-            Some(Err(e)) => {
-                writeln!(buf, "Repair failed orphan_embeddings: {e}")?;
-                notes.push(Note::shown(format!(
-                    "fix: orphan_embeddings: repair failed: {e}"
-                )));
-            }
-            None => {}
-        }
-        match recovery {
-            Some(Ok(())) => writeln!(buf, "Recovered model")?,
-            Some(Err(e)) => {
-                writeln!(buf, "Model recovery failed: {e}")?;
-                notes.push(Note::shown(format!("fix: model: recovery failed: {e}")));
-            }
-            None => {}
-        }
+        buf.push_str(&repair_lines);
         buf.push_str(&check_lines);
         if verbose {
             writeln!(buf, "DB: {}", path.display())?;

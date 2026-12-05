@@ -1,6 +1,7 @@
 use crate::test_support::QUANTIZATION_CASES;
 #[path = "../../tests/support/child.rs"]
 mod child;
+mod embedded_states;
 
 use crate::test_support::TestSql as _;
 use std::sync::Mutex;
@@ -10,6 +11,7 @@ use super::*;
 use crate::db::{open_db, read_tuples, setup_test_db};
 use crate::embedding::{EMBEDDING_DIMS, EmbedError};
 use crate::index_observer::{recording, recording_with, stable_lines};
+use crate::test_support::read_column;
 use crate::test_support::seed_text_vector;
 use rusqlite::types::Type;
 use std::{cell::RefCell, rc::Rc};
@@ -719,6 +721,40 @@ fn resaving_chunks_replaces_their_vectors_after_checking_every_recorded_range() 
         "{error}"
     );
     conn.assert_count("vec_chunks", 5);
+}
+
+#[test]
+fn pending_chunks_are_read_through_their_own_index_and_never_through_the_vector_table() {
+    let (_dir, conn) = setup_test_db();
+    for sql in [PENDING_COUNT, PENDING_IDENTITIES] {
+        let plan = conn.query_plan(sql, []);
+        assert!(
+            plan.iter()
+                .all(|step| step.contains("idx_qa_chunks_pending")),
+            "{sql}: {plan:?}"
+        );
+    }
+}
+
+#[test]
+fn vectors_that_do_not_receive_consecutive_rowids_roll_back_their_batch() {
+    let (_dir, mut conn) = pending_index(["two windows"]);
+    conn.batch(
+        "CREATE TEMP TABLE vec_chunks (embedding, chunk_id, sub_idx);
+         INSERT INTO vec_chunks (rowid, chunk_id) VALUES (9223372036854775807, 99);",
+    );
+    let pending = pending_snapshot(&conn).unwrap();
+    let chunks = load_page(&conn, &pending).unwrap();
+    let two_windows = [ChunkedEmbedding::try_new(vec![vec![0.0; EMBEDDING_DIMS]; 2]).unwrap()];
+    let error = save_embeddings(&mut conn, &chunks, &two_windows).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("embedding 1 of chunk 1 received rowid "),
+        "{error}"
+    );
+    conn.assert_count("temp.vec_chunks", 1);
+    conn.assert_count("qa_chunks WHERE vec_rowid_lo IS NOT NULL", 0);
 }
 
 #[test]

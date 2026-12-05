@@ -1,7 +1,7 @@
 use super::*;
-use crate::db::read_column;
 use crate::embedder::assert_resume;
 use crate::search::{SearchOptions, search};
+use crate::test_support::read_column;
 
 const DUPLICATE: &str = "duplicate\nsame answer";
 const TAIL: &str = "tail question\ntail answer";

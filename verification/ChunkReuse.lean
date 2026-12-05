@@ -44,25 +44,3 @@ theorem reused_vectors_for_demand (copies : List (Int × Bool)) (n : Nat) :
     simp_all
   rw [kept, dropped]
   simp
-
-namespace RangeBackfill
-
-def matchCount [DecidableEq α] (xs ys : List α) : Nat :=
-  ((xs.zip ys).filter (fun (x, y) => x == y)).length
-
-theorem can_update_iff_equal [DecidableEq α] (xs ys : List α) :
-    (xs.length = ys.length ∧ matchCount xs ys = ys.length) ↔ xs = ys := by
-  induction xs generalizing ys with
-  | nil => cases ys <;> simp [matchCount]
-  | cons x xs ih =>
-    cases ys with
-    | nil => simp
-    | cons y ys =>
-      by_cases h : x = y
-      · subst y; simpa [matchCount, Nat.one_add] using ih ys
-      · have bound : matchCount xs ys ≤ ys.length := by
-          exact Nat.le_trans (List.length_filter_le ..) (by simp [List.length_zip, Nat.min_le_right])
-        simp [matchCount, h] at bound ⊢
-        omega
-
-end RangeBackfill

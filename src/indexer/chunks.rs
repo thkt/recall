@@ -7,9 +7,9 @@ use tracing::{debug, info};
 
 use super::ReuseStats;
 use super::chunk_state::{self, chunks_pending};
-use super::chunker::{ChunkFormat, visit_chunks};
+use super::chunker::visit_chunks;
 use crate::batch::split_batch;
-use crate::db::{ChunkRemoval, json_ids, read_tuples};
+use crate::db::{ChunkRemoval, chunk_pending, json_ids, read_tuples};
 use crate::index_observer::Observer;
 use crate::parser::{Message, Role};
 use std::time::Instant;
@@ -110,7 +110,7 @@ pub(super) fn index_chunks_observed(
         let completed_before_batch = total - remaining.len();
         for (offset, (session_id, timestamp, _)) in batch.iter().enumerate() {
             let body = messages.remove(session_id).unwrap_or_default();
-            let created = visit_chunks(&body, ChunkFormat::Fragmented, |text, lo, hi| {
+            let created = visit_chunks(&body, |text, lo, hi| {
                 insert_chunk(&tx, session_id, *timestamp, text, lo, hi)
             })?;
             stats.chunks_created += created;
@@ -175,23 +175,22 @@ pub(super) fn reconcile_chunks(
     session_id: &str,
     messages: &[(i64, Message)],
     timestamp: Option<i64>,
-    known_unembedded: bool,
     stats: &mut ReuseStats,
 ) -> Result<()> {
     let start = Instant::now();
     let mut copies = HashMap::<String, [Vec<i64>; 2]>::new();
     {
-        let mut stmt = tx.prepare_cached(
-            "SELECT content, id, NOT ?2 AND vec_rowid_lo IS NOT NULL
-             FROM qa_chunks WHERE session_id = ?1 ORDER BY id DESC",
-        )?;
-        let params = rusqlite::params![session_id, known_unembedded];
-        for row in stmt.query_map(params, |r| r.try_into())? {
+        let mut stmt = tx.prepare_cached(concat!(
+            "SELECT content, id, NOT ",
+            chunk_pending!(),
+            " FROM qa_chunks WHERE session_id = ?1 ORDER BY id DESC"
+        ))?;
+        for row in stmt.query_map([session_id], |r| r.try_into())? {
             let (text, id, has_vector): (_, _, bool) = row?;
             copies.entry(text).or_default()[usize::from(has_vector)].push(id);
         }
     }
-    visit_chunks(messages, ChunkFormat::Fragmented, |text, lo, hi| {
+    visit_chunks(messages, |text, lo, hi| {
         let reused = copies.get_mut(text).and_then(|[plain, embedded]| {
             embedded
                 .pop()

@@ -95,9 +95,13 @@ fn read_commands_use_a_v0_14_index_without_migrating_it() {
     let path = dir.path().join("recall.db");
     let conn = db::open_v0_14_index(&path);
     conn.seed_session("s1");
-    let content = "synthetic legacy content";
+    let content = "synthetic stored content";
     conn.seed_chunk(1, content);
-    conn.seed_message("s1", "user", content);
+    let row = conn.seed_message("s1", "user", content);
+    conn.run(
+        "UPDATE qa_chunks SET src_rowid_lo = ?1, src_rowid_hi = ?1 WHERE id = 1",
+        [row],
+    );
     let vector = embedder::MockEmbedder::deterministic_vector(content);
     conn.insert_vector(1, Some(0), &vector);
     drop(conn);

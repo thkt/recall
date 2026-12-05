@@ -1,8 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::batch::split_batch;
 use crate::db::{
-    RECORD_VECTOR_RANGE, collect_present, delete_chunk_vectors, is_contiguous_range, read_column,
+    RECORD_VECTOR_RANGE, chunk_pending, collect_present, delete_chunk_vectors, is_contiguous_range,
+    read_rows, read_scalar,
 };
 use crate::embedding::{ChunkedEmbedding, Embed};
 use anyhow::{Result, ensure};
@@ -161,20 +162,18 @@ fn save_embeddings<'a>(
     )?;
     let mut record = tx.prepare_cached(RECORD_VECTOR_RANGE)?;
     for (chunked, id, _) in &current {
-        let windows = chunked.chunks();
-        let mut write = |sub_idx: usize, vector: &[f32]| {
-            insert.execute((quantize_int8(vector.iter().copied()), id, sub_idx as i64))
-        };
-        write(0, &windows[0])?;
-        let lo = tx.last_insert_rowid();
-        for (sub_idx, vector) in windows.iter().enumerate().skip(1) {
-            write(sub_idx, vector)?;
+        let (mut lo, mut hi) = (0, 0);
+        for (sub_idx, vector) in chunked.chunks().iter().enumerate() {
+            insert.execute((quantize_int8(vector.iter().copied()), id, sub_idx as i64))?;
+            hi = tx.last_insert_rowid();
+            if sub_idx == 0 {
+                lo = hi;
+            }
+            ensure!(
+                is_contiguous_range(lo, hi, sub_idx + 1),
+                "embedding {sub_idx} of chunk {id} received rowid {hi}, which does not follow the first rowid {lo}"
+            );
         }
-        let hi = tx.last_insert_rowid();
-        ensure!(
-            is_contiguous_range(lo, hi, windows.len()),
-            "embeddings of chunk {id} received rowids {lo}..={hi} that are not consecutive"
-        );
         record.execute(rusqlite::params![lo, hi, id])?;
     }
     drop(insert);
@@ -183,22 +182,20 @@ fn save_embeddings<'a>(
     Ok(current.len())
 }
 
+const PENDING_IDENTITIES: &str = concat!(
+    "SELECT id, generation, length(CAST(content AS BLOB)) FROM qa_chunks WHERE ",
+    chunk_pending!()
+);
+const PENDING_COUNT: &str = concat!("SELECT COUNT(*) FROM qa_chunks WHERE ", chunk_pending!());
+
 fn pending_snapshot(conn: &Connection) -> Result<Vec<PendingIdentity>> {
-    let tx = conn.unchecked_transaction()?;
-    let mut pending = Vec::new();
-    scan_pending(
-        &tx,
-        "SELECT id, generation, length(CAST(content AS BLOB)) FROM qa_chunks",
-        |id, row| {
-            pending.push(PendingIdentity {
-                id,
-                generation: row.get(1)?,
-                bytes: i64::from(row.get::<_, u32>(2)?),
-            });
-            Ok(())
-        },
-    )?;
-    tx.commit()?;
+    let mut pending: Vec<_> = read_rows(conn, PENDING_IDENTITIES, [], |row| {
+        Ok(PendingIdentity {
+            id: row.get(0)?,
+            generation: row.get(1)?,
+            bytes: i64::from(row.get::<_, u32>(2)?),
+        })
+    })?;
     pending.sort_unstable_by_key(|chunk| (chunk.bytes, chunk.id));
     Ok(pending)
 }
@@ -279,26 +276,8 @@ pub(crate) fn embed_pending_observed(
 }
 
 pub(crate) fn pending_count(conn: &Connection) -> Result<usize> {
-    scan_pending(conn, "SELECT id FROM qa_chunks", |_, _| Ok(()))
-}
-
-fn scan_pending(
-    conn: &Connection,
-    sql: &str,
-    mut visit: impl FnMut(i64, &rusqlite::Row) -> rusqlite::Result<()>,
-) -> Result<usize> {
-    let embedded: HashSet<i64> = read_column(conn, "SELECT chunk_id FROM vec_chunks", [])?;
-    let mut stmt = conn.prepare(sql)?;
-    let mut rows = stmt.query([])?;
-    let mut count = 0;
-    while let Some(row) = rows.next()? {
-        let id = row.get(0)?;
-        if !embedded.contains(&id) {
-            visit(id, row)?;
-            count += 1;
-        }
-    }
-    Ok(count)
+    let pending: i64 = read_scalar(conn, PENDING_COUNT, [])?;
+    Ok(usize::try_from(pending)?)
 }
 
 #[cfg(test)]

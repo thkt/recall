@@ -49,14 +49,6 @@ pub(crate) fn read_rows<T, C: FromIterator<T>>(
     conn.prepare(sql)?.query_map(params, decode)?.collect()
 }
 
-pub(crate) fn read_column<T: FromSql, C: FromIterator<T>>(
-    conn: &Connection,
-    sql: &str,
-    params: impl Params,
-) -> rusqlite::Result<C> {
-    read_rows(conn, sql, params, |row| row.get(0))
-}
-
 pub(crate) fn read_tuples<T>(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<T>>
 where
     for<'a> T: TryFrom<&'a Row<'a>, Error = rusqlite::Error>,
@@ -112,6 +104,13 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     create_schema(&mut conn)?;
     Ok(conn)
 }
+
+macro_rules! chunk_pending {
+    () => {
+        "vec_rowid_lo IS NULL"
+    };
+}
+pub(crate) use chunk_pending;
 
 const MESSAGES_VOCAB_SQL: &str =
     "CREATE VIRTUAL TABLE IF NOT EXISTS messages_vocab USING fts5vocab(messages, row);";
@@ -176,6 +175,10 @@ fn create_schema(conn: &mut Connection) -> Result<()> {
     conn.execute_batch(MESSAGES_VOCAB_SQL)?;
 
     migrate_rowid_ranges(conn)?;
+    conn.execute_batch(concat!(
+        "CREATE INDEX IF NOT EXISTS idx_qa_chunks_pending ON qa_chunks(id) WHERE ",
+        chunk_pending!()
+    ))?;
     migrate_vectors_to_int8_if_needed(conn)
 }
 
@@ -289,11 +292,11 @@ pub(crate) fn table_def(conn: &Connection, name: &str) -> Result<Option<String>>
 pub(crate) const EMPTY_MESSAGE_RANGE: (i64, i64) = (1, 0);
 
 fn migrate_rowid_ranges(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for (table, prefix, owner) in [
         ("sessions", "message_rowid", "session's messages"),
         ("qa_chunks", "vec_rowid", "chunk's embeddings"),
     ] {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let lo = format!("{prefix}_lo");
         if table_def(&tx, table)?.is_some_and(|sql| !sql.contains(&lo)) {
             info(&format!(
@@ -313,8 +316,8 @@ fn migrate_rowid_ranges(conn: &mut Connection) -> Result<()> {
                 record_vector_ranges(&tx)?;
             }
         }
-        tx.commit()?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -400,7 +403,7 @@ pub(crate) fn open_existing_db(path: &Path) -> Result<Connection> {
 }
 
 pub(crate) const ORPHAN_EMBEDDINGS: &str =
-    "FROM vec_chunks WHERE chunk_id NOT IN (SELECT id FROM qa_chunks)";
+    "FROM vec_chunks WHERE NOT EXISTS (SELECT 1 FROM qa_chunks WHERE id = chunk_id)";
 
 pub(crate) fn fix_orphan_embeddings(conn: &Connection) -> Result<usize> {
     Ok(conn.execute(&format!("DELETE {ORPHAN_EMBEDDINGS}"), [])?)

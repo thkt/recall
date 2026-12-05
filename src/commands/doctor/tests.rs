@@ -136,7 +136,7 @@ fn a_fix_preserves_valid_vectors_and_reports_each_repair_it_performs() {
 }
 
 #[test]
-fn repair_errors_preserve_check_health_vector_bytes_and_note_order() {
+fn a_failed_repair_reports_degraded_health_and_preserves_vector_bytes_and_note_order() {
     const READ_ONLY: &str = "attempt to write a readonly database";
     for read_only in [false, true] {
         let (_dir, path) = command_index(seed_healthy_index);
@@ -208,6 +208,7 @@ fn repair_errors_preserve_check_health_vector_bytes_and_note_order() {
                 }
                 let degraded = !notes.is_empty();
                 expected["degraded"] = json!(degraded);
+                expected["data"]["healthy"] = json!(!degraded);
                 expected["data"]["repaired"] =
                     json!({"orphan_embeddings": (!read_only).then_some(1)});
                 expected["data"]["model_recovered"] = json!(recover.then_some(false));
@@ -226,7 +227,7 @@ fn repair_errors_preserve_check_health_vector_bytes_and_note_order() {
 }
 
 #[test]
-fn null_owners_change_what_doctor_counts_and_repairs() {
+fn null_keys_neither_hide_orphans_nor_survive_the_embedding_repair() {
     let (_dir, path) = command_index(|_| {});
     let conn = db::open_existing_db(&path).unwrap();
     conn.seed_chunk(1, "stored");
@@ -234,30 +235,16 @@ fn null_owners_change_what_doctor_counts_and_repairs() {
         "INSERT INTO vec_chunks (embedding) VALUES (vec_int8(?1))",
         [vec![0u8; EMBEDDING_DIMS]],
     );
-    for (change, orphan_chunks, orphan_vectors) in [
-        ("", true, false),
-        (
-            "INSERT INTO sessions(session_id) VALUES (NULL)",
-            false,
-            false,
-        ),
-        ("DELETE FROM qa_chunks", false, true),
-    ] {
-        conn.batch(change);
-        let mut before = healthy_report(true);
-        expect_orphans(&mut before, orphan_chunks, orphan_vectors);
+    conn.batch("INSERT INTO sessions(session_id) VALUES (NULL)");
+    for (orphan_vectors, repaired) in [(true, 1), (false, 0)] {
+        let mut report = healthy_report(true);
+        expect_orphans(&mut report, true, orphan_vectors);
         assert_report(
             &FakeHost::healthy().diagnose(&path, false, no_recover),
-            &before,
+            &report,
         );
-        assert_eq!(
-            fix_orphan_embeddings(&conn).unwrap(),
-            usize::from(orphan_vectors)
-        );
-        conn.assert_count(
-            "vec_chunks WHERE chunk_id IS NULL",
-            i64::from(!orphan_vectors),
-        );
+        assert_eq!(fix_orphan_embeddings(&conn).unwrap(), repaired);
+        conn.assert_count("vec_chunks", 0);
     }
 }
 

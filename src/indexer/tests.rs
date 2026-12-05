@@ -18,8 +18,7 @@ use crate::embedding::EMBEDDING_DIMS;
 use crate::index_observer::{recording, stable_lines};
 use crate::test_support::counts::{FILE_OUTCOMES, completed_counts};
 use crate::test_support::{
-    LOG_THAT_EDITS_A_FILE, SessionLogs, append_log, rewrite_with_mtime, seed_text_vector,
-    stored_session_rows,
+    SessionLogs, append_log, rewrite_with_mtime, seed_text_vector, stored_session_rows,
 };
 use crate::test_support::{claude, diagnostic, files};
 use rusqlite::types::Type;
@@ -221,7 +220,7 @@ fn in_index_transaction<T>(conn: &mut Connection, run: impl FnOnce(&IndexContext
         tx: &tx,
         existing: &existing,
         force: false,
-        protected: None,
+        embed_capable: true,
     });
     tx.commit().unwrap();
     result
@@ -322,14 +321,15 @@ fn a_session_without_a_stored_size_preserves_embeddings_and_retries_until_model_
         mtime,
     );
     let duplicate = log.claude.join("copy/s.jsonl");
-    for deferred in [1, 1, 2] {
-        if deferred == 2 {
+    for deferred_files in [1, 1, 2] {
+        if deferred_files == 2 {
             fs::create_dir(duplicate.parent().unwrap()).unwrap();
             fs::copy(&log.file, &duplicate).unwrap();
         }
         let mut conn = log.open_index();
-        let stats = log.opts(false).scan_and_chunk(&mut conn, false).scan;
-        stats.assert_sessions(0, deferred, 1);
+        let pass = log.opts(false).scan_and_chunk(&mut conn, false);
+        pass.scan.assert_sessions(0, 1, 1);
+        assert_eq!(pass.counts["files_deferred"], deferred_files);
         assert_eq!(stored_session_rows(&conn, None), before);
     }
     fs::remove_file(duplicate).unwrap();
@@ -527,30 +527,29 @@ fn rebuild_with_every_root_missing_keeps_all_sessions_and_embeddings() {
 }
 
 #[test]
-fn only_stored_chunks_protect_their_owner_and_a_null_vector_id_stops_the_scan() {
-    let (_dir, conn) = setup_test_db();
-    conn.batch("INSERT INTO qa_chunks (id, session_id, content) VALUES (10, 'protected', ''), (20, 'pending', ''), (30, 'partial', '');");
+fn only_a_recorded_vector_range_protects_a_session_while_the_model_is_unavailable() {
+    let (_dir, mut conn) = setup_test_db();
+    conn.batch(
+        "INSERT INTO qa_chunks (id, session_id, content) VALUES
+             (10, 'embedded', ''), (20, 'pending', ''), (30, 'partial', ''), (31, 'partial', '');",
+    );
     let vector = vec![1.0; EMBEDDING_DIMS];
-    for (id, sub) in [(10, 0), (10, 1), (30, 2), (98, 0), (99, 0)] {
+    for (id, sub) in [(10, 0), (10, 1), (30, 0), (99, 0)] {
         conn.seed_chunk_vector(id, sub, &vector);
     }
-    conn.batch(
-        "UPDATE vec_chunks SET chunk_id = CAST(10 AS REAL) WHERE rowid =
-             (SELECT rowid FROM vec_chunks WHERE chunk_id = 98);",
-    );
-    assert_eq!(
-        embedded_session_ids(&conn).unwrap(),
-        HashSet::from(["protected".into(), "partial".into()])
-    );
-    conn.batch("UPDATE qa_chunks SET session_id = x'FF' WHERE id = 10");
-    conn.run(
-        "INSERT INTO vec_chunks (embedding, chunk_id, sub_idx) VALUES (vec_int8(?1), NULL, 0)",
-        [vec![0_u8; EMBEDDING_DIMS]],
-    );
-    assert_eq!(
-        embedded_session_ids(&conn).unwrap_err().to_string(),
-        "Invalid column type Null at index: 0, name: chunk_id"
-    );
+    let existing = HashMap::new();
+    for embed_capable in [false, true] {
+        let tx = conn.transaction().unwrap();
+        let ctx = IndexContext {
+            tx: &tx,
+            existing: &existing,
+            force: false,
+            embed_capable,
+        };
+        let preserved =
+            ["embedded", "pending", "partial", "absent"].map(|id| ctx.preserves(id).unwrap());
+        assert_eq!(preserved, [!embed_capable, false, !embed_capable, false]);
+    }
 }
 
 #[test]
@@ -724,110 +723,18 @@ fn relative_and_empty_roots_preserve_their_stored_sessions() {
     }
 }
 
-fn seed_legacy_chunk(conn: &Connection, id: i64, content: &str) {
-    conn.seed_chunk(id, content);
-    seed_text_vector(conn, id, content);
-}
-
 #[test]
-fn legacy_ranges_are_backfilled_only_when_every_stored_chunk_matches_in_order() {
-    let long = "界".repeat(3_000);
-    for (first, stored, matches) in [
-        ("first", vec!["first", "q\na\nb"], true),
-        (&long, vec![long.as_str()], true),
-        (&long, vec![long.as_str(), "q\na\nb"], true),
-        ("first", vec!["first"], false),
-        ("first", vec!["first", "q\na\nb", "extra"], false),
-        ("first", vec!["first", "q\na"], false),
-        ("first", vec!["q\na\nb", "first"], false),
-    ] {
-        let (_dir, mut conn) = setup_test_db();
-        conn.seed_session("s1");
-        conn.run(
-            "INSERT INTO messages(rowid, session_id, role, text) VALUES
-            (10, 's1', 'user', ?1), (20, 's1', 'system', 'unrecognized role'),
-            (30, 's1', 'user', 'q'), (40, 's1', 'assistant', 'a'),
-            (45, 'other', 'user', 'interleaved'), (50, 's1', 'assistant', 'b')",
-            [first],
-        );
-        if matches && stored.len() == 1 {
-            conn.batch("DELETE FROM messages WHERE rowid <> 10");
-        }
-        for (id, content) in (1..).zip(&stored) {
-            seed_legacy_chunk(&conn, id, content);
-        }
-        let vectors = conn.strings(VECTOR_IDENTITIES);
-        let count = backfill_rowid_ranges(&mut conn).unwrap();
-        assert_eq!(count, usize::from(matches), "{stored:?}");
-        let ranges = conn
-            .strings("SELECT json_array(src_rowid_lo, src_rowid_hi) FROM qa_chunks ORDER BY id");
-        let expected = if matches {
-            ["[10,10]", "[30,50]"][..stored.len()].to_vec()
-        } else {
-            vec!["[null,null]"; stored.len()]
-        };
-        assert_eq!(ranges, expected, "{stored:?}");
-        assert_eq!(conn.strings(VECTOR_IDENTITIES), vectors);
-    }
-}
-
-#[test]
-fn invalid_legacy_columns_abort_without_marking_sessions_or_backfilling_ranges() {
-    for (column, corrupt) in [
-        (
-            "text",
-            "INSERT INTO messages(session_id, role, text) VALUES ('s1', 'other', x'ff')",
-        ),
-        ("timestamp", "UPDATE sessions SET timestamp = x'ff'"),
-        ("content", "UPDATE qa_chunks SET content = x'ff'"),
-        (
-            "content",
-            "INSERT INTO sessions(session_id, source, file_path) VALUES ('s2', 'claude', '/second');
-             INSERT INTO messages(session_id, role, text) VALUES ('s2', 'user', 'next'), ('s2', 'user', 'expected');
-             INSERT INTO qa_chunks(session_id, content) VALUES ('s2', 'next'), ('s2', 'wrong'), ('s2', x'ff');
-             CREATE TRIGGER early_update BEFORE UPDATE OF src_rowid_lo ON qa_chunks WHEN OLD.session_id='s2'
-             BEGIN SELECT RAISE(ABORT, 'updated before decoding every stored chunk'); END;",
-        ),
-        (
-            "content",
-            "UPDATE qa_chunks SET content=x'ff';
-             INSERT INTO messages(session_id,role,text) VALUES ('s1','user','another question');
-             INSERT INTO qa_chunks(session_id,content) VALUES ('s1', CAST(x'ff' AS TEXT));",
-        ),
-        ("file_path", "UPDATE sessions SET file_path = x'ff'"),
-    ] {
-        let (_dir, mut conn) = setup_test_db();
-        conn.seed_session("s1");
-        conn.seed_message("s1", "user", "question");
-        let rejected = |error: Option<anyhow::Error>| {
-            matches!(
-                error.as_ref().and_then(anyhow::Error::downcast_ref),
-                Some(rusqlite::Error::InvalidColumnType(_, name, Type::Blob)) if name == column
-            )
-        };
-        if column == "text" {
-            conn.batch(corrupt);
-            assert!(
-                rejected(index_chunks(&mut conn).err()),
-                "unknown role with unreadable text"
-            );
-            conn.assert_count("qa_chunks", 0);
-        }
-        seed_legacy_chunk(&conn, 1, "question");
-        if column != "text" {
-            conn.batch(corrupt);
-        }
-        let result = if column == "file_path" {
-            backfill_session_files(&mut conn, |_| panic!("invalid row reached input lookup"), |_, _| {
-                panic!("invalid pending row was visited")
-            })
-        } else {
-            backfill_rowid_ranges(&mut conn)
-        };
-        assert!(rejected(result.err()), "{column}");
-        conn.assert_count("qa_chunks WHERE src_rowid_lo IS NOT NULL OR src_rowid_hi IS NOT NULL", 0);
-        conn.assert_count("sessions WHERE files_scanned IS NOT NULL", 0);
-    }
+fn unreadable_message_text_aborts_chunking_even_under_an_unknown_role() {
+    let (_dir, mut conn) = setup_test_db();
+    conn.seed_session("s1");
+    conn.seed_message("s1", "user", "question");
+    conn.batch("INSERT INTO messages(session_id, role, text) VALUES ('s1', 'other', x'ff')");
+    let error = index_chunks(&mut conn).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(rusqlite::Error::InvalidColumnType(_, name, Type::Blob)) if name == "text"
+    ));
+    conn.assert_count("qa_chunks", 0);
 }
 
 #[test]
@@ -860,107 +767,6 @@ fn indexing_keeps_valid_edit_and_write_paths_separate_from_message_and_chunk_tex
     );
     conn.assert_strings(MESSAGE_TEXT, &["please edit", "doing the edits"]);
     conn.assert_strings(CHUNK_CONTENT, &["please edit\ndoing the edits"]);
-}
-
-#[test]
-fn legacy_file_backfill_retries_only_unseen_or_unreadable_known_sources() {
-    let (_db, mut conn) = setup_test_db();
-    let tmp = TempDir::new().unwrap();
-    let path = |name: &str| tmp.path().join(name);
-    let rows = [
-        ("unseen", "claude", "unseen.jsonl"),
-        ("unreadable", "claude", "unreadable.jsonl"),
-        ("unknown", "other", "unknown.jsonl"),
-        ("empty", "claude", "empty.jsonl"),
-        ("nameless", "codex", ".jsonl.zst"),
-    ];
-    for (id, source, name) in rows {
-        conn.run(
-            "INSERT INTO sessions (session_id, source, file_path) VALUES (?1, ?2, ?3)",
-            rusqlite::params![id, source, path(name).to_str().unwrap()],
-        );
-    }
-    fs::write(path("unseen.jsonl"), LOG_THAT_EDITS_A_FILE).unwrap();
-    fs::write(path("empty.jsonl"), "").unwrap();
-    fs::write(path(".jsonl.zst"), LOG_THAT_EDITS_A_FILE).unwrap();
-    let mut inputs = HashSet::from([
-        path("unreadable.jsonl"),
-        path("empty.jsonl"),
-        path(".jsonl.zst"),
-    ]);
-    let pending = "SELECT session_id FROM sessions WHERE files_scanned IS NULL ORDER BY session_id";
-    let files = "SELECT session_id || ' ' || path FROM session_files ORDER BY session_id";
-    let run = |conn: &mut Connection, inputs: &HashSet<PathBuf>, pending| {
-        let mut visited = 0;
-        let is_input = |path: &Path| {
-            assert_ne!(pending, 0, "completed sessions need no input lookup");
-            inputs.contains(path)
-        };
-        let marked = backfill_session_files(conn, is_input, |done, total| {
-            assert_eq!((done, total), (visited, pending));
-            visited += 1;
-        })
-        .unwrap();
-        assert_eq!(visited, pending);
-        marked
-    };
-    assert_eq!(run(&mut conn, &inputs, 5), 3);
-    assert_eq!(conn.strings(pending), ["unreadable", "unseen"]);
-    assert!(conn.strings(files).is_empty());
-    assert_eq!(
-        load_parse_diagnostics(&conn).unwrap(),
-        [diagnostic(
-            path("unreadable.jsonl"),
-            Source::Claude,
-            [0; 3],
-            true
-        )]
-    );
-
-    for (_, _, name) in rows {
-        fs::write(path(name), LOG_THAT_EDITS_A_FILE).unwrap();
-        inputs.insert(path(name));
-    }
-    for expected_marked in [2, 0] {
-        assert_eq!(run(&mut conn, &inputs, expected_marked), expected_marked);
-        assert!(conn.strings(pending).is_empty());
-        assert!(load_parse_diagnostics(&conn).unwrap().is_empty());
-        assert_eq!(
-            conn.strings(files),
-            ["unreadable /proj/edited.rs", "unseen /proj/edited.rs"]
-        );
-    }
-}
-
-#[test]
-fn settling_uses_the_scanned_paths_and_reads_the_current_database_and_files() {
-    let (log, mut conn) = SessionLogs::with_index("claude", "legacy.jsonl");
-    fs::write(&log.file, LOG_THAT_EDITS_A_FILE).unwrap();
-    let locked = log.claude.join("locked.jsonl");
-    fs::copy(&log.file, &locked).unwrap();
-    let stats = log.opts(false).scan(&mut conn, true);
-    let moved = log.claude.join("late.jsonl");
-    fs::rename(&log.file, &moved).unwrap();
-    let _restore = temporary_mode(&locked, 0);
-    let writer = log.open_index();
-    writer.batch("UPDATE sessions SET files_scanned = NULL; DELETE FROM session_files;");
-    writer.run(
-        "INSERT INTO sessions (session_id, source, file_path) VALUES ('late', 'claude', ?1)",
-        [moved.to_str().unwrap()],
-    );
-
-    let (_, diagnostics) = settle(&mut conn, stats.seen_paths, &Observer::default()).unwrap();
-    assert_eq!(
-        diagnostics,
-        [&log.file, &locked].map(|p| diagnostic(p, Source::Claude, [0; 3], true))
-    );
-    assert_eq!(
-        writer.strings(
-            "SELECT session_id FROM sessions WHERE files_scanned IS NULL ORDER BY session_id"
-        ),
-        ["late", "legacy", "locked"]
-    );
-    writer.assert_count("session_files", 0);
 }
 
 impl chunks::ChunkStats {
@@ -1396,11 +1202,6 @@ fn a_model_absent_run_reconciles_an_unembedded_log_that_grew_and_defers_the_embe
     let pending_chunk_identity =
         "SELECT json_array(id, generation) FROM qa_chunks WHERE content = 'pending question'";
     let identity_before = conn.strings(pending_chunk_identity);
-    conn.batch(
-        "UPDATE qa_chunks SET vec_rowid_lo = (SELECT min(rowid) FROM vec_chunks),
-                              vec_rowid_hi = (SELECT max(rowid) FROM vec_chunks)
-         WHERE content = 'pending question';",
-    );
 
     write_conversation(&unembedded, &["pending question", "appended question"]);
     opts.assert_scan_counts(
