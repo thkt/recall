@@ -241,11 +241,6 @@ impl Embed for Gemma {
         let t = self.query_tokens(m.borrow_owner(), text)?;
         Ok(Self::encode(&mut m, &[(0, t)], &EmbedOptions::default())?.remove(0))
     }
-    fn embed_document(&self, text: &str) -> Result<ChunkedEmbedding, EmbedError> {
-        Ok(self
-            .embed_documents_batch(&[text], &EmbedOptions::default())?
-            .remove(0))
-    }
     fn embed_documents_batch(
         &self,
         texts: &[&str],

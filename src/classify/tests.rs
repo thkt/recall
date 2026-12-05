@@ -1,36 +1,32 @@
 use super::*;
+use crate::db::read_tuples;
 
-#[test]
-fn stored_markers_classify_only_the_first_turn_prefix_and_origin_always_wins() {
-    use SessionType::{Automated, Interactive};
-    for (turn, without_origin) in [
-        (
-            "\n            <command-message>clear</command-message>",
-            Automated,
-        ),
-        ("<user_action>\n  <context>review</context>", Automated),
-        (
-            "<local-command-stdout>Goodbye!</local-command-stdout>",
-            Automated,
-        ),
-        ("<local-command-caveat>read me", Automated),
-        ("<bash-input>git push</bash-input>", Automated),
-        ("[Request interrupted by user]", Automated),
-        (
-            "This session is being continued from a previous conversation that ran out of context.",
-            Automated,
-        ),
-        ("how do I implement authentication?", Interactive),
-        ("", Interactive),
-        ("   \n  ", Interactive),
-    ] {
-        assert_eq!(classify_session(turn, false), without_origin, "{turn:?}");
-        assert_eq!(classify_session(turn, true), Automated, "{turn:?}");
-    }
+pub(super) fn labels(conn: &Connection) -> Vec<(String, Option<String>)> {
+    read_tuples(
+        conn,
+        "SELECT session_id, session_type FROM sessions ORDER BY session_id",
+    )
+    .unwrap()
 }
 
 #[test]
-fn quoted_and_mid_sentence_markers_do_not_hide_human_turns() {
+fn stored_markers_classify_only_the_first_turn_prefix_and_origin_always_wins() {
+    let automated = [
+        "\n            <command-message>clear</command-message>",
+        "<user_action>\n  <context>review</context>",
+        "<local-command-stdout>Goodbye!</local-command-stdout>",
+        "<local-command-caveat>read me",
+        "<bash-input>git push</bash-input>",
+        "[Request interrupted by user]",
+        "This session is being continued from a previous conversation that ran out of context.",
+    ];
+    let human = ["how do I implement authentication?", "", "   \n  "];
+    for (turns, expected) in [(automated.as_slice(), true), (&human, false)] {
+        for turn in turns {
+            assert_eq!(is_automated(turn, false), expected, "{turn:?}");
+            assert!(is_automated(turn, true), "{turn:?}");
+        }
+    }
     for marker in AUTOMATED_MARKERS {
         for turn in [
             format!("Explain {marker} in this log"),
@@ -38,7 +34,7 @@ fn quoted_and_mid_sentence_markers_do_not_hide_human_turns() {
             format!("\"{marker}\" is printed; why?"),
             format!("```text\n{marker}\n```\nWhat does this mean?"),
         ] {
-            assert_eq!(classify_session(&turn, false), SessionType::Interactive);
+            assert!(!is_automated(&turn, false), "{turn:?}");
         }
     }
 }

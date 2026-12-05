@@ -1,13 +1,13 @@
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::result::Result as StdResult;
 
 use anyhow::Result;
 use rusqlite::types::ToSqlOutput;
 use rusqlite::{Connection, Transaction};
 
 use super::scan::{LogPresence, ScanCoverage};
+use crate::db::collect_present;
 use crate::parser::LineDiagnostics;
 use crate::parser::{ParseResult, Source};
 
@@ -42,13 +42,13 @@ pub(super) enum LogRead {
     Unreadable,
 }
 
-pub(super) fn read_log(
+pub(super) fn record_log_read(
     tx: &Transaction,
     path: &Path,
     source: Source,
-    parse: impl FnOnce(&Path, Source) -> Result<Option<ParseResult>>,
+    result: Result<Option<ParseResult>>,
 ) -> Result<LogRead> {
-    let parsed = match parse(path, source) {
+    let parsed = match result {
         Ok(Some(parsed)) => parsed,
         Ok(None) => return Ok(LogRead::Empty),
         Err(_) => {
@@ -82,7 +82,7 @@ pub(super) fn load_parse_diagnostics(conn: &Connection) -> Result<Vec<FileParseD
         "SELECT CAST(file_path AS BLOB), source, invalid_json_lines, invalid_utf8_lines,
                 incomplete_tail_lines, read_error FROM parse_diagnostics ORDER BY file_path",
     )?;
-    let rows = stmt.query_map([], |row| {
+    collect_present(stmt.query_map([], |row| {
         let source: String = row.get(1)?;
         let file_path = PathBuf::from(OsString::from_vec(row.get(0)?));
         let lines = LineDiagnostics {
@@ -97,18 +97,14 @@ pub(super) fn load_parse_diagnostics(conn: &Connection) -> Result<Vec<FileParseD
             lines,
             read_error,
         }))
-    })?;
-    rows.filter_map(StdResult::transpose)
-        .collect::<StdResult<_, _>>()
-        .map_err(Into::into)
+    })?)
 }
 
 pub(super) fn cleanup_parse_diagnostics(tx: &Transaction, scan: &ScanCoverage) -> Result<usize> {
     let diagnostics = load_parse_diagnostics(tx)?;
     let mut remaining = diagnostics.len();
     for diagnostic in diagnostics {
-        if scan.presence(Some(diagnostic.source), &diagnostic.file_path)
-            == LogPresence::ConfirmedMissing
+        if scan.presence(diagnostic.source, &diagnostic.file_path) == LogPresence::ConfirmedMissing
         {
             let removed = tx.execute(
                 "DELETE FROM parse_diagnostics WHERE file_path = ?1

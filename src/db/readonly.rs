@@ -1,12 +1,10 @@
-use super::ensure_sqlite_vec;
+use super::open_connection;
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags};
 use std::{
-    fmt::Write as _,
     fs, io,
     path::{Path, PathBuf},
     process,
-    time::Duration,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,14 +14,8 @@ pub enum OpenTier {
 }
 
 pub fn open_db_readonly(path: &Path) -> Result<(Connection, OpenTier)> {
-    ensure_sqlite_vec()?;
-    let open = |path: &Path| -> rusqlite::Result<Connection> {
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
-        let conn = Connection::open_with_flags(path, flags)?;
-        conn.busy_timeout(Duration::from_secs(30))?;
-        Ok(conn)
-    };
-    let conn = open(path)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+    let conn = open_connection(path, flags)?;
     match conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())) {
         Ok(()) => Ok((conn, OpenTier::Direct)),
         Err(e)
@@ -33,7 +25,10 @@ pub fn open_db_readonly(path: &Path) -> Result<(Connection, OpenTier)> {
             ) && dir_is_unwritable(path) =>
         {
             drop(conn);
-            Ok((open(Path::new(&immutable_uri(path)))?, OpenTier::Immutable))
+            Ok((
+                open_connection(Path::new(&immutable_uri(path)), flags)?,
+                OpenTier::Immutable,
+            ))
         }
         Err(e) => Err(e.into()),
     }
@@ -48,11 +43,10 @@ fn dir_is_unwritable(db_path: &Path) -> bool {
     let Ok(meta) = fs::metadata(dir) else {
         return false;
     };
-    meta.permissions().readonly() || dir_write_probe_fails(dir)
-}
-
-fn dir_write_probe_fails(dir: &Path) -> bool {
-    let probe = write_probe_path(dir);
+    if meta.permissions().readonly() {
+        return true;
+    }
+    let probe = dir.join(format!(".recall-write-probe-{}", process::id()));
     match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -69,10 +63,6 @@ fn dir_write_probe_fails(dir: &Path) -> bool {
     }
 }
 
-fn write_probe_path(dir: &Path) -> PathBuf {
-    dir.join(format!(".recall-write-probe-{}", process::id()))
-}
-
 fn remove_write_probe(probe: &Path) {
     if let Err(e) = fs::remove_file(probe) {
         tracing::warn!(target: "recall::db", probe = %probe.display(), error = %e, "failed to remove write probe");
@@ -80,19 +70,15 @@ fn remove_write_probe(probe: &Path) {
 }
 
 fn immutable_uri(path: &Path) -> String {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    let mut out = String::with_capacity(bytes.len() + "file:?immutable=1".len());
-    out.push_str("file:");
-    for &b in bytes {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
-                out.push(b as char);
-            }
-            _ => write!(out, "%{b:02X}").expect("writing into a String cannot fail"),
-        }
-    }
-    out.push_str("?immutable=1");
-    out
+    use percent_encoding::{NON_ALPHANUMERIC, percent_encode};
+    const PATH: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~')
+        .remove(b'/');
+    let encoded = percent_encode(path.as_os_str().as_encoded_bytes(), PATH);
+    format!("file:{encoded}?immutable=1")
 }
 
 fn wal_path(path: &Path) -> PathBuf {

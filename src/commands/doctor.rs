@@ -1,14 +1,14 @@
 use std::fmt::Display;
-use std::path::PathBuf;
+use std::path::Path;
 
 use anyhow::Result;
 use rusqlite::Connection;
 
-use crate::commands::{ReadIndex, report_missing_index, report_model_load, resolve_db_path};
+use crate::commands::{ReadIndex, report_missing_index, report_model_load};
 use crate::db;
 use crate::db::fix_orphan_embeddings;
 use crate::embedding::EMBEDDING_DIMS;
-use crate::envelope::{CommandOutput, Note};
+use crate::envelope::CommandOutput;
 use crate::error::RecallError;
 use crate::model::{self, DegradedReason, IndexIdentityError};
 use crate::runtime::info;
@@ -28,47 +28,41 @@ fn could_not_run(e: impl Display) -> String {
     format!("check could not run: {e}")
 }
 
-fn db_check<T, E: Display>(
-    result: Result<T, E>,
-    remedy: &'static str,
-    problem: impl FnOnce(T) -> Option<String>,
-) -> CheckStatus {
-    match result {
-        Ok(value) => problem(value).map_or(CheckStatus::Pass, |detail| {
-            CheckStatus::Fail(detail, remedy)
-        }),
-        Err(e) => CheckStatus::Fail(could_not_run(e), CORRUPT_DB_REMEDY),
-    }
-}
-
 fn db_checks(conn: &Connection) -> Vec<DoctorCheck> {
-    let integrity = conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0));
-    let embeddings = db::count_orphan_embeddings(conn);
-    let chunks = conn.query_row(
-        "SELECT COUNT(*) FROM qa_chunks WHERE session_id NOT IN (SELECT session_id FROM sessions)",
-        [],
-        |r| r.get::<_, i64>(0),
-    );
-    vec![
-        (
-            "integrity",
-            db_check(integrity, CORRUPT_DB_REMEDY, |result| {
-                (result != "ok").then(|| format!("database corrupt: {result}"))
-            }),
-        ),
+    let integrity = db::read_scalar::<String>(conn, "PRAGMA quick_check", [])
+        .map(|result| (result != "ok").then(|| format!("database corrupt: {result}")));
+    let count = |from: &str, description| {
+        db::read_scalar::<i64>(conn, &format!("SELECT COUNT(*) {from}"), [])
+            .map(|n| (n != 0).then(|| format!("{n} {description}")))
+    };
+    [
+        ("integrity", CORRUPT_DB_REMEDY, integrity),
         (
             "orphan_embeddings",
-            db_check(embeddings, FIX_ORPHAN_EMBEDDINGS, |n| {
-                (n != 0).then(|| format!("{n} embedding(s) reference a missing chunk"))
-            }),
+            FIX_ORPHAN_EMBEDDINGS,
+            count(
+                db::ORPHAN_EMBEDDINGS,
+                "embedding(s) reference a missing chunk",
+            ),
         ),
         (
             "orphan_chunks",
-            db_check(chunks, FIX_ORPHAN_CHUNKS, |n| {
-                (n != 0).then(|| format!("{n} chunk(s) reference a missing session"))
-            }),
+            FIX_ORPHAN_CHUNKS,
+            count(
+                "FROM qa_chunks WHERE session_id NOT IN (SELECT session_id FROM sessions)",
+                "chunk(s) reference a missing session",
+            ),
         ),
     ]
+    .map(|(name, remedy, result)| {
+        let status = match result {
+            Ok(None) => CheckStatus::Pass,
+            Ok(Some(detail)) => CheckStatus::Fail(detail, remedy),
+            Err(e) => CheckStatus::Fail(could_not_run(e), CORRUPT_DB_REMEDY),
+        };
+        (name, status)
+    })
+    .into()
 }
 
 fn open_failure_checks(e: impl Display) -> Vec<DoctorCheck> {
@@ -79,67 +73,45 @@ fn open_failure_checks(e: impl Display) -> Vec<DoctorCheck> {
 }
 
 fn check_model(host: &model::ModelHost<'_>) -> CheckStatus {
-    let embedder = match report_model_load(host.load_probing(), info) {
-        Ok(e) => e,
+    let failure = match report_model_load(host.load_probing(), info) {
         Err(reason @ DegradedReason::NotInstalled) => {
             return CheckStatus::Info(format!("{reason}; search runs FTS-only"));
         }
-        Err(reason) => {
-            return CheckStatus::Fail(
-                format!("model not loadable: {reason}"),
-                model::DOWNLOAD_COMMAND,
-            );
-        }
+        Err(reason) => format!("model not loadable: {reason}"),
+        Ok(embedder) => match embedder.embed_query("recall doctor probe") {
+            Ok(v) if v.len() == EMBEDDING_DIMS => return CheckStatus::Pass,
+            Ok(v) => format!("embedding width {} != expected {EMBEDDING_DIMS}", v.len()),
+            Err(e) => format!("model embed failed: {e}"),
+        },
     };
-    match embedder.embed_query("recall doctor probe") {
-        Ok(v) if v.len() == EMBEDDING_DIMS => CheckStatus::Pass,
-        Ok(v) => CheckStatus::Fail(
-            format!("embedding width {} != expected {EMBEDDING_DIMS}", v.len()),
-            model::DOWNLOAD_COMMAND,
-        ),
-        Err(e) => CheckStatus::Fail(format!("model embed failed: {e}"), model::DOWNLOAD_COMMAND),
-    }
+    CheckStatus::Fail(failure, model::DOWNLOAD_COMMAND)
 }
 
 pub(crate) fn run_doctor(
     verbose: bool,
     fix: bool,
-    db_path: &Option<PathBuf>,
+    path: &Path,
     host: &model::ModelHost<'_>,
     recover_model: impl FnOnce() -> Result<(), RecallError>,
 ) -> Result<CommandOutput> {
-    let path = resolve_db_path(db_path)?;
-
     if !path.exists() {
-        report_missing_index(&path);
-        return Ok(CommandOutput::with_notes(
-            String::new(),
-            serde_json::json!({
-                "healthy": false,
-                "checks": [],
-                "repaired": null,
-                "model_recovered": null,
-                "model_recovery_retryable": null,
-            }),
-            true,
-            vec![Note::shown("no index: run `recall index`")],
-        ));
+        report_missing_index(path);
+        return render_doctor_report(verbose, path, &[], None, None);
     }
 
     let mut orphan_repair = None;
-    let mut recover_model = fix.then_some(recover_model);
-    let (mut checks, snapshot) = match ReadIndex::open(&path) {
+    let (mut checks, stale_note, allow_model_recovery) = match ReadIndex::open(path) {
         Ok(index) => {
             let conn = &index.conn;
-            let identity = model::check_index(conn, model::selected());
+            let identity = model::check_index(conn, &model::selected().identity());
+            let repair_orphans = fix && identity.is_ok();
+            let allow_model_recovery =
+                fix && !matches!(identity, Err(IndexIdentityError::Mismatch));
             let mut checks = match db::schema_state(conn) {
                 Ok(db::SchemaState::Current) => {
-                    if fix && identity.is_ok() {
-                        orphan_repair = Some(
-                            db::open_existing_db(&path)
-                                .and_then(|writer| fix_orphan_embeddings(&writer)),
-                        );
-                    }
+                    orphan_repair = repair_orphans.then(|| {
+                        db::open_existing_db(path).and_then(|writer| fix_orphan_embeddings(&writer))
+                    });
                     db_checks(conn)
                 }
                 Ok(db::SchemaState::Refused(reason)) => {
@@ -164,19 +136,17 @@ pub(crate) fn run_doctor(
                     CheckStatus::Fail(could_not_run(e), UNREADABLE_IDENTITY_REMEDY)
                 }
                 Err(e @ IndexIdentityError::Mismatch) => {
-                    recover_model = None;
                     CheckStatus::Fail(e.to_string(), MODEL_INDEX_REMEDY)
                 }
             };
             checks.push(("model_identity", identity));
-            (checks, Some(index.snapshot))
+            (checks, index.stale_note, allow_model_recovery)
         }
-        Err(e) => (open_failure_checks(e), None),
+        Err(e) => (open_failure_checks(e), None, fix),
     };
     let mut model_check = check_model(host);
-    let model_recovery = recover_model
-        .filter(|_| !matches!(model_check, CheckStatus::Pass))
-        .map(|recover_model| {
+    let model_recovery =
+        (allow_model_recovery && !matches!(model_check, CheckStatus::Pass)).then(|| {
             recover_model()?;
             model_check = check_model(host);
             match model_check {
@@ -190,15 +160,12 @@ pub(crate) fn run_doctor(
 
     let output = render_doctor_report(
         verbose,
-        &path,
+        path,
         &checks,
         orphan_repair.as_ref(),
         model_recovery.as_ref(),
-    );
-    Ok(match snapshot {
-        Some(snapshot) => snapshot.finish(output),
-        None => output,
-    })
+    )?;
+    Ok(output.with_degraded_note(stale_note))
 }
 
 #[cfg(test)]

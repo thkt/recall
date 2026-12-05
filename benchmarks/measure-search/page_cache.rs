@@ -7,8 +7,6 @@ use std::ptr;
 
 use anyhow::{Context, Result};
 
-// mmap owns the address range until the operation completes. No mapped bytes are
-// dereferenced: msync and mincore take only the original address and length.
 #[allow(unsafe_code)]
 fn mapped<T>(path: &Path, op: impl FnOnce(*mut c_void, usize) -> Result<T>) -> Result<T> {
     let file = File::open(path)?;

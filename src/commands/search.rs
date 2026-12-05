@@ -1,26 +1,22 @@
+use std::borrow::Cow;
 use std::cell::LazyCell;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::thread;
 use std::{env, panic};
 
 use anyhow::Result;
-use clap::Args;
+use clap::Parser;
 
-use crate::commands::{
-    ReadIndex, build_markdown, identity_mismatch_note, resolve_db_path, session_json,
-};
+use crate::commands::{ReadIndex, identity_mismatch_note, resolve_db_path};
 use crate::date::format_timestamp;
-use crate::embedding::Embed;
 use crate::envelope::{CommandOutput, Note};
 use crate::error::RecallError;
-use crate::model::{self, DegradedReason};
-use crate::parser::Source;
-use crate::runtime::{done, warning};
-use crate::{ansi, search};
+use crate::model::{self, EmbedderLoad};
+use crate::runtime::{info, warning};
+use crate::{ansi, db, search};
 
-#[derive(Debug, Args)]
+#[derive(Debug, Parser)]
 pub(crate) struct SearchArgs {
     /// Search query. Optional when `--file` is given: a query-less
     /// `--file <path>` lists the sessions that touched the path, newest
@@ -28,27 +24,8 @@ pub(crate) struct SearchArgs {
     #[arg(required_unless_present = "file")]
     pub(crate) query: Option<String>,
 
-    /// Filter by project path (prefix match)
-    #[arg(long)]
-    pub(crate) project: Option<String>,
-
-    /// Only sessions from last N days
-    #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
-    pub(crate) days: Option<i64>,
-
-    /// Filter by source
-    #[arg(long, value_enum)]
-    pub(crate) source: Option<Source>,
-
-    /// Restrict to sessions that touched this file (exact path, or a
-    /// basename / tail sub-path suffix). While Codex file extraction is
-    /// unsupported, Codex sessions record no files and are never matched.
-    #[arg(long)]
-    pub(crate) file: Option<String>,
-
-    /// Max results (1..=100)
-    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u16).range(1..=i64::from(search::MAX_LIMIT)))]
-    pub(crate) limit: u16,
+    #[command(flatten)]
+    pub(crate) options: search::SearchOptions,
 
     /// Exclude the invoking Claude Code session from results. Default when
     /// CLAUDE_CODE_SESSION_ID is set (recall run from inside a session).
@@ -60,59 +37,44 @@ pub(crate) struct SearchArgs {
     pub(crate) include_current: bool,
 
     /// Return only the invoking session (requires CLAUDE_CODE_SESSION_ID).
-    #[arg(long, conflicts_with_all = ["exclude_current", "include_current"])]
+    #[arg(long, display_order = 7, conflicts_with_all = ["exclude_current", "include_current"])]
     pub(crate) only_current: bool,
-
-    /// Include sessions classified automated (hook/script/agent-generated).
-    /// Default excludes them.
-    #[arg(long)]
-    pub(crate) include_automated: bool,
 }
 
 fn search_idle_output() -> CommandOutput {
-    done("No sessions indexed. Run `recall index` first.");
+    info("No sessions indexed. Run `recall index` first.");
     CommandOutput::ok(String::new(), serde_json::json!({ "results": [] }))
 }
 
 impl SearchArgs {
-    fn current_session(&self) -> Result<search::CurrentSession, RecallError> {
+    pub(crate) fn into_query(
+        mut self,
+        current_id: Option<String>,
+    ) -> Result<(Option<String>, search::SearchOptions), RecallError> {
         use search::CurrentSession;
-        let id = env::var("CLAUDE_CODE_SESSION_ID")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        if self.only_current {
-            return id.map(CurrentSession::Only).ok_or_else(|| RecallError::Usage(
+        let id = current_id.filter(|s| !s.trim().is_empty());
+        self.options.current = if self.only_current {
+            CurrentSession::Only(id.ok_or_else(|| RecallError::Usage(
                 "--only-current requires CLAUDE_CODE_SESSION_ID; run recall from inside a Claude Code session".to_owned()
-            ));
-        }
-        if self.include_current {
-            return Ok(CurrentSession::Ignore);
-        }
-        if self.exclude_current && id.is_none() {
-            warning("--exclude-current has no effect: CLAUDE_CODE_SESSION_ID is not set");
-        }
-        Ok(id.map_or(CurrentSession::Ignore, CurrentSession::Exclude))
+            ))?)
+        } else if self.include_current {
+            CurrentSession::Ignore
+        } else {
+            if self.exclude_current && id.is_none() {
+                warning("--exclude-current has no effect: CLAUDE_CODE_SESSION_ID is not set");
+            }
+            id.map_or(CurrentSession::Ignore, CurrentSession::Exclude)
+        };
+        Ok((self.query, self.options))
     }
 }
-
-type EmbedderLoad = Result<Arc<dyn Embed>, DegradedReason>;
 
 pub(crate) fn run_search_with(
     args: SearchArgs,
     db_path: &Option<PathBuf>,
     load_embedder: impl FnOnce() -> EmbedderLoad + Send,
 ) -> Result<CommandOutput> {
-    run_search_observing_keyword_search(args, db_path, load_embedder, || {})
-}
-
-fn run_search_observing_keyword_search(
-    args: SearchArgs,
-    db_path: &Option<PathBuf>,
-    load_embedder: impl FnOnce() -> EmbedderLoad + Send,
-    before_keyword_search: impl FnOnce(),
-) -> Result<CommandOutput> {
-    let current = args.current_session()?;
-    let query = args.query;
+    let (query, options) = args.into_query(env::var("CLAUDE_CODE_SESSION_ID").ok())?;
     let path = resolve_db_path(db_path)?;
 
     if !path.exists() {
@@ -122,27 +84,15 @@ fn run_search_observing_keyword_search(
     let index = ReadIndex::open(&path)?;
     let conn = &index.conn;
     if index.is_never_indexed()?
-        || conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM sessions)", [], |row| {
-            row.get::<_, bool>(0)
-        })?
+        || db::read_scalar(conn, "SELECT NOT EXISTS(SELECT 1 FROM sessions)", [])?
     {
-        return Ok(index.snapshot.finish(search_idle_output()));
+        return Ok(search_idle_output().with_degraded_note(index.stale_note));
     }
 
     let identity = query
         .as_ref()
-        .map(|_| model::check_index(conn, model::selected()));
+        .map(|_| model::check_index(conn, &model::selected().identity()));
 
-    let options = search::SearchOptions {
-        project: args.project,
-        days: args.days,
-        source: args.source,
-        file: args.file,
-        limit: args.limit.into(),
-        current,
-        include_automated: args.include_automated,
-        now_ms: None,
-    };
     let (outcome, model_note) = thread::scope(|scope| {
         let loading = matches!(identity, Some(Ok(()))).then(|| scope.spawn(load_embedder));
         let load = LazyCell::new(|| {
@@ -152,25 +102,17 @@ fn run_search_observing_keyword_search(
                     .unwrap_or_else(|payload| panic::resume_unwind(payload))
             })
         });
-        let outcome = search::search_awaiting_embedder(
-            conn,
-            query.as_deref(),
-            &options,
-            || load.as_ref()?.as_deref().ok(),
-            before_keyword_search,
-        );
-        let loaded = &*load;
-        let note = identity
-            .and_then(Result::err)
-            .as_ref()
-            .map(identity_mismatch_note)
-            .or_else(|| {
-                let reason = loaded.as_ref()?.as_ref().err()?;
-                let message = reason.user_note()?;
-                Some(Note::shown(format!(
-                    "semantic search unavailable: {message}"
-                )))
-            });
+        let outcome = search::search_awaiting_embedder(conn, query.as_deref(), &options, || {
+            load.as_ref()?.as_deref().ok()
+        });
+        let note = match (identity, &*load) {
+            (Some(Err(error)), _) => Some(identity_mismatch_note(&error)),
+            (_, Some(Err(reason))) => Some(Note::shown(format!(
+                "semantic search unavailable: {}",
+                reason.user_note()
+            ))),
+            _ => None,
+        };
         (outcome, note)
     });
     let outcome = outcome?;
@@ -189,78 +131,69 @@ fn run_search_observing_keyword_search(
         ));
     }
 
-    // The excluded-session count below is informational even when it is nonzero.
-    let degraded = !notes.is_empty();
     let automated = search::count_excluded_automated(conn, query.as_deref(), &options).unwrap_or(0);
+    let (markdown, data) = render_results(results)?;
+    let mut output = CommandOutput::with_warnings(markdown, data, notes);
     if automated > 0 {
-        notes.push(Note::new(format!(
+        output.notes.push(Note::new(format!(
             "{automated} automated session(s) matching this search were excluded by default; use --include-automated to include them"
         )));
     }
 
-    let markdown = render_results(&results);
-    let mut data = serde_json::json!({});
-    data["results"] = results
-        .into_iter()
-        .map(|r| {
-            let mut row = session_json(&r.session);
-            row["excerpt"] = r.excerpt.into();
-            row["chunk"] = r.chunk_id.into();
-            row["inspect"] = inspect_hint(&r.session.session_id, r.chunk_id).into();
-            row
-        })
-        .collect();
-
-    Ok(index
-        .snapshot
-        .finish(CommandOutput::with_notes(markdown, data, degraded, notes)))
+    Ok(output.with_degraded_note(index.stale_note))
 }
 
-fn render_results(results: &[search::SearchResult]) -> String {
-    if results.is_empty() {
-        return "No matching sessions found.".to_owned();
-    }
-    build_markdown(|w| {
-        writeln!(w, "Found {} sessions:\n", results.len())?;
-        for (i, r) in results.iter().enumerate() {
-            let s = &r.session;
-            let date = format_timestamp(s.timestamp);
-            let slug = ansi::strip_control_chars(&s.slug);
-            let project = ansi::strip_control_chars(&s.project);
-            let proj_name = Path::new(project.as_ref())
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("unknown");
-            writeln!(
-                w,
-                "[{}] {} | {} | {} [{}]",
-                i + 1,
-                date,
-                slug,
-                proj_name,
-                s.source
-            )?;
-            if !project.is_empty() {
-                writeln!(w, "    {project}")?;
-            }
-            let session_id = ansi::strip_control_chars(&s.session_id);
-            writeln!(w, "    ID: {session_id}")?;
-            let file_path = ansi::strip_control_chars(&s.file_path);
-            if let Some((prefix, _)) = file_path.split_once("/subagents/")
-                && let Some(parent) = prefix.rsplit('/').next()
-                && !parent.is_empty()
-            {
-                writeln!(w, "    Parent: {parent}")?;
-            }
-            let excerpt = ansi::strip_control_chars(&r.excerpt);
-            for line in excerpt.trim().lines() {
-                writeln!(w, "    > {line}")?;
-            }
-            writeln!(w, "    inspect: {}", inspect_hint(&session_id, r.chunk_id))?;
-            writeln!(w)?;
+fn render_results(results: Vec<search::SearchResult>) -> Result<(String, serde_json::Value)> {
+    let mut rows = Vec::with_capacity(results.len());
+    let mut markdown = if results.is_empty() {
+        "No matching sessions found.".to_owned()
+    } else {
+        format!("Found {} sessions:\n\n", results.len())
+    };
+    for (i, r) in results.into_iter().enumerate() {
+        let s = &r.session;
+        let date = format_timestamp(s.timestamp);
+        let slug = ansi::strip_control_chars(&s.slug);
+        let project = ansi::strip_control_chars(&s.project);
+        let proj_name = Path::new(project.as_ref())
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown");
+        writeln!(
+            markdown,
+            "[{}] {date} | {slug} | {proj_name} [{}]",
+            i + 1,
+            s.source
+        )?;
+        if !project.is_empty() {
+            writeln!(markdown, "    {project}")?;
         }
-        Ok(())
-    })
+        let session_id = ansi::strip_control_chars(&s.session_id);
+        writeln!(markdown, "    ID: {session_id}")?;
+        let file_path = ansi::strip_control_chars(&s.file_path);
+        if let Some((prefix, _)) = file_path.split_once("/subagents/")
+            && let Some(parent) = prefix.rsplit('/').next()
+            && !parent.is_empty()
+        {
+            writeln!(markdown, "    Parent: {parent}")?;
+        }
+        let excerpt = ansi::strip_control_chars(&r.excerpt);
+        for line in excerpt.trim().lines() {
+            writeln!(markdown, "    > {line}")?;
+        }
+        let hint = inspect_hint(&session_id, r.chunk_id);
+        writeln!(markdown, "    inspect: {hint}\n")?;
+        let mut row = serde_json::json!(s);
+        row["inspect"] = match session_id {
+            Cow::Borrowed(_) => hint,
+            Cow::Owned(_) => inspect_hint(&s.session_id, r.chunk_id),
+        }
+        .into();
+        row["excerpt"] = r.excerpt.into();
+        row["chunk"] = r.chunk_id.into();
+        rows.push(row);
+    }
+    Ok((markdown, serde_json::Value::from_iter([("results", rows)])))
 }
 
 pub(crate) fn inspect_hint(session_id: &str, chunk_id: Option<i64>) -> String {

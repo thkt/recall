@@ -2,17 +2,16 @@ use super::{
     ModelHost,
     artifact_record::current_identities,
     cache_dir,
-    probe_record::Snapshot,
-    record::{host_state_dir, record_key},
+    probe_record::host_key,
+    record::{allow_missing, host_state_dir, record_key},
     selected,
 };
 use crate::embedding::{ChunkedEmbedding, Embed, EmbedError, EmbedOptions};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    borrow::Cow,
     fs::{self, DirBuilder, File},
-    io::{self, BufReader, BufWriter, Write},
+    io::{BufReader, BufWriter, Write},
     net::Shutdown,
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, PermissionsExt},
@@ -23,10 +22,10 @@ use std::{
 };
 
 #[derive(Serialize, Deserialize)]
-enum Request<'a> {
+enum Request<Text, Documents> {
     Ready,
-    Query(Cow<'a, str>),
-    Documents(Vec<Cow<'a, str>>, EmbedOptions),
+    Query(Text),
+    Documents(Documents, EmbedOptions),
 }
 
 type Reply = Result<Vec<Vec<Vec<f32>>>, String>;
@@ -36,9 +35,9 @@ struct Resident(PathBuf);
 fn socket_path(dir: &Path) -> Result<PathBuf> {
     let root = cache_dir().canonicalize()?;
     let files = current_identities(&root).context("missing model artifacts")?;
-    let snapshot = Snapshot::host(&selected().identity())?;
+    let environment = host_key(&selected().identity())?;
     let key = record_key([
-        snapshot.key().as_bytes(),
+        environment.as_bytes(),
         root.as_os_str().as_encoded_bytes(),
         &serde_json::to_vec(&files)?,
     ]);
@@ -47,7 +46,6 @@ fn socket_path(dir: &Path) -> Result<PathBuf> {
 
 fn private_directory(dir: &Path) -> bool {
     fs::symlink_metadata(dir).is_ok_and(|meta| {
-        // SAFETY: geteuid takes no arguments and cannot fail.
         #[allow(unsafe_code)]
         let uid = unsafe { libc::geteuid() };
         meta.is_dir() && meta.uid() == uid && meta.permissions().mode() & 0o077 == 0
@@ -65,12 +63,16 @@ pub(crate) fn connect() -> Option<Arc<dyn Embed>> {
     Some(Arc::new(model))
 }
 
+fn send_json(stream: &UnixStream, value: &impl Serialize) -> Result<()> {
+    let mut writer = BufWriter::new(stream);
+    serde_json::to_writer(&mut writer, value)?;
+    Ok(writer.flush()?)
+}
+
 impl Resident {
-    fn call(&self, request: &Request) -> Result<Vec<Vec<Vec<f32>>>> {
+    fn call(&self, request: &Request<&str, &[&str]>) -> Result<Vec<Vec<Vec<f32>>>> {
         let stream = UnixStream::connect(&self.0)?;
-        let mut writer = BufWriter::new(&stream);
-        serde_json::to_writer(&mut writer, request)?;
-        writer.flush()?;
+        send_json(&stream, request)?;
         stream.shutdown(Shutdown::Write)?;
         let reply: Reply = serde_json::from_reader(BufReader::new(&stream))?;
         reply.map_err(anyhow::Error::msg)
@@ -79,20 +81,13 @@ impl Resident {
 
 impl Embed for Resident {
     fn probe_document(&self) -> Result<(), EmbedError> {
-        // The Ready reply is sent only after the resident model passes the document probe.
         Ok(())
     }
 
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
-        self.call(&Request::Query(text.into()))?
+        self.call(&Request::Query(text))?
             .pop()
             .and_then(|mut windows| windows.pop())
-            .ok_or(EmbedError::EmptySequence)
-    }
-
-    fn embed_document(&self, text: &str) -> Result<ChunkedEmbedding, EmbedError> {
-        self.embed_documents_batch(&[text], &EmbedOptions::default())?
-            .pop()
             .ok_or(EmbedError::EmptySequence)
     }
 
@@ -101,10 +96,7 @@ impl Embed for Resident {
         texts: &[&str],
         options: &EmbedOptions,
     ) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
-        let docs = self.call(&Request::Documents(
-            texts.iter().map(|&text| text.into()).collect(),
-            *options,
-        ))?;
+        let docs = self.call(&Request::Documents(texts, *options))?;
         docs.into_iter().map(ChunkedEmbedding::try_new).collect()
     }
 }
@@ -130,16 +122,15 @@ pub(crate) fn serve(host: &ModelHost<'_>) -> Result<()> {
         socket_path(&dir)? == path,
         "model artifacts changed during startup"
     );
-    match fs::remove_file(&path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
-    }
+    allow_missing(fs::remove_file(&path))?;
     let listener = UnixListener::bind(path)?;
     eprintln!("Model ready for recall index. Press Ctrl-C to stop.");
     for stream in listener.incoming() {
         let stream = stream?;
         let result = (|| -> Result<_> {
-            Ok(match serde_json::from_reader(BufReader::new(&stream))? {
+            let request: Request<String, Vec<String>> =
+                serde_json::from_reader(BufReader::new(&stream))?;
+            Ok(match request {
                 Request::Ready => Vec::new(),
                 Request::Query(text) => vec![vec![model.embed_query(&text)?]],
                 Request::Documents(docs, options) => {
@@ -153,11 +144,7 @@ pub(crate) fn serve(host: &ModelHost<'_>) -> Result<()> {
             })
         })();
         let reply: Reply = result.map_err(|e| e.to_string());
-        let mut writer = BufWriter::new(stream);
-        if let Err(e) = serde_json::to_writer(&mut writer, &reply)
-            .map_err(io::Error::other)
-            .and_then(|()| writer.flush())
-        {
+        if let Err(e) = send_json(&stream, &reply) {
             tracing::debug!(%e, "model client disconnected");
         }
     }
@@ -167,32 +154,24 @@ pub(crate) fn serve(host: &ModelHost<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{test_process, wait_for};
     use crate::{embedder::MockEmbedder, model::tests::FakeHost};
-    use std::{
-        env,
-        process::Command,
-        thread,
-        time::{Duration, Instant},
-    };
+    use std::{env, thread, time::Duration};
 
     #[test]
     fn resident_serves_embeddings_over_a_private_socket() {
-        // Isolate the cache environment and the long-lived server in a test subprocess.
         if env::var_os("__RECALL_RESIDENT_TEST").is_none() {
             let dir = tempfile::tempdir_in("/tmp").unwrap();
             fs::write(dir.path().join("model.gguf"), b"test weights").unwrap();
             fs::write(dir.path().join("tokenizer.json"), b"{}").unwrap();
-            let status = Command::new(env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "model::resident::tests::resident_serves_embeddings_over_a_private_socket",
-                    "--nocapture",
-                ])
-                .env("__RECALL_RESIDENT_TEST", "1")
-                .env("HF_HOME", dir.path())
-                .env("RECALL_MODEL_DIR", dir.path())
-                .status()
-                .unwrap();
+            let status = test_process(
+                "model::resident::tests::resident_serves_embeddings_over_a_private_socket",
+            )
+            .env("__RECALL_RESIDENT_TEST", "1")
+            .env("HF_HOME", dir.path())
+            .env("RECALL_MODEL_DIR", dir.path())
+            .status()
+            .unwrap();
             assert!(status.success());
             return;
         }
@@ -200,22 +179,19 @@ mod tests {
         assert!(connect().is_none());
         let server = thread::spawn(move || {
             let host = FakeHost {
-                model: || Ok(Arc::new(MockEmbedder::failing_on_text("bad input"))),
+                model: || Ok(Arc::new(MockEmbedder::failing_on(["bad input"]))),
                 ..FakeHost::healthy()
             };
             host.serve(&root, &root.join("records"), serve).unwrap();
         });
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let client = loop {
-            if let Some(client) = connect() {
-                break client;
-            }
+        let client = wait_for(10, || {
+            let client = connect();
             assert!(
-                !server.is_finished() && Instant::now() < deadline,
-                "resident server did not start"
+                client.is_some() || !server.is_finished(),
+                "resident server exited"
             );
-            thread::sleep(Duration::from_millis(10));
-        };
+            client
+        });
 
         let expected = MockEmbedder::new();
         client.probe_document().unwrap();

@@ -4,21 +4,20 @@ const STARTED: &str = "index: compaction: started (not yet complete)";
 const COMPLETE: &str = "index: compaction: complete";
 
 fn free_pages(conn: &Connection) -> i64 {
-    conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))
-        .unwrap()
+    conn.scalar("PRAGMA freelist_count", [])
 }
 
 fn compaction_lines(lines: &[String]) -> Vec<String> {
     index_observer::stable_lines(lines)
         .into_iter()
         .filter(|line| line.starts_with("index: compaction:") || line.starts_with("warning: "))
+        .map(str::to_owned)
         .collect()
 }
 
-impl SessionIndex {
+impl SessionLogs {
     fn with_free_pages(files: usize) -> (Self, Connection) {
-        let index = Self::empty();
-        fs::create_dir(&index.claude).unwrap();
+        let index = Self::new("claude", "s1.jsonl");
         for n in 0..files {
             index.write(
                 &format!("session-{n}.jsonl"),
@@ -26,19 +25,18 @@ impl SessionIndex {
             );
         }
         let conn = index.db();
-        conn.execute_batch(
+        conn.batch(
             "CREATE TABLE junk (body BLOB);
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 64)
              INSERT INTO junk SELECT randomblob(65536) FROM n;
              DROP TABLE junk;",
-        )
-        .unwrap();
+        );
         assert!(free_pages(&conn) > 0, "the fixture must leave free pages");
         (index, conn)
     }
 
     fn wal_bytes(&self) -> u64 {
-        fs::metadata(self.root.path().join("recall.db-wal"))
+        fs::metadata(self.tmp.path().join("recall.db-wal"))
             .unwrap()
             .len()
     }
@@ -46,16 +44,10 @@ impl SessionIndex {
     fn recorded(
         &self,
         force: bool,
-        model: impl FnOnce() -> Result<Arc<dyn Embed>, DegradedReason>,
+        model: impl FnOnce() -> EmbedderLoad,
     ) -> (Result<CommandOutput>, Vec<String>) {
         let (observer, lines) = index_observer::recording();
-        let outcome = index_and_report_observed(
-            &Some(self.db_path()),
-            &self.opts(force),
-            model,
-            embedder::EmbedOptions::default(),
-            observer,
-        );
+        let outcome = self.run_observed(force, model, observer);
         (outcome, compaction_lines(&lines.borrow()))
     }
 }
@@ -63,7 +55,7 @@ impl SessionIndex {
 #[test]
 fn incremental_compaction_requires_500_committed_files() {
     for files in [499, 500] {
-        let (index, conn) = SessionIndex::with_free_pages(files);
+        let (index, conn) = SessionLogs::with_free_pages(files);
         if files == 499 {
             fs::write(index.claude.join("empty.jsonl"), "").unwrap();
         }
@@ -86,13 +78,12 @@ fn incremental_compaction_requires_500_committed_files() {
 
 #[test]
 fn rebuild_that_fails_to_save_embeddings_does_not_compact() {
-    let (index, conn) = SessionIndex::with_free_pages(1);
-    conn.execute_batch(
+    let (index, conn) = SessionLogs::with_free_pages(1);
+    conn.batch(
         "CREATE TRIGGER fail_embedding_save BEFORE UPDATE OF vec_rowid_lo ON qa_chunks
          WHEN NEW.vec_rowid_lo IS NOT NULL
          BEGIN SELECT RAISE(ABORT, 'injected embedding save failure'); END;",
-    )
-    .unwrap();
+    );
     let (outcome, lines) = index.recorded(true, mock_loader);
     let error = outcome.expect_err("the embedding save must fail");
     assert!(
@@ -106,16 +97,14 @@ fn rebuild_that_fails_to_save_embeddings_does_not_compact() {
 #[test]
 fn rebuild_preserves_the_same_index_and_output_when_vacuum_fails() {
     let [clean, failed] = [false, true].map(|poisoned| {
-        let (index, conn) = SessionIndex::with_free_pages(1);
+        let (index, conn) = SessionLogs::with_free_pages(1);
         if poisoned {
-            conn.execute_batch(
-                "CREATE TABLE vacuum_poison (x);
+            conn.batch("CREATE TABLE vacuum_poison (x);
                  CREATE INDEX vacuum_poison_idx ON vacuum_poison (x);
                  PRAGMA writable_schema = ON;
                  UPDATE sqlite_master SET sql = 'CREATE INDEX vacuum_poison_idx ON vacuum_poison (no_such_fn(x))'
                      WHERE name = 'vacuum_poison_idx';
-                 PRAGMA writable_schema = OFF;",
-            ).unwrap();
+                 PRAGMA writable_schema = OFF;");
         }
         let (outcome, lines) = index.recorded(true, mock_loader);
         let out = outcome.expect("a failed compaction must not fail the run");
@@ -133,9 +122,9 @@ fn rebuild_preserves_the_same_index_and_output_when_vacuum_fails() {
             assert_eq!(index.wal_bytes(), 0);
             assert_eq!(lines, [STARTED, COMPLETE]);
         }
-        assert_eq!(collect_strings(&conn, "SELECT text FROM messages"), ["compaction probe 0"]);
-        let vectors = index.stored_vectors();
-        assert_eq!(vectors.len(), 1);
+        conn.assert_strings("SELECT text FROM messages", &["compaction probe 0"]);
+        let vectors = embeddings(&conn);
+        assert!(matches!(vectors.as_slice(), [(_, _, Some(0), Blob(_))]));
         (printed_json_without_stage_timings(&out), vectors)
     });
     assert_eq!(clean, failed);
@@ -143,12 +132,12 @@ fn rebuild_preserves_the_same_index_and_output_when_vacuum_fails() {
 
 #[test]
 fn a_reader_keeps_its_vector_and_wal_after_vacuum_frees_pages() {
-    let (index, conn) = SessionIndex::with_free_pages(1);
+    let (index, conn) = SessionLogs::with_free_pages(1);
     index.embed_first();
     let mut reader = index.db();
     let snapshot = reader.transaction().unwrap();
     let vector_sql = "SELECT hex(embedding) FROM vec_chunks";
-    let before = collect_strings(&snapshot, vector_sql);
+    let before = snapshot.strings(vector_sql);
     assert_eq!(before.len(), 1);
     conn.busy_timeout(Duration::from_millis(50)).unwrap();
     let (observer, lines) = index_observer::recording();
@@ -157,8 +146,8 @@ fn a_reader_keeps_its_vector_and_wal_after_vacuum_frees_pages() {
 
     assert_eq!(free_pages(&conn), 0);
     assert!(index.wal_bytes() > 0);
-    assert_eq!(collect_strings(&snapshot, vector_sql), before);
-    assert_eq!(collect_strings(&conn, vector_sql), before);
+    assert_eq!(snapshot.strings(vector_sql), before);
+    assert_eq!(conn.strings(vector_sql), before);
     assert_eq!(
         compaction_lines(&lines.borrow()),
         [

@@ -1,19 +1,15 @@
 use std::env;
-use std::fmt;
 use std::fs::create_dir_all;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 
 use crate::db;
-use crate::embedding::Embed;
 use crate::envelope::Note;
 use crate::error::RecallError;
-use crate::model::{self, DegradedReason};
-use crate::parser::SessionData;
+use crate::model::{self, DegradedReason, EmbedderLoad};
 use crate::runtime::{create_private_file, home_dir, info as cli_info};
 
 pub(crate) mod classify;
@@ -25,19 +21,6 @@ pub(crate) mod show;
 pub(crate) mod status;
 
 pub(crate) use read_index::ReadIndex;
-
-pub(crate) fn build_markdown(build: impl FnOnce(&mut String) -> fmt::Result) -> String {
-    let mut buf = String::new();
-    build(&mut buf).expect("writing to a String cannot fail");
-    buf
-}
-
-fn session_json(session: &SessionData) -> serde_json::Value {
-    serde_json::json!({
-        "session_id": session.session_id, "project": session.project, "slug": session.slug,
-        "source": session.source.as_str(), "timestamp": session.timestamp,
-    })
-}
 
 fn report_missing_index(path: &Path) {
     cli_info(&format!("database not found at {}", path.display()));
@@ -54,7 +37,7 @@ pub(crate) fn open_or_create_db(path: &Path) -> Result<Connection> {
     {
         let (existing, _) = db::open_db_readonly(path)?;
         db::require_supported_schema(&existing)?;
-        model::check_index(&existing, model::selected())
+        model::check_index(&existing, &model::selected().identity())
             .map_err(|e| RecallError::DataError(e.to_string()))?;
     }
     let mut conn = db::open_db(path).context("Failed to open database")?;
@@ -84,19 +67,17 @@ pub(crate) fn resolve_db_path(db_path: &Option<PathBuf>) -> Result<PathBuf> {
 }
 
 pub(crate) fn report_model_load(
-    loaded: Result<Arc<dyn Embed>, DegradedReason>,
+    loaded: EmbedderLoad,
     report_info: impl FnOnce(&str),
-) -> Result<Arc<dyn Embed>, DegradedReason> {
+) -> EmbedderLoad {
     loaded.inspect_err(|&reason| {
-        if let Some(note) = search_degraded_note(reason) {
-            report_info(&note);
-        }
+        report_info(&search_degraded_note(reason));
         reason.log_load_failure();
     })
 }
 
-pub(crate) fn search_degraded_note(reason: DegradedReason) -> Option<String> {
-    reason.user_note().map(|note| format!("note: {note}."))
+pub(crate) fn search_degraded_note(reason: DegradedReason) -> String {
+    format!("note: {}.", reason.user_note())
 }
 
 #[cfg(test)]

@@ -1,119 +1,115 @@
-use std::collections::HashSet;
 use std::path::Path;
-use std::result::Result as StdResult;
 
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction};
 use tracing::debug;
 
-use super::chunker;
+use super::chunker::{ChunkFormat, visit_chunks};
 use super::chunks::read_chunk_message;
-use super::diagnostics::{LogRead, read_log};
+use super::diagnostics::{LogRead, record_log_read};
 use super::insert_session_files;
-use crate::parser::{Source, parse_session_including_empty};
+use crate::db::{collect_present, execute_rows, read_rows, read_tuples};
+use crate::parser::{Source, parse_log};
 
-pub(super) fn backfill_rowid_ranges(conn: &mut Connection) -> Result<usize> {
-    let sessions: Vec<String> = conn
-        .prepare(
-            "SELECT DISTINCT s.session_id, s.timestamp FROM sessions s \
-             JOIN qa_chunks c ON c.session_id = s.session_id \
-             WHERE c.src_rowid_lo IS NULL",
-        )?
-        .query_map([], |row| {
-            row.get::<_, Option<i64>>(1)?;
-            row.get(0)
-        })?
-        .collect::<StdResult<_, _>>()?;
-
+fn backfill<T>(
+    conn: &mut Connection,
+    sessions: &[T],
+    mut update: impl FnMut(&Transaction, usize, &T) -> Result<bool>,
+) -> Result<usize> {
     if sessions.is_empty() {
         return Ok(0);
     }
-
     let tx = conn.transaction()?;
-    let mut backfilled = 0;
-    for session_id in &sessions {
-        let messages = tx
-            .prepare_cached(
-                "SELECT rowid, role, text FROM messages WHERE session_id = ? ORDER BY rowid",
-            )?
-            .query_map([session_id], |row| {
-                read_chunk_message(row, 0, |role| debug!(%role, session_id, "unknown role"))
-            })?
-            .filter_map(StdResult::transpose)
-            .collect::<StdResult<Vec<_>, _>>()?;
-        // Rows predating source ranges were stored at the original Q&A boundaries.
-        let mut chunks = Vec::new();
-        chunker::visit_qa_chunks(&messages, |chunk| chunks.push(chunk));
-        let mut chunks = chunks.into_iter();
-        drop(messages);
-        let rederived = chunks.len();
-        let updates = tx
-            .prepare_cached("SELECT id, content FROM qa_chunks WHERE session_id = ? ORDER BY id")?
-            .query_map([session_id], |row| {
-                let (id, content): (i64, String) = row.try_into()?;
-                Ok(chunks
-                    .next()
-                    .filter(|chunk| chunk.content == content)
-                    .map(|chunk| (chunk.src_rowid_lo, chunk.src_rowid_hi, id)))
-            })?
-            .collect::<StdResult<Vec<_>, _>>()?;
-        if updates.len() != rederived {
-            debug!(%session_id, stored = updates.len(), rederived, "rowid backfill skipped: count mismatch");
-            continue;
-        }
-        if updates.contains(&None) {
-            debug!(%session_id, "rowid backfill skipped: content mismatch");
-            continue;
-        }
-        for bounds in updates.into_iter().flatten() {
-            tx.execute(
-                "UPDATE qa_chunks SET src_rowid_lo = ?1, src_rowid_hi = ?2 WHERE id = ?3",
-                bounds,
-            )?;
-        }
-        backfilled += 1;
+    let mut marked = 0;
+    for (position, session) in sessions.iter().enumerate() {
+        marked += usize::from(update(&tx, position, session)?);
     }
-
     tx.commit()?;
-
-    Ok(backfilled)
+    Ok(marked)
 }
 
-pub(super) fn backfill_session_files<'a>(
+pub(super) fn backfill_rowid_ranges(conn: &mut Connection) -> Result<usize> {
+    let sessions: Vec<String> = read_rows(
+        conn,
+        "SELECT DISTINCT s.session_id, s.timestamp FROM sessions s \
+             JOIN qa_chunks c ON c.session_id = s.session_id \
+             WHERE c.src_rowid_lo IS NULL",
+        [],
+        |row| {
+            row.get::<_, Option<i64>>(1)?;
+            row.get(0)
+        },
+    )?;
+    backfill(conn, &sessions, |tx, _, session_id| {
+        let mut messages = tx.prepare_cached(
+            "SELECT rowid, role, text FROM messages WHERE session_id = ? ORDER BY rowid",
+        )?;
+        let messages: Vec<_> = collect_present(
+            messages.query_map([session_id], |row| read_chunk_message(row, 0, session_id))?,
+        )?;
+        let mut query = tx
+            .prepare_cached("SELECT id, content FROM qa_chunks WHERE session_id = ? ORDER BY id")?;
+        let mut stored = 0;
+        let mut rows = query
+            .query_map([session_id], |row| <(i64, String)>::try_from(row))?
+            .inspect(|_| stored += 1);
+        let mut updates = Vec::new();
+        let rederived = visit_chunks(&messages, ChunkFormat::Original, |text, lo, hi| {
+            if let Some((id, content)) = rows.next().transpose()?
+                && text == content
+            {
+                updates.push((lo, hi, id));
+            }
+            Ok(())
+        })?;
+        rows.try_for_each(|row| row.map(drop))?;
+        drop(messages);
+        if stored != rederived {
+            debug!(%session_id, stored, rederived, "rowid backfill skipped: count mismatch");
+            return Ok(false);
+        }
+        if updates.len() != stored {
+            debug!(%session_id, "rowid backfill skipped: content mismatch");
+            return Ok(false);
+        }
+        let mut update = tx.prepare_cached(
+            "UPDATE qa_chunks SET src_rowid_lo = ?1, src_rowid_hi = ?2 WHERE id = ?3",
+        )?;
+        execute_rows(&mut update, updates)?;
+        Ok(true)
+    })
+}
+
+pub(super) fn backfill_session_files(
     conn: &mut Connection,
-    inputs: impl Iterator<Item = &'a Path>,
+    is_input: impl Fn(&Path) -> bool,
     mut on_progress: impl FnMut(usize, usize),
 ) -> Result<usize> {
-    let sessions: Vec<(String, String, String)> = conn
-        .prepare("SELECT session_id, file_path, source FROM sessions WHERE files_scanned IS NULL")?
-        .query_map([], |row| row.try_into())?
-        .collect::<StdResult<_, _>>()?;
-    if sessions.is_empty() {
-        return Ok(0);
-    }
-
-    let inputs: HashSet<_> = inputs.collect();
-    let total = sessions.len();
-    let mut marked = 0;
-    let tx = conn.transaction()?;
-    for (done, (session_id, file_path, source)) in sessions.iter().enumerate() {
-        on_progress(done, total);
-        let path = Path::new(file_path);
-        let scanned = match Source::from_db(source) {
-            None => Vec::new(),
-            Some(_) if !inputs.contains(path) => continue,
-            Some(source) => match read_log(&tx, path, source, parse_session_including_empty)? {
-                LogRead::Parsed(parsed) => parsed.scanned_files,
-                LogRead::Empty => Vec::new(),
-                LogRead::Unreadable => continue,
-            },
-        };
-        insert_session_files(&tx, session_id, &scanned)?;
-        tx.prepare_cached("UPDATE sessions SET files_scanned = 1 WHERE session_id = ?")?
-            .execute([session_id])?;
-        marked += 1;
-    }
-    tx.commit()?;
-
-    Ok(marked)
+    let sessions: Vec<(String, String, String)> = read_tuples(
+        conn,
+        "SELECT session_id, file_path, source FROM sessions WHERE files_scanned IS NULL",
+    )?;
+    backfill(
+        conn,
+        &sessions,
+        |tx, done, (session_id, file_path, source)| {
+            on_progress(done, sessions.len());
+            let path = Path::new(file_path);
+            let scanned = match Source::from_db(source) {
+                None => Vec::new(),
+                Some(_) if !is_input(path) => return Ok(false),
+                Some(source) => {
+                    match record_log_read(tx, path, source, parse_log(path, source, None))? {
+                        LogRead::Parsed(parsed) => parsed.scanned_files,
+                        LogRead::Empty => Vec::new(),
+                        LogRead::Unreadable => return Ok(false),
+                    }
+                }
+            };
+            insert_session_files(tx, session_id, &scanned)?;
+            tx.prepare_cached("UPDATE sessions SET files_scanned = 1 WHERE session_id = ?")?
+                .execute([session_id])?;
+            Ok(true)
+        },
+    )
 }

@@ -1,4 +1,3 @@
-use crate::commands::build_markdown;
 use crate::envelope::{CommandOutput, Note};
 use crate::error::RecallError;
 use anyhow::Result;
@@ -18,18 +17,35 @@ pub(super) fn render_doctor_report(
     checks: &[DoctorCheck],
     orphan_repair: Option<&Result<usize>>,
     recovery: Option<&Result<(), RecallError>>,
-) -> CommandOutput {
-    let mut notes: Vec<_> = checks
-        .iter()
-        .filter_map(|(name, status)| match status {
-            CheckStatus::Fail(_, remedy) => Some(Note::shown(format!("{name}: {remedy}"))),
-            _ => None,
-        })
-        .collect();
+) -> Result<CommandOutput> {
+    let mut notes = Vec::new();
+    let mut check_lines = String::new();
     let mut checks_json = Vec::with_capacity(checks.len());
-    // Check health is reported separately from any later repair errors.
-    let healthy = notes.is_empty();
-    let markdown = build_markdown(|buf| {
+    for (name, status) in checks {
+        let (detail, remedy) = match status {
+            CheckStatus::Pass => {
+                writeln!(check_lines, "  {name} [ok]")?;
+                (None, None)
+            }
+            CheckStatus::Info(detail) => {
+                writeln!(check_lines, "  {name} [ok] {detail}")?;
+                (Some(detail), None)
+            }
+            CheckStatus::Fail(detail, remedy) => {
+                writeln!(check_lines, "  {name} [FAIL] {detail} -> {remedy}")?;
+                notes.push(Note::shown(format!("{name}: {remedy}")));
+                (Some(detail), Some(remedy))
+            }
+        };
+        checks_json.push(serde_json::json!({
+            "name": name, "ok": remedy.is_none(), "detail": detail, "remedy": remedy,
+        }));
+    }
+    let healthy = !checks.is_empty() && notes.is_empty();
+    let mut buf = String::new();
+    if checks.is_empty() {
+        notes.push(Note::shown("no index: run `recall index`"));
+    } else {
         writeln!(
             buf,
             "Health: {}",
@@ -53,30 +69,11 @@ pub(super) fn render_doctor_report(
             }
             None => {}
         }
-        for (name, status) in checks {
-            let (detail, remedy) = match status {
-                CheckStatus::Pass => (None, None),
-                CheckStatus::Info(detail) => (Some(detail), None),
-                CheckStatus::Fail(detail, remedy) => (Some(detail), Some(remedy)),
-            };
-            let ok = remedy.is_none();
-            write!(buf, "  {name} [{}]", if ok { "ok" } else { "FAIL" })?;
-            if let Some(detail) = detail {
-                write!(buf, " {detail}")?;
-            }
-            if let Some(remedy) = remedy {
-                write!(buf, " -> {remedy}")?;
-            }
-            writeln!(buf)?;
-            checks_json.push(serde_json::json!({
-                "name": name, "ok": ok, "detail": detail, "remedy": remedy,
-            }));
-        }
+        buf.push_str(&check_lines);
         if verbose {
             writeln!(buf, "DB: {}", path.display())?;
         }
-        Ok(())
-    });
+    }
     let data = serde_json::json!({
         "healthy": healthy,
         "checks": checks_json,
@@ -84,5 +81,5 @@ pub(super) fn render_doctor_report(
         "model_recovered": recovery.map(Result::is_ok),
         "model_recovery_retryable": recovery.and_then(|r| r.as_ref().err()).map(RecallError::retryable),
     });
-    CommandOutput::with_notes(markdown, data, !notes.is_empty(), notes)
+    Ok(CommandOutput::with_warnings(buf, data, notes))
 }

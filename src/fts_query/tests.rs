@@ -1,7 +1,8 @@
+use crate::test_support::TestSql as _;
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::db::setup_test_db;
+use crate::db::{read_column, setup_test_db};
 
 #[test]
 fn fts_quote_wraps_the_term_and_doubles_literal_quotes() {
@@ -23,27 +24,35 @@ fn script_boundaries_resume_after_quotes_and_reset_at_other_characters() {
 
 fn setup_fts_db() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
+    conn.batch(
         "CREATE VIRTUAL TABLE messages USING fts5(session_id UNINDEXED, content);
              INSERT INTO messages VALUES ('login', 'authentication login session');
              INSERT INTO messages VALUES ('authz', 'authorization permission role');
              INSERT INTO messages VALUES ('audit', 'audit logging trace');
              CREATE VIRTUAL TABLE messages_vocab USING fts5vocab(messages, row);",
-    )
-    .unwrap();
+    );
     conn
 }
 
 fn index_with_messages(texts: &[&str]) -> (tempfile::TempDir, Connection) {
     let (dir, conn) = setup_test_db();
-    for text in texts {
-        conn.execute(
-            "INSERT INTO messages (session_id, role, text) VALUES (?1, 'user', ?1)",
-            [text],
-        )
-        .unwrap();
+    for &text in texts {
+        conn.seed_message(text, "user", text);
     }
     (dir, conn)
+}
+
+fn plain_match(conn: &Connection, query: &str) -> anyhow::Result<Option<String>> {
+    Ok(plain_query(conn, query)?.and_then(|plan| plan.match_query))
+}
+
+#[track_caller]
+fn assert_match_query(conn: &Connection, query: &str, expected: Option<&str>) {
+    assert_eq!(
+        plain_match(conn, query).unwrap().as_deref(),
+        expected,
+        "{query:?}"
+    );
 }
 
 #[test]
@@ -72,11 +81,7 @@ fn short_words_expand_using_literal_bounded_prefixes_in_the_trigram_vocabulary()
         ("設", Some(r#"("設定を" OR "設計書")"#)),
         ("zz", None),
     ] {
-        assert_eq!(
-            prepare_match_query(&conn, query).unwrap().as_deref(),
-            expected,
-            "{query:?}"
-        );
+        assert_match_query(&conn, query, expected);
     }
 }
 
@@ -86,13 +91,7 @@ const FTS5_VOCAB_TERM_LE: u32 = 0x0400;
 #[test]
 fn the_vocabulary_lookup_hands_both_bounds_of_its_range_to_the_vocabulary_table() {
     let (_dir, conn) = setup_test_db();
-    let plan: String = conn
-        .query_row(
-            &format!("EXPLAIN QUERY PLAN {}", VOCAB_LOOKUP_SQL),
-            ["ab", "ac"],
-            |row| row.get(3),
-        )
-        .unwrap();
+    let plan = &conn.query_plan(VOCAB_LOOKUP_SQL, ["ab", "ac"])[0];
     let idx_num: u32 = plan
         .split_once("VIRTUAL TABLE INDEX ")
         .and_then(|(_, rest)| rest.split(':').next())
@@ -105,107 +104,82 @@ fn the_vocabulary_lookup_hands_both_bounds_of_its_range_to_the_vocabulary_table(
 #[test]
 fn plain_query_normalization_produces_the_expression_sent_to_sqlite() {
     let conn = setup_fts_db();
-    for (query, expected) in [
-        ("NEAR(a b) hello", r#""hello""#),
-        (r#"not"alpha""#, r#""not" AND "alpha""#),
-        (r#"NEAR("x ) y" secret) hello"#, r#""hello""#),
-        ("neAr/3 alpha beta", r#""alpha" AND "beta""#),
-        ("neAr(out (inside) after) end", r#""after" AND "end""#),
-        ("NEAR/3(a b c) hello", r#""hello""#),
-        (r#"NEAR("x ) y" z) hello"#, r#""hello""#),
-        ("foo OR NEAR(bar baz)", r#""foo""#),
-        ("^+hello", r#""hello""#),
-        ("字aあア", r#""字aあア""#),
-        ("abc 字xあア", r#""abc""#),
-        ("123漢字語", r#""123" AND "漢字語""#),
-        ("rate-limit std::io", r#""rate-limit" AND "std::io""#),
-        ("unbalanced\"", r#""unbalanced""#),
-        ("alpha AND ^", r#""alpha""#),
-        ("alpha AND NEAR(hidden)", r#""alpha""#),
-        ("alpha OR NOT beta", r#""alpha" AND "beta""#),
-        (
-            "alpha AND NEAR(hidden) ^ beta",
-            r#""alpha" AND "AND" AND "beta""#,
-        ),
-        (r#"alpha AND """#, r#""alpha" AND "AND""#),
-        ("foo AND bar", r#""foo" AND "AND" AND "bar""#),
-        ("foo OR bar", r#""foo" AND "bar""#),
-        ("foo or bar", r#""foo" AND "bar""#),
-        ("NOT secret", r#""secret""#),
-        ("Not secret", r#""secret""#),
-        ("foo OR", r#""foo""#),
-        ("foo AND OR bar", r#""foo" AND "bar""#),
-        ("NOT foo NOT", r#""foo""#),
-        ("AND foo bar", r#""foo" AND "bar""#),
-        (r#""login session" audit"#, r#""login session" AND "audit""#),
-        (r#""to be or not to be""#, r#""to be or not to be""#),
-        (r#"("login session")"#, r#""login session""#),
-        (
-            r#"key:"some value" (foo)"#,
-            r#""key:" AND "some value" AND "foo""#,
-        ),
-        (r#""foo bar-baz" qux"#, r#""foo bar-baz" AND "qux""#),
-        (r#"alpha "beta gamma"#, r#""alpha" AND "beta gamma""#),
+    for (query, terms) in [
+        ("NEAR(a b) hello", &["hello"][..]),
+        (r#"NEAR("x ) y" secret) hello"#, &["hello"]),
+        ("NEAR/3(a b c) hello", &["hello"]),
+        (r#"NEAR("x ) y" z) hello"#, &["hello"]),
+        ("^+hello", &["hello"]),
+        ("foo OR bar", &["foo", "bar"]),
+        ("foo or bar", &["foo", "bar"]),
+        ("foo AND OR bar", &["foo", "bar"]),
+        ("AND foo bar", &["foo", "bar"]),
+        ("foo OR NEAR(bar baz)", &["foo"]),
+        ("foo OR", &["foo"]),
+        ("NOT foo NOT", &["foo"]),
+        ("neAr/3 alpha beta", &["alpha", "beta"]),
+        ("alpha OR NOT beta", &["alpha", "beta"]),
+        ("alpha AND ^", &["alpha"]),
+        ("alpha AND NEAR(hidden)", &["alpha"]),
+        ("NOT secret", &["secret"]),
+        ("Not secret", &["secret"]),
+        (r#"not"alpha""#, &["not", "alpha"]),
+        ("neAr(out (inside) after) end", &["after", "end"]),
+        ("字aあア", &["字aあア"]),
+        ("abc 字xあア", &["abc"]),
+        ("123漢字語", &["123", "漢字語"]),
+        ("rate-limit std::io", &["rate-limit", "std::io"]),
+        (r#"unbalanced""#, &["unbalanced"]),
+        ("alpha AND NEAR(hidden) ^ beta", &["alpha", "AND", "beta"]),
+        (r#"alpha AND """#, &["alpha", "AND"]),
+        ("foo AND bar", &["foo", "AND", "bar"]),
+        (r#""login session" audit"#, &["login session", "audit"]),
+        (r#""to be or not to be""#, &["to be or not to be"]),
+        (r#"("login session")"#, &["login session"]),
+        (r#"key:"some value" (foo)"#, &["key:", "some value", "foo"]),
+        (r#""foo bar-baz" qux"#, &["foo bar-baz", "qux"]),
+        (r#"alpha "beta gamma"#, &["alpha", "beta gamma"]),
     ] {
-        assert_eq!(
-            prepare_match_query(&conn, query).unwrap().as_deref(),
-            Some(expected),
-            "{query:?}"
-        );
+        let expression = format!(r#""{}""#, terms.join(r#"" AND ""#));
+        assert_match_query(&conn, query, Some(&expression));
     }
 }
 
 #[test]
-fn empty_input_no_searchable_terms_and_no_trigram_have_distinct_results() {
+fn empty_or_discarded_terms_skip_search_but_short_terms_retain_embedding_text() {
     let conn = setup_fts_db();
-    for (inputs, expected) in [
-        (&["", "  "][..], Err(SanitizeError::EmptyInput)),
-        (
-            &["^", "NOT", "AND OR NOT", "NEAR(a b hello"],
-            Err(SanitizeError::NoSearchableTerms),
-        ),
-        (&["zz", r#""""#, r#""xy""#], Ok(None)),
-    ] {
-        for query in inputs {
-            assert_eq!(prepare_match_query(&conn, query), expected, "{query:?}");
-        }
+    for query in ["", "  ", "^", "NOT", "AND OR NOT", "NEAR(a b hello"] {
+        assert!(plain_query(&conn, query).unwrap().is_none(), "{query:?}");
+    }
+    for query in ["zz", r#""""#, r#""xy""#] {
+        let plan = plain_query(&conn, query).unwrap().unwrap();
+        assert_eq!((plan.match_query, plan.embed_text.as_ref()), (None, query));
     }
 }
 
 #[test]
-fn prepare_match_query_surfaces_vocab_errors() {
+fn plain_match_surfaces_vocab_errors() {
     let conn = Connection::open_in_memory().unwrap();
-    conn.execute("CREATE TABLE messages_vocab(term TEXT)", [])
-        .unwrap();
+    conn.batch("CREATE TABLE messages_vocab(term TEXT)");
     for term in ["au", "alpha", r#""xy""#] {
-        assert!(
-            matches!(
-                prepare_match_query(&conn, term),
-                Err(SanitizeError::VocabLookupFailed(_))
-            ),
-            "{term}"
-        );
+        let error = plain_match(&conn, term).unwrap_err();
+        assert!(error.is::<VocabLookupError>(), "{term}: {error:#}");
     }
 }
 
 #[test]
 fn short_terms_count_toward_the_budget_but_only_trigrams_join_the_match_in_query_order() {
     let conn = setup_fts_db();
-    conn.execute(
-        "INSERT INTO messages(content) VALUES ('設定を 設定の 設定 テスト xy abc abd ab')",
-        [],
-    )
-    .unwrap();
-    assert_eq!(
-        prepare_match_query(&conn, "GitHub 設定 テス xy ab Actions")
-            .unwrap()
-            .as_deref(),
+    conn.batch("INSERT INTO messages(content) VALUES ('設定を 設定の 設定 テスト xy abc abd ab')");
+    assert_match_query(
+        &conn,
+        "GitHub 設定 テス xy ab Actions",
         Some(
-            r#""GitHub" AND ("設定の" OR "設定を") AND "テスト" AND ("abc" OR "abd") AND "Actions""#
-        )
+            r#""GitHub" AND ("設定の" OR "設定を") AND "テスト" AND ("abc" OR "abd") AND "Actions""#,
+        ),
     );
-    assert_eq!(prepare_match_query(&conn, "xy").unwrap(), None);
-    let query = prepare_match_query(&conn, "au login").unwrap().unwrap();
+    assert_match_query(&conn, "xy", None);
+    let query = plain_match(&conn, "au login").unwrap().unwrap();
     assert_eq!(
         matched_session_ids(&conn, &query),
         BTreeSet::from(["login".to_owned()])
@@ -214,48 +188,40 @@ fn short_terms_count_toward_the_budget_but_only_trigrams_join_the_match_in_query
 
 #[test]
 fn a_hundred_vocab_combinations_expand_and_overflow_leaves_only_fixed_words() {
-    // With at most 25 terms per lookup, no product from the SQL path equals the prime 101.
-    assert_eq!(bounded_combinations(1, 101), None);
     let conn = setup_fts_db();
     for i in 0..10 {
-        conn.execute(
+        conn.run(
             "INSERT INTO messages(content) VALUES (?1)",
             [format!("aa{i} bb{i}")],
-        )
-        .unwrap();
+        );
     }
     let query = "Rust aa bb zz Actions";
-    let at_cap = prepare_match_query(&conn, query).unwrap().unwrap();
+    let at_cap = plain_match(&conn, query).unwrap().unwrap();
     assert!(at_cap.starts_with(r#""Rust" AND ("aa0" OR "#), "{at_cap}");
     assert!(at_cap.ends_with(r#""bb9") AND "Actions""#), "{at_cap}");
     assert_eq!(at_cap.matches(" OR ").count(), 18);
-    // The extra word counts toward the budget although SQLite cannot match it as a trigram.
-    conn.execute("INSERT INTO messages(content) VALUES ('aa')", [])
-        .unwrap();
-    assert_eq!(
-        prepare_match_query(&conn, query).unwrap().as_deref(),
-        Some(r#""Rust" AND "Actions""#)
-    );
-    assert_eq!(prepare_match_query(&conn, "aa bb zz").unwrap(), None);
+    conn.batch("INSERT INTO messages(content) VALUES ('aa')");
+    assert_match_query(&conn, query, Some(r#""Rust" AND "Actions""#));
+    assert_match_query(&conn, "aa bb zz", None);
 
-    conn.execute_batch(
+    conn.batch(
         "CREATE TEMP VIEW messages_vocab AS SELECT term, cnt FROM main.messages_vocab
          UNION ALL SELECT CAST(x'7a7a61ff' AS TEXT), 1;",
-    )
-    .unwrap();
-    assert!(matches!(
-        prepare_match_query(&conn, query),
-        Err(SanitizeError::VocabLookupFailed(_))
-    ));
+    );
+    assert!(
+        plain_match(&conn, query)
+            .unwrap_err()
+            .is::<VocabLookupError>()
+    );
 }
 
 fn matched_session_ids(conn: &Connection, fts_query: &str) -> BTreeSet<String> {
-    let mut stmt = conn
-        .prepare("SELECT DISTINCT session_id FROM messages WHERE messages MATCH ?1")
-        .unwrap();
-    stmt.query_map([fts_query], |row| row.get(0))
-        .and_then(|rows| rows.collect())
-        .unwrap_or_else(|e| panic!("MATCH rejected {fts_query:?}: {e}"))
+    read_column(
+        conn,
+        "SELECT DISTINCT session_id FROM messages WHERE messages MATCH ?1",
+        [fts_query],
+    )
+    .unwrap_or_else(|e| panic!("MATCH rejected {fts_query:?}: {e}"))
 }
 
 #[test]
@@ -268,9 +234,7 @@ fn the_factored_match_string_finds_the_same_sessions_as_the_product_of_its_claus
         "設定を テストをした",
         "Python 設定を テストした",
     ]);
-    let factored = prepare_match_query(&conn, "Rust 設定 テス")
-        .unwrap()
-        .unwrap();
+    let factored = plain_match(&conn, "Rust 設定 テス").unwrap().unwrap();
     let product = r#"("Rust" AND "設定を" AND "テスト") OR ("Rust" AND "設定を" AND "テスタ") OR ("Rust" AND "設定の" AND "テスト") OR ("Rust" AND "設定の" AND "テスタ")"#;
     assert!(product.matches(" OR ").count() > factored.matches(" OR ").count());
     let from_product = matched_session_ids(&conn, product);

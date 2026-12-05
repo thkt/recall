@@ -33,7 +33,7 @@ use clap::error::ErrorKind as ClapErrorKind;
 use clap::{Parser, Subcommand};
 
 use crate::envelope::CommandOutput;
-use crate::error::{ErrorCode, RecallError, download_error};
+use crate::error::{ErrorCode, RecallError};
 
 const LOG_FILTER_VERBOSE: &str = "recall=info";
 const LOG_FILTER_DEFAULT: &str = "recall=warn";
@@ -66,16 +66,10 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Parse, chunk, and embed new session logs (incremental).
-    Index {
-        #[command(flatten)]
-        embed_flags: commands::index::EmbedFlags,
-    },
+    Index(embedding::EmbedOptions),
     /// Re-parse and re-embed every present session; a missing or unreadable
     /// source root keeps its existing index.
-    Rebuild {
-        #[command(flatten)]
-        embed_flags: commands::index::EmbedFlags,
-    },
+    Rebuild(embedding::EmbedOptions),
     /// Manage the embedding model.
     #[command(subcommand)]
     Model(ModelCommand),
@@ -113,7 +107,8 @@ enum Command {
         /// to a `qa_chunks` row (the orphan_embeddings fault), and download and
         /// verify the selected model (~558 MB for the default) when it is missing
         /// or fails its check, then re-run the checks so the verdict reflects the
-        /// repaired state. An index whose model identity check fails gets neither.
+        /// repaired state. A model identity mismatch skips both repairs. An unreadable
+        /// identity skips orphan repair but still permits model recovery.
         #[arg(long)]
         fix: bool,
     },
@@ -149,15 +144,13 @@ fn expand_shorthand(args: &mut Vec<OsString>) {
 
 fn parse_cli(mut args: Vec<OsString>) -> Result<Cli, ExitCode> {
     expand_shorthand(&mut args);
-    Cli::try_parse_from(args).map_err(|e| handle_parse_error(&e))
-}
-
-fn handle_parse_error(err: &clap::Error) -> ExitCode {
-    let _ = err.print();
-    match err.kind() {
-        ClapErrorKind::DisplayHelp => ExitCode::SUCCESS,
-        _ => ExitCode::from(ErrorCode::UsageError as u8),
-    }
+    Cli::try_parse_from(args).map_err(|err| {
+        let _ = err.print();
+        match err.kind() {
+            ClapErrorKind::DisplayHelp => ExitCode::SUCCESS,
+            _ => ExitCode::from(ErrorCode::UsageError as u8),
+        }
+    })
 }
 
 fn run(cli: Cli) -> Result<CommandOutput> {
@@ -169,9 +162,7 @@ fn run(cli: Cli) -> Result<CommandOutput> {
         LOG_FILTER_DEFAULT
     };
     init_subscriber(default_filter);
-    dispatch(cli, &model::HOST, || {
-        download_and_verify_model().map_err(|e| download_error(&e))
-    })
+    dispatch(cli, &model::HOST, download_and_verify_model)
 }
 
 fn dispatch(
@@ -179,12 +170,13 @@ fn dispatch(
     host: &ModelHost<'_>,
     download: impl FnOnce() -> Result<(), RecallError>,
 ) -> Result<CommandOutput> {
+    let db_path = || commands::resolve_db_path(&cli.db_path);
     match cli.command {
-        Some(Command::Index { embed_flags }) => {
-            commands::index::index_and_report(&cli.db_path, false, &embed_flags, host)
+        Some(Command::Index(options)) => {
+            commands::index::index_and_report(&cli.db_path, false, options, host)
         }
-        Some(Command::Rebuild { embed_flags }) => {
-            commands::index::index_and_report(&cli.db_path, true, &embed_flags, host)
+        Some(Command::Rebuild(options)) => {
+            commands::index::index_and_report(&cli.db_path, true, options, host)
         }
         Some(Command::Model(ModelCommand::Serve)) => {
             model::resident::serve(host)?;
@@ -210,15 +202,15 @@ fn dispatch(
             session_id,
             chunk,
             window,
-        }) => commands::show::run_show(&session_id, cli.verbose, chunk, window, &cli.db_path),
+        }) => commands::show::run_show(&session_id, cli.verbose, chunk, window, &db_path()?),
         Some(Command::Classify { all, dry_run }) => {
-            commands::classify::run_classify(all, dry_run, &cli.db_path)
+            commands::classify::run_classify(all, dry_run, &db_path()?)
         }
         Some(Command::Status) => {
-            commands::status::run_status_with(cli.verbose, &cli.db_path, || host.artifacts_ready())
+            commands::status::run_status_with(cli.verbose, &db_path()?, || host.artifacts_ready())
         }
         Some(Command::Doctor { fix }) => {
-            commands::doctor::run_doctor(cli.verbose, fix, &cli.db_path, host, download)
+            commands::doctor::run_doctor(cli.verbose, fix, &db_path()?, host, download)
         }
         None => Err(RecallError::Usage(
             "A search query is required. Usage: recall search \"query\" or recall index".to_owned(),

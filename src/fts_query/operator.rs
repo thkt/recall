@@ -1,28 +1,30 @@
+use crate::error::RecallError;
+use itertools::Itertools;
 use std::iter::Peekable;
 
 use super::{
-    FTS5_OPERATORS, KeywordQuery, MIN_TRIGRAM_TERM_CHARS, Piece, fts_quote, join_group, scan_pieces,
+    FTS5_OPERATORS, KeywordQuery, MIN_TRIGRAM_TERM_CHARS, Piece, fts_quote, has_trigram,
+    join_group, scan_pieces,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct QuerySyntaxError(String);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Token<'q> {
-    Open,
-    Close,
+#[derive(Clone, Copy)]
+enum Junction {
     And,
     Or,
-    Not,
-    Term(&'q str),
 }
 
 enum Node<'q> {
     Term(&'q str),
-    And(Vec<Node<'q>>),
-    Or(Vec<Node<'q>>),
-    Not(Box<Node<'q>>, Vec<Node<'q>>),
+    Group(Junction, Vec<Node<'q>>),
+    Not(Vec<Node<'q>>),
+}
+
+fn group<T>(mut items: Vec<T>, join: impl FnOnce(Vec<T>) -> T) -> Option<T> {
+    if items.len() > 1 {
+        Some(join(items))
+    } else {
+        items.pop()
+    }
 }
 
 const MAX_PAREN_DEPTH: usize = 32;
@@ -32,73 +34,59 @@ struct Parser<I: Iterator> {
     depth: usize,
 }
 
-impl<'q, I: Iterator<Item = Token<'q>>> Parser<I> {
-    fn list(
-        &mut self,
-        separator: &Token<'q>,
-        item: fn(&mut Self) -> Result<Option<Node<'q>>, QuerySyntaxError>,
-        join: fn(Vec<Node<'q>>) -> Node<'q>,
-    ) -> Result<Option<Node<'q>>, QuerySyntaxError> {
+impl<'q, I: Iterator<Item = Piece<'q>>> Parser<I> {
+    fn list(&mut self, junction: Junction) -> Result<Option<Node<'q>>, RecallError> {
+        let separator = Piece::Word(match junction {
+            Junction::Or => "OR",
+            Junction::And => "AND",
+        });
         let mut items = Vec::new();
         loop {
-            if self.tokens.next_if_eq(separator).is_some() {
+            if self.tokens.next_if_eq(&separator).is_some() {
                 continue;
             }
-            match item(self)? {
-                Some(node) => items.push(node),
-                None => break,
-            }
+            let item = match junction {
+                Junction::Or => self.list(Junction::And)?,
+                Junction::And => self.not()?,
+            };
+            let Some(item) = item else { break };
+            items.push(item);
         }
-        Ok(match items.len() {
-            0 => None,
-            1 => items.pop(),
-            _ => Some(join(items)),
-        })
+        Ok(group(items, |nodes| Node::Group(junction, nodes)))
     }
 
-    fn or(&mut self) -> Result<Option<Node<'q>>, QuerySyntaxError> {
-        self.list(&Token::Or, Self::and, Node::Or)
-    }
-
-    fn and(&mut self) -> Result<Option<Node<'q>>, QuerySyntaxError> {
-        self.list(&Token::And, Self::not, Node::And)
-    }
-
-    fn not(&mut self) -> Result<Option<Node<'q>>, QuerySyntaxError> {
-        let Some(left) = self.primary()? else {
-            if self.tokens.peek() == Some(&Token::Not) {
-                return Err(QuerySyntaxError("NOT needs a term on its left".to_owned()));
-            }
-            return Ok(None);
-        };
-        let mut excluded = Vec::new();
-        while self.tokens.next_if_eq(&Token::Not).is_some() {
-            excluded.extend(self.primary()?);
+    fn not(&mut self) -> Result<Option<Node<'q>>, RecallError> {
+        let left = self.primary()?;
+        let not = Piece::Word("NOT");
+        if self.tokens.peek() != Some(&not) {
+            return Ok(left);
         }
-        Ok(Some(if excluded.is_empty() {
-            left
-        } else {
-            Node::Not(Box::new(left), excluded)
-        }))
+        let left =
+            left.ok_or_else(|| RecallError::QuerySyntax("NOT needs a term on its left".into()))?;
+        let mut operands = vec![left];
+        while self.tokens.next_if_eq(&not).is_some() {
+            operands.extend(self.primary()?);
+        }
+        Ok(group(operands, Node::Not))
     }
 
-    fn primary(&mut self) -> Result<Option<Node<'q>>, QuerySyntaxError> {
+    fn primary(&mut self) -> Result<Option<Node<'q>>, RecallError> {
         loop {
             match self
                 .tokens
-                .next_if(|t| matches!(t, Token::Term(_) | Token::Open))
+                .next_if(|t| matches!(t, Piece::Literal(_) | Piece::Word("(")))
             {
-                Some(Token::Term(text)) => return Ok(Some(Node::Term(text))),
-                Some(Token::Open) => {
+                Some(Piece::Literal(text)) => return Ok(Some(Node::Term(text))),
+                Some(Piece::Word("(")) => {
                     if self.depth == MAX_PAREN_DEPTH {
-                        return Err(QuerySyntaxError(format!(
+                        return Err(RecallError::QuerySyntax(format!(
                             "parentheses nest deeper than {MAX_PAREN_DEPTH} levels"
                         )));
                     }
                     self.depth += 1;
-                    let inner = self.or()?;
+                    let inner = self.list(Junction::Or)?;
                     self.depth -= 1;
-                    self.tokens.next_if_eq(&Token::Close);
+                    self.tokens.next_if_eq(&Piece::Word(")"));
                     if inner.is_some() {
                         return Ok(inner);
                     }
@@ -121,7 +109,7 @@ impl Node<'_> {
         &self,
         scope: Scope,
         query: &mut KeywordQuery,
-    ) -> Result<Option<String>, QuerySyntaxError> {
+    ) -> Result<Option<String>, RecallError> {
         match self {
             Self::Term(text) => {
                 if scope != Scope::Excluded {
@@ -131,24 +119,26 @@ impl Node<'_> {
                     }
                     text_out.push_str(text);
                 }
-                Ok((text.chars().count() >= MIN_TRIGRAM_TERM_CHARS).then(|| fts_quote(text)))
+                Ok(has_trigram(text).then(|| fts_quote(text)))
             }
-            Self::And(nodes) => Ok(join_group(Self::render_all(nodes, scope, query)?, " AND ")),
-            Self::Or(nodes) => {
-                let branch = if scope == Scope::Required {
-                    Scope::Alternative
-                } else {
-                    scope
+            Self::Group(junction, nodes) => {
+                let (separator, branch) = match (junction, scope) {
+                    (Junction::And, _) => (" AND ", scope),
+                    (Junction::Or, Scope::Required) => (" OR ", Scope::Alternative),
+                    (Junction::Or, _) => (" OR ", scope),
                 };
-                Ok(join_group(Self::render_all(nodes, branch, query)?, " OR "))
+                Self::render_all(nodes, branch, query)
+                    .process_results(|parts| join_group(parts, separator))
             }
-            Self::Not(left, excluded) => {
+            Self::Not(operands) => {
+                let (left, excluded) = operands.split_first().expect("NOT has a left operand");
                 let Some(left) = left.render(scope, query)? else {
-                    return Err(QuerySyntaxError(format!(
+                    return Err(RecallError::QuerySyntax(format!(
                         "NOT needs a left term of at least {MIN_TRIGRAM_TERM_CHARS} characters"
                     )));
                 };
-                let rights = Self::render_all(excluded, Scope::Excluded, query)?;
+                let rights: Vec<_> =
+                    Self::render_all(excluded, Scope::Excluded, query).try_collect()?;
                 let mut rendered = "(".repeat(rights.len());
                 rendered.push_str(&left);
                 for right in &rights {
@@ -168,18 +158,14 @@ impl Node<'_> {
         nodes: &[Self],
         scope: Scope,
         query: &mut KeywordQuery,
-    ) -> Result<Vec<String>, QuerySyntaxError> {
-        let mut parts = Vec::new();
-        for node in nodes {
-            parts.extend(node.render(scope, query)?);
-        }
-        Ok(parts)
+    ) -> impl Iterator<Item = Result<String, RecallError>> {
+        nodes
+            .iter()
+            .filter_map(move |node| node.render(scope, query).transpose())
     }
 }
 
-pub fn prepare_operator_query(
-    query: &str,
-) -> Result<Option<KeywordQuery<'static>>, QuerySyntaxError> {
+pub fn prepare_operator_query(query: &str) -> Result<Option<KeywordQuery<'static>>, RecallError> {
     let pieces = scan_pieces(query, |c| matches!(c, '(' | ')')).map(|(_, piece)| piece);
     if !pieces
         .clone()
@@ -189,29 +175,24 @@ pub fn prepare_operator_query(
     }
     let mut depth = 0usize;
     let tokens = pieces.filter_map(move |piece| {
-        let token = match piece {
-            Piece::Word("(") => {
-                depth += 1;
-                Token::Open
+        match piece {
+            Piece::Word("(") => depth += 1,
+            Piece::Word(")") => depth = depth.checked_sub(1)?,
+            Piece::Word(word) if !FTS5_OPERATORS.contains(&word) => {
+                let term = word.trim_start_matches(['^', '+', '-']);
+                return (!term.is_empty()).then_some(Piece::Literal(term));
             }
-            Piece::Word(")") => {
-                depth = depth.checked_sub(1)?;
-                Token::Close
-            }
-            Piece::Word("AND") => Token::And,
-            Piece::Word("OR") => Token::Or,
-            Piece::Word("NOT") => Token::Not,
-            Piece::Word(word) => Token::Term(word.trim_start_matches(['^', '+', '-'])),
-            Piece::Phrase(text) => Token::Term(text),
-        };
-        (token != Token::Term("")).then_some(token)
+            Piece::Literal("") => return None,
+            _ => {}
+        }
+        Some(piece)
     });
     let mut parser = Parser {
         tokens: tokens.peekable(),
         depth: 0,
     };
     let mut plan = KeywordQuery::default();
-    if let Some(tree) = parser.or()? {
+    if let Some(tree) = parser.list(Junction::Or)? {
         plan.match_query = tree.render(Scope::Required, &mut plan)?;
     }
     Ok(Some(plan))

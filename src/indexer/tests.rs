@@ -1,44 +1,88 @@
+use crate::test_support::TestSql as _;
+use crate::test_support::permissions::temporary_mode;
 mod archive;
+mod chunk_states;
 mod refresh;
 mod reuse;
 
 use std::ffi::OsString;
-use std::iter;
+use std::io::ErrorKind;
 use std::slice;
 use std::time::{Duration, SystemTime};
 
 use super::*;
 use crate::classify::reclassify_sessions;
-use crate::db::{
-    collect_strings, open_db, seed_chunk, seed_chunk_vector, seed_session, seed_session_file,
-    setup_test_db,
-};
-use crate::embedder::{EmbedOptions, MockEmbedder, embed_pending, embed_pending_observed};
+use crate::db::{embeddings, open_db, read_tuples, setup_test_db};
+use crate::embedder::{MockEmbedder, embed_pending};
 use crate::embedding::EMBEDDING_DIMS;
 use crate::index_observer::{recording, stable_lines};
-use crate::parser::LineDiagnostics;
-use crate::test_support::LOG_THAT_EDITS_A_FILE;
-use crate::test_support::counts::scan_counts;
-use rusqlite::types::{Type, Value as SqlValue};
+use crate::test_support::counts::{FILE_OUTCOMES, completed_counts};
+use crate::test_support::{
+    LOG_THAT_EDITS_A_FILE, SessionLogs, append_log, rewrite_with_mtime, seed_text_vector,
+    stored_session_rows,
+};
+use crate::test_support::{claude, diagnostic, files};
+use rusqlite::types::Type;
 use tempfile::TempDir;
 
-impl<'a> IndexOptions<'a> {
-    pub(crate) fn incremental(claude_dir: &'a Path, codex_dir: &'a Path) -> Self {
-        Self {
-            force: false,
-            claude_dir,
-            codex_dir,
-            codex_archived_dir: None,
-        }
+struct IndexedPass {
+    scan: IndexStats,
+    counts: serde_json::Value,
+}
+
+impl IndexStats {
+    #[track_caller]
+    fn assert_skipped(&self, expected: &[(Source, SkippedReason, usize)]) {
+        let actual: Vec<_> = self
+            .skipped_roots
+            .iter()
+            .map(|s| (s.source, s.reason, s.preserved_sessions))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[track_caller]
+    fn assert_sessions(&self, indexed: usize, preserved: usize, stored: usize) {
+        assert_eq!(self.indexed, indexed, "indexed sessions");
+        assert_eq!(self.preserved_embedded, preserved, "preserved embeddings");
+        assert_eq!(self.total_sessions, stored, "stored sessions");
     }
 }
 
-pub(crate) fn index_from_dirs(
-    conn: &mut Connection,
-    opts: &IndexOptions,
-    embed_capable: bool,
-) -> Result<IndexStats> {
-    index_from_dirs_observed(conn, opts, embed_capable, &Observer::default())
+impl IndexOptions {
+    pub(crate) fn for_roots(claude_dir: &Path, codex_dir: &Path, force: bool) -> Self {
+        Self {
+            force,
+            claude_dir: claude_dir.into(),
+            codex_dir: codex_dir.into(),
+            codex_archived_dir: None,
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn scan(&self, conn: &mut Connection, embed_capable: bool) -> IndexStats {
+        index_from_dirs_observed(conn, self, embed_capable, &Observer::default()).unwrap()
+    }
+
+    fn scan_and_chunk(&self, conn: &mut Connection, embed_capable: bool) -> IndexedPass {
+        let observer = Observer::default();
+        let scan = index_from_dirs_observed(conn, self, embed_capable, &observer).unwrap();
+        index_chunks_observed(conn, &observer).unwrap();
+        IndexedPass {
+            scan,
+            counts: observer.snapshot()["counts"].take(),
+        }
+    }
+
+    #[track_caller]
+    fn assert_scan_counts(&self, conn: &mut Connection, model: bool, expected: &[(&str, u64)]) {
+        let pass = self.scan_and_chunk(conn, model);
+        assert_eq!(
+            pass.counts,
+            completed_counts(expected, false),
+            "{expected:?}"
+        );
+    }
 }
 
 const FRESHNESS_QUESTION: &str = concat!(
@@ -49,47 +93,6 @@ const FRESHNESS_ANSWER: &str = concat!(
     r#"{"type":"assistant","message":{"role":"assistant","content":"appended answer"}}"#,
     "\n",
 );
-
-fn rewrite_with_mtime(path: &Path, body: &str, mtime: SystemTime) {
-    fs::write(path, body).unwrap();
-    fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .unwrap()
-        .set_modified(mtime)
-        .unwrap();
-}
-
-struct OneLog {
-    tmp: TempDir,
-    claude: PathBuf,
-    codex: PathBuf,
-    file: PathBuf,
-}
-
-impl OneLog {
-    fn new(root: &str, name: &str) -> Self {
-        let tmp = TempDir::new().unwrap();
-        fs::create_dir(tmp.path().join(root)).unwrap();
-        Self {
-            claude: tmp.path().join("claude"),
-            codex: tmp.path().join("codex"),
-            file: tmp.path().join(root).join(name),
-            tmp,
-        }
-    }
-
-    fn opts(&self) -> IndexOptions<'_> {
-        IndexOptions::incremental(&self.claude, &self.codex)
-    }
-
-    fn rebuild_opts(&self) -> IndexOptions<'_> {
-        IndexOptions {
-            force: true,
-            ..self.opts()
-        }
-    }
-}
 
 const CLAUDE_METADATA_ONLY: &str = r#"{"type":"system","cwd":"/proj"}"#;
 const CODEX_QUESTION: &str = concat!(
@@ -106,25 +109,57 @@ fn embed_test_chunks(conn: &mut Connection) -> usize {
     embed_pending(conn, &MockEmbedder::new()).unwrap().embedded
 }
 
-fn scan_and_chunk(conn: &mut Connection, opts: &IndexOptions, embed_capable: bool) -> IndexStats {
-    let stats = index_from_dirs(conn, opts, embed_capable).unwrap();
-    index_chunks(conn).unwrap();
-    stats
-}
-
-fn counts_of_an_index_and_chunk_pass(
-    conn: &mut Connection,
-    opts: &IndexOptions,
-    embed_capable: bool,
-) -> serde_json::Value {
-    let observer = Observer::default();
-    index_from_dirs_observed(conn, opts, embed_capable, &observer).unwrap();
-    index_chunks_observed(conn, &observer).unwrap();
-    observer.snapshot()["counts"].clone()
-}
-
+const VECTOR_CONTENTS: &str = "SELECT json_array(c.content, v.sub_idx, hex(v.embedding)) FROM qa_chunks c JOIN vec_chunks v ON c.id = v.chunk_id ORDER BY c.content, v.sub_idx, hex(v.embedding)";
+const VECTOR_IDENTITIES: &str = "SELECT json_array(c.id, c.generation, c.content, v.rowid, hex(v.embedding)) FROM qa_chunks c JOIN vec_chunks v ON c.id = v.chunk_id ORDER BY c.id";
+const EMBEDDED_CONTENTS: &str =
+    "SELECT c.content FROM qa_chunks c JOIN vec_chunks v ON c.id = v.chunk_id ORDER BY c.id";
+const CHUNK_RANGES: &str =
+    "SELECT json_array(content, src_rowid_lo, src_rowid_hi) FROM qa_chunks ORDER BY src_rowid_lo";
+const SESSION_IDS: &str = "SELECT session_id FROM sessions ORDER BY session_id";
+const MESSAGE_TEXT: &str = "SELECT text FROM messages ORDER BY rowid";
+const CHUNK_CONTENT: &str = "SELECT content FROM qa_chunks";
 const MESSAGES_BY_SESSION: &str =
     "SELECT json_array(session_id, text) FROM messages ORDER BY session_id, rowid";
+
+#[test]
+fn a_new_session_replaces_orphan_chunks_and_files_but_leaves_messages_outside_its_range() {
+    let (log, mut conn) = SessionLogs::with_index("claude", "s1.jsonl");
+    conn.seed_message("s1", "user", "orphan message");
+    conn.seed_chunk(1, "orphan chunk");
+    seed_text_vector(&conn, 1, "orphan chunk");
+    conn.seed_session_file("s1", "/orphan");
+    fs::write(&log.file, FRESHNESS_QUESTION).unwrap();
+    log.opts(false).scan(&mut conn, true);
+    conn.assert_strings(MESSAGE_TEXT, &["orphan message", "original question"]);
+    conn.assert_strings(
+        "SELECT json_array(message_rowid_lo,message_rowid_hi) FROM sessions",
+        &["[2,2]"],
+    );
+    assert!(conn.strings(CHUNK_CONTENT).is_empty());
+    assert!(embeddings(&conn).is_empty());
+    assert!(conn.strings("SELECT path FROM session_files").is_empty());
+}
+
+#[test]
+fn message_ranges_cover_the_allocated_ids_when_the_largest_rowid_is_occupied() {
+    let (log, mut db) = SessionLogs::with_index("claude", "new.jsonl");
+    db.run(
+        "INSERT INTO messages(rowid, session_id, role, text) VALUES (?, 'other', 'user', 'kept')",
+        [i64::MAX],
+    );
+    write_conversation(&log.file, &["first", "second", "third", "fourth"]);
+    assert_eq!(log.opts(false).scan(&mut db, true).indexed, 1);
+    db.assert_strings(
+        "SELECT json_array(count(*), s.message_rowid_lo = min(m.rowid), s.message_rowid_hi = max(m.rowid),
+                           max(m.rowid) < 9223372036854775807)
+         FROM sessions s JOIN messages m USING(session_id) WHERE s.session_id = 'new'",
+        &["[4,1,1,1]"],
+    );
+    db.assert_count(
+        "messages WHERE session_id = 'other' AND rowid = 9223372036854775807",
+        1,
+    );
+}
 
 #[test]
 fn reindex_deletes_owned_messages_in_a_complete_range_or_all_if_incomplete() {
@@ -134,46 +169,35 @@ fn reindex_deletes_owned_messages_in_a_complete_range_or_all_if_incomplete() {
         (None, Some(3), false),
         (None, None, false),
     ] {
-        let (_db, mut conn) = setup_test_db();
-        let log = OneLog::new("claude", "s.jsonl");
+        let (log, mut conn) = SessionLogs::with_index("claude", "s.jsonl");
         fs::write(&log.file, FRESHNESS_QUESTION).unwrap();
-        write_reuse_conversation(&log.claude.join("t.jsonl"), &[("user", "other question")]);
-        scan_and_chunk(&mut conn, &log.opts(), true);
-        conn.execute_batch(
+        write_conversation(&log.claude.join("t.jsonl"), &["other question"]);
+        log.opts(false).scan_and_chunk(&mut conn, true);
+        conn.batch(
             "INSERT INTO messages(rowid, session_id, role, text) VALUES
              (-1, 's', 'user', 'outside low'), (0, 's', 'user', 'lower bound'),
              (3, 's', 'user', 'upper bound'), (4, 's', 'user', 'outside high')",
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE sessions SET message_rowid_lo = ?1, message_rowid_hi = ?2 WHERE session_id = 's'",
-            rusqlite::params![lo, hi],
-        )
-        .unwrap();
-        fs::write(&log.file, format!("{FRESHNESS_QUESTION}{FRESHNESS_ANSWER}")).unwrap();
-        assert_eq!(
-            index_from_dirs(&mut conn, &log.opts(), true)
-                .unwrap()
-                .indexed,
-            1
         );
+        conn.set_message_range("s", lo, hi);
+        fs::write(&log.file, format!("{FRESHNESS_QUESTION}{FRESHNESS_ANSWER}")).unwrap();
+        assert_eq!(log.opts(false).scan(&mut conn, true).indexed, 1);
 
-        let mut expected = Vec::new();
-        if keep_outside {
-            expected.extend([r#"["s","outside low"]"#, r#"["s","outside high"]"#]);
-        }
-        expected.extend([
+        let expected = [
+            r#"["s","outside low"]"#,
+            r#"["s","outside high"]"#,
             r#"["s","original question"]"#,
             r#"["s","appended answer"]"#,
             r#"["t","other question"]"#,
-        ]);
-        assert_eq!(
-            collect_strings(&conn, MESSAGES_BY_SESSION),
-            expected,
-            "{lo:?}..{hi:?}"
+        ];
+        conn.assert_strings(
+            MESSAGES_BY_SESSION,
+            if keep_outside {
+                &expected
+            } else {
+                &expected[2..]
+            },
         );
-        let current_ranges = collect_strings(
-            &conn,
+        let current_ranges = conn.strings(
             "SELECT json_array(s.session_id, s.message_rowid_lo = min(m.rowid)
                                              AND s.message_rowid_hi = max(m.rowid))
              FROM sessions s JOIN messages m ON m.session_id = s.session_id
@@ -189,6 +213,19 @@ const SESSION_A_LOG: &str = concat!(
     "\n",
     r#"{"type":"response_item","payload":{"role":"user","content":"original question"}}"#,
 );
+
+fn in_index_transaction<T>(conn: &mut Connection, run: impl FnOnce(&IndexContext) -> T) -> T {
+    let existing = load_existing_sessions(conn).unwrap();
+    let tx = conn.transaction().unwrap();
+    let result = run(&IndexContext {
+        tx: &tx,
+        existing: &existing,
+        force: false,
+        protected: None,
+    });
+    tx.commit().unwrap();
+    result
+}
 
 #[test]
 fn changing_a_log_around_parsing_retries_then_keeps_the_stable_stored_rows() {
@@ -215,339 +252,239 @@ fn changing_a_log_around_parsing_retries_then_keeps_the_stable_stored_rows() {
         (BeforeCommit, appended.as_str(), t0, conversation),
         (AfterRead, revised.as_str(), t1, &["modified question"]),
     ] {
-        let (_db, mut conn) = setup_test_db();
-        let log = OneLog::new("claude", "s.jsonl");
+        let (log, mut conn) = SessionLogs::with_index("claude", "s.jsonl");
         rewrite_with_mtime(&log.file, original, t0);
         let rewrite = || rewrite_with_mtime(&log.file, body, mtime);
-        let existing = load_existing_sessions(&conn).unwrap();
-        let tx = conn.transaction().unwrap();
-        let ctx = IndexContext {
-            tx: &tx,
-            existing: &existing,
-            force: false,
-            embedded_sessions: EmbeddedSessions::Reembeddable,
-        };
-        index_file_with_parser(&ctx, &log.file, &Source::Claude, |path, source| {
-            if when == BeforeRead {
+        in_index_transaction(&mut conn, |ctx| {
+            index_file_with_parser(
+                ctx,
+                &log.file,
+                &Source::Claude,
+                &mut ReuseStats::default(),
+                |path, source| {
+                    if when == BeforeRead {
+                        rewrite();
+                    }
+                    let parsed = parse_log(path, source, None);
+                    if when == AfterRead {
+                        rewrite();
+                    }
+                    parsed
+                },
+            )
+            .unwrap();
+            if when == BeforeCommit {
                 rewrite();
             }
-            let parsed = parse_session_including_empty(path, source);
-            if when == AfterRead {
-                rewrite();
-            }
-            parsed
-        })
-        .unwrap();
-        if when == BeforeCommit {
-            rewrite();
-        }
-        tx.commit().unwrap();
+        });
         index_chunks(&mut conn).unwrap();
         assert_eq!(fs::metadata(&log.file).unwrap().modified().unwrap(), mtime);
-        let messages = "SELECT text FROM messages ORDER BY rowid";
         let first = if when == BeforeRead {
             expected
         } else {
             &["original question"]
         };
-        assert_eq!(collect_strings(&conn, messages), first);
-        let stored: (Option<f64>, Option<i64>) = conn
-            .query_row("SELECT mtime,file_size FROM sessions", [], |r| r.try_into())
-            .unwrap();
-        let expected_stamp = if when == BeforeCommit {
-            (
-                Some(1_700_000_000.0),
-                Some(i64::try_from(original.len()).unwrap()),
-            )
-        } else {
-            (None, None)
-        };
-        assert_eq!(stored, expected_stamp, "{when:?}");
-        assert_eq!(scan_and_chunk(&mut conn, &log.opts(), true).indexed, 1);
-        assert_eq!(collect_strings(&conn, messages), expected);
+        assert_eq!(conn.strings(MESSAGE_TEXT), first);
+        let stored: Vec<(Option<f64>, Option<i64>)> =
+            read_tuples(&conn, "SELECT mtime,file_size FROM sessions").unwrap();
+        let stamp = (when == BeforeCommit)
+            .then_some((1_700_000_000.0, i64::try_from(original.len()).unwrap()));
+        assert_eq!(stored, [stamp.unzip()], "{when:?}");
         assert_eq!(
-            collect_strings(&conn, "SELECT content FROM qa_chunks"),
-            [expected.join("\n")]
+            log.opts(false).scan_and_chunk(&mut conn, true).scan.indexed,
+            1
         );
+        assert_eq!(conn.strings(MESSAGE_TEXT), expected);
+        assert_eq!(conn.strings(CHUNK_CONTENT), [expected.join("\n")]);
         assert_eq!(embed_test_chunks(&mut conn), 1);
-        seed_session_file(&conn, "s", "/proj/main.rs");
+        conn.seed_session_file("s", "/proj/main.rs");
         let stable = stored_session_rows(&conn, None);
-        let counts = counts_of_an_index_and_chunk_pass(&mut conn, &log.opts(), true);
-        assert_eq!(counts["files_updated"], 0);
-        assert_eq!(counts["files_unchanged"], 1);
+        log.opts(false)
+            .assert_scan_counts(&mut conn, true, &[("files_unchanged", 1)]);
         assert_eq!(stored_session_rows(&conn, None), stable);
     }
 }
 
 #[test]
 fn a_session_without_a_stored_size_preserves_embeddings_and_retries_until_model_returns() {
-    let log = OneLog::new("claude", "s.jsonl");
-    let db_path = log.tmp.path().join("index.db");
+    let (log, mut conn) = SessionLogs::with_index("claude", "s.jsonl");
     fs::write(&log.file, FRESHNESS_QUESTION).unwrap();
     let mtime = fs::metadata(&log.file).unwrap().modified().unwrap();
-    let mut conn = open_db(&db_path).unwrap();
-    scan_and_chunk(&mut conn, &log.opts(), true);
+    log.opts(false).scan_and_chunk(&mut conn, true);
     assert_eq!(embed_test_chunks(&mut conn), 1);
-    seed_session_file(&conn, "s", "/proj/original.rs");
-    conn.execute_batch("UPDATE sessions SET file_size = NULL;")
-        .unwrap();
+    conn.seed_session_file("s", "/proj/original.rs");
+    conn.batch("UPDATE sessions SET file_size = NULL;");
     let before = stored_session_rows(&conn, None);
     drop(conn);
     rewrite_with_mtime(
         &log.file,
-        &format!("{FRESHNESS_QUESTION}{FRESHNESS_ANSWER}"),
+        format!("{FRESHNESS_QUESTION}{FRESHNESS_ANSWER}"),
         mtime,
     );
-    for _ in 0..2 {
-        let mut conn = open_db(&db_path).unwrap();
-        let stats = scan_and_chunk(&mut conn, &log.opts(), false);
-        assert_eq!((stats.indexed, stats.preserved_embedded), (0, 1));
+    let duplicate = log.claude.join("copy/s.jsonl");
+    for deferred in [1, 1, 2] {
+        if deferred == 2 {
+            fs::create_dir(duplicate.parent().unwrap()).unwrap();
+            fs::copy(&log.file, &duplicate).unwrap();
+        }
+        let mut conn = log.open_index();
+        let stats = log.opts(false).scan_and_chunk(&mut conn, false).scan;
+        stats.assert_sessions(0, deferred, 1);
         assert_eq!(stored_session_rows(&conn, None), before);
     }
-    let mut conn = open_db(&db_path).unwrap();
-    assert_eq!(scan_and_chunk(&mut conn, &log.opts(), true).indexed, 1);
+    fs::remove_file(duplicate).unwrap();
+    let mut conn = log.open_index();
     assert_eq!(
-        collect_strings(&conn, "SELECT text FROM messages ORDER BY rowid"),
-        ["original question", "appended answer"]
+        log.opts(false).scan_and_chunk(&mut conn, true).scan.indexed,
+        1
     );
+    conn.assert_strings(MESSAGE_TEXT, &["original question", "appended answer"]);
     drop(conn);
 
-    let mut conn = open_db(&db_path).unwrap();
-    assert_eq!(
-        index_from_dirs(&mut conn, &log.opts(), true)
-            .unwrap()
-            .indexed,
-        0
-    );
+    let mut conn = log.open_index();
+    assert_eq!(log.opts(false).scan(&mut conn, true).indexed, 0);
+}
+
+fn codex_turn(id: &str, text: &str) -> String {
+    let meta = serde_json::json!({"timestamp":"2026-04-27T00:00:00Z","type":"session_meta","payload":{"id":id,"cwd":"/proj"}});
+    let turn = serde_json::json!({"timestamp":"2026-04-27T00:00:01Z","type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":text}]}});
+    format!("{meta}\n{turn}")
+}
+
+fn claude_and_codex_day() -> (SessionLogs, PathBuf) {
+    let log = SessionLogs::new("claude", "c.jsonl");
+    let day = log.codex.join("2026/04/27");
+    fs::create_dir_all(&day).unwrap();
+    (log, day)
 }
 
 #[test]
 fn a_new_codex_log_is_found_even_when_its_day_directory_mtime_is_unchanged() {
-    let (_dir, mut conn) = setup_test_db();
-    let tmp = TempDir::new().unwrap();
-    let claude_dir = tmp.path().join("claude_projects");
-    fs::create_dir_all(&claude_dir).unwrap();
-    let codex_dir = tmp.path().join("codex_sessions");
-    let day_dir = codex_dir.join("2026/04/27");
-    fs::create_dir_all(&day_dir).unwrap();
-
-    let s1 = r#"{"timestamp":"2026-04-27T00:00:00Z","type":"session_meta","payload":{"id":"s1","cwd":"/proj"}}
-{"timestamp":"2026-04-27T00:00:01Z","type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"first codex session"}]}}"#;
-    fs::write(day_dir.join("s1.jsonl"), s1).unwrap();
-
+    let (log, day_dir) = claude_and_codex_day();
+    let mut conn = log.open_index();
     let day = fs::File::open(&day_dir).unwrap();
     let stamp = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    day.set_modified(stamp).unwrap();
-    assert_eq!(day.metadata().unwrap().modified().unwrap(), stamp);
-    let opts = IndexOptions::incremental(&claude_dir, &codex_dir);
-    let stats1 = index_from_dirs(&mut conn, &opts, true).unwrap();
-    assert_eq!(stats1.indexed, 1);
-    index_chunks(&mut conn).unwrap();
-
-    let s2 = r#"{"timestamp":"2026-04-27T00:00:00Z","type":"session_meta","payload":{"id":"s2","cwd":"/proj"}}
-{"timestamp":"2026-04-27T00:00:01Z","type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"second codex session"}]}}"#;
-    fs::write(day_dir.join("s2.jsonl"), s2).unwrap();
-
-    day.set_modified(stamp).unwrap();
-    assert_eq!(day.metadata().unwrap().modified().unwrap(), stamp);
-    let stats2 = index_from_dirs(&mut conn, &opts, true).unwrap();
-    assert_eq!(stats2.indexed, 1);
-    assert_eq!(stats2.total_sessions, 2);
-    assert_eq!(
-        collect_strings(&conn, "SELECT session_id FROM sessions ORDER BY session_id"),
-        ["s1", "s2"]
-    );
+    for (id, text, total) in [
+        ("s1", "first codex session", 1),
+        ("s2", "second codex session", 2),
+    ] {
+        fs::write(day_dir.join(format!("{id}.jsonl")), codex_turn(id, text)).unwrap();
+        day.set_modified(stamp).unwrap();
+        assert_eq!(day.metadata().unwrap().modified().unwrap(), stamp);
+        let stats = log.opts(false).scan_and_chunk(&mut conn, true).scan;
+        stats.assert_sessions(1, 0, total);
+    }
+    let mut overlapping = log.opts(false);
+    overlapping.codex_archived_dir = Some(day_dir);
+    for force in [false, true] {
+        overlapping.force = force;
+        let pass = overlapping.scan_and_chunk(&mut conn, true);
+        assert_eq!(pass.counts["files_discovered"], 4);
+        assert_eq!(pass.scan.indexed, if force { 4 } else { 0 });
+        assert_eq!(pass.counts["files_unchanged"], if force { 0 } else { 4 });
+        conn.assert_count("messages", 2);
+    }
+    conn.assert_strings(SESSION_IDS, &["s1", "s2"]);
 }
 
-fn seed_claude_and_codex(conn: &mut Connection) -> (TempDir, PathBuf, PathBuf) {
-    let tmp = TempDir::new().unwrap();
-    let claude_dir = tmp.path().join("claude_projects");
-    fs::create_dir_all(&claude_dir).unwrap();
-    fs::write(
-            claude_dir.join("c.jsonl"),
-            r#"{"type":"user","cwd":"/proj","message":{"role":"user","content":"claude turn"},"timestamp":"2026-03-01T00:00:00Z"}"#,
-        )
-        .unwrap();
-    let codex_dir = tmp.path().join("codex_sessions");
-    let day_dir = codex_dir.join("2026/04/27");
-    fs::create_dir_all(&day_dir).unwrap();
-    fs::write(
-            day_dir.join("s1.jsonl"),
-            "{\"timestamp\":\"2026-04-27T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-s1\",\"cwd\":\"/proj\"}}\n{\"timestamp\":\"2026-04-27T00:00:01Z\",\"type\":\"response_item\",\"payload\":{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"codex turn\"}]}}",
-        )
-        .unwrap();
-    let stats = index_from_dirs(
-        conn,
-        &IndexOptions::incremental(&claude_dir, &codex_dir),
-        true,
-    )
-    .unwrap();
-    assert_eq!(stats.total_sessions, 2, "seed should index both sessions");
-    (tmp, claude_dir, codex_dir)
-}
-
-fn skipped_roots(stats: &IndexStats) -> Vec<(Source, SkippedReason, usize)> {
-    stats
-        .skipped_roots
-        .iter()
-        .map(|s| (s.source, s.reason, s.preserved_sessions))
-        .collect()
+fn seed_claude_and_codex() -> (SessionLogs, Connection) {
+    let (log, day) = claude_and_codex_day();
+    let mut conn = log.open_index();
+    fs::write(&log.file, claude::question("claude turn")).unwrap();
+    fs::write(day.join("s1.jsonl"), codex_turn("codex-s1", "codex turn")).unwrap();
+    assert_eq!(log.opts(false).scan(&mut conn, true).total_sessions, 2);
+    (log, conn)
 }
 
 #[test]
-fn a_confirmed_deletion_removes_its_records_and_rebuild_only_clears_other_logs_it_can_read() {
-    for force in [false, true] {
-        for codex_missing in [false, true] {
-            let (_db, mut conn) = setup_test_db();
-            let (tmp, claude, codex) = embedded_claude_and_codex_sessions(&mut conn);
-            let before = stored_session_rows(&conn, Some("s1"));
-            assert_eq!(session_ids(&conn), ["c", "s1"]);
-            fs::remove_file(claude.join("c.jsonl")).unwrap();
-            if codex_missing {
-                fs::rename(&codex, tmp.path().join("hidden")).unwrap();
-            }
-            let opts = IndexOptions {
-                force,
-                ..IndexOptions::incremental(&claude, &codex)
-            };
-            let stats = index_from_dirs(&mut conn, &opts, true).unwrap();
+fn unreadable_codex_subdirectory_keeps_every_session_and_reports_only_unseen_ones_as_preserved() {
+    let (log, mut conn) = seed_claude_and_codex();
+    fs::write(
+        log.codex.join("top.jsonl"),
+        codex_turn("codex-top", "codex top turn"),
+    )
+    .unwrap();
+    let opts = log.opts(false);
+    opts.scan(&mut conn, true);
+
+    let locked_subdir = log.codex.join("2026");
+    let _restore = temporary_mode(&locked_subdir, 0);
+    let stats = opts.scan(&mut conn, true);
+    let (_empty_db, mut empty) = setup_test_db();
+    let no_history = opts.scan(&mut empty, true);
+    no_history.assert_skipped(&[(Source::Codex, SkippedReason::IncompleteEnumeration, 0)]);
+
+    assert_eq!(stats.total_sessions, 3, "the unseen s1 session is kept");
+    stats.assert_skipped(&[(Source::Codex, SkippedReason::IncompleteEnumeration, 1)]);
+}
+
+fn embedded_claude_and_codex_sessions() -> (SessionLogs, Connection) {
+    let (log, mut conn) = seed_claude_and_codex();
+    index_chunks(&mut conn).unwrap();
+    assert_eq!(embed_test_chunks(&mut conn), 2);
+    conn.seed_session_file("c", "/proj/c.rs");
+    conn.seed_session_file("s1", "/proj/s1.rs");
+    (log, conn)
+}
+
+#[test]
+fn deleting_a_log_clears_its_records_and_preserves_sessions_under_unavailable_roots() {
+    use SkippedReason::{AllRootsMissing, IncompleteEnumeration};
+    for (force, unavailable, replacement, read_error) in [
+        (false, None, None, false),
+        (true, None, None, false),
+        (false, Some(AllRootsMissing), None, false),
+        (true, Some(AllRootsMissing), None, false),
+        (false, None, Some(""), false),
+        (false, None, Some("invalid JSON\n"), false),
+        (false, None, Some(""), true),
+        (false, Some(IncompleteEnumeration), Some(""), false),
+    ] {
+        let (log, mut conn) = embedded_claude_and_codex_sessions();
+        let before = stored_session_rows(&conn, Some("s1"));
+        conn.assert_strings(SESSION_IDS, &["c", "s1"]);
+        fs::remove_file(&log.file).unwrap();
+        let fresh = log.claude.join("fresh.jsonl");
+        if let Some(body) = replacement {
+            fs::write(&fresh, body).unwrap();
+        }
+        let _restore = read_error.then(|| temporary_mode(&fresh, 0));
+        let invalid = replacement.is_some_and(|body| !body.is_empty());
+        let diagnostics = (read_error || invalid).then(|| {
+            diagnostic(
+                &fresh,
+                Source::Claude,
+                [i64::from(invalid), 0, 0],
+                read_error,
+            )
+        });
+        if unavailable == Some(AllRootsMissing) {
+            fs::rename(&log.codex, log.tmp.path().join("hidden")).unwrap();
+        } else if unavailable == Some(IncompleteEnumeration) {
+            let deep = log.codex.join("nested/".repeat(10));
+            fs::create_dir_all(&deep).unwrap();
+            fs::rename(log.codex.join("2026/04/27/s1.jsonl"), deep.join("s1.jsonl")).unwrap();
+            fs::write(log.codex.join("empty.jsonl"), "").unwrap();
+        }
+        let skipped = unavailable.map(|reason| (Source::Codex, reason, 1));
+        let embed_capable = replacement.is_none();
+        for _ in 0..2 {
+            let stats = log.opts(force).scan(&mut conn, embed_capable);
             assert_eq!(stats.total_sessions, 1);
-            assert_eq!(session_ids(&conn), ["s1"]);
-            assert_eq!(
-                collect_strings(&conn, "SELECT DISTINCT session_id FROM messages"),
-                ["s1"]
-            );
-            let skipped = (Source::Codex, SkippedReason::AllRootsMissing, 1);
-            assert_eq!(
-                skipped_roots(&stats),
-                codex_missing.then_some(skipped).as_slice()
-            );
+            conn.assert_strings(SESSION_IDS, &["s1"]);
+            conn.assert_strings("SELECT DISTINCT session_id FROM messages", &["s1"]);
+            stats.assert_skipped(skipped.as_slice());
             let after = stored_session_rows(&conn, None);
-            if force && !codex_missing {
-                let [_, _, chunks, embeddings, touched_files] = after;
-                assert!(chunks.is_empty() && embeddings.is_empty() && touched_files.is_empty());
+            if force && unavailable.is_none() {
+                assert!(after[2..].iter().all(Vec::is_empty));
             } else {
                 assert_eq!(after, before);
             }
-        }
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn unreadable_codex_subdirectory_keeps_every_session_and_reports_only_unseen_ones_as_preserved() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let (_dir, mut conn) = setup_test_db();
-    let (_tmp, claude_dir, codex_dir) = seed_claude_and_codex(&mut conn);
-    fs::write(
-        codex_dir.join("top.jsonl"),
-        concat!(
-            r#"{"timestamp":"2026-05-01T00:00:00Z","type":"session_meta","payload":{"id":"codex-top","cwd":"/proj"}}"#,
-            "\n",
-            r#"{"timestamp":"2026-05-01T00:00:01Z","type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"codex top turn"}]}}"#,
-        ),
-    )
-    .unwrap();
-    let opts = IndexOptions::incremental(&claude_dir, &codex_dir);
-    index_from_dirs(&mut conn, &opts, true).unwrap();
-
-    let locked_subdir = codex_dir.join("2026");
-    let permissions = fs::metadata(&locked_subdir).unwrap().permissions();
-    fs::set_permissions(&locked_subdir, fs::Permissions::from_mode(0o000)).unwrap();
-    let stats = index_from_dirs(&mut conn, &opts, true);
-    let (_empty_db, mut empty) = setup_test_db();
-    let no_history = index_from_dirs(&mut empty, &opts, true);
-    fs::set_permissions(&locked_subdir, permissions).unwrap();
-    assert_eq!(
-        skipped_roots(&no_history.unwrap()),
-        [(Source::Codex, SkippedReason::IncompleteEnumeration, 0)]
-    );
-    let stats = stats.unwrap();
-
-    assert_eq!(stats.total_sessions, 3, "the unseen s1 session is kept");
-    assert_eq!(
-        skipped_roots(&stats),
-        [(Source::Codex, SkippedReason::IncompleteEnumeration, 1)],
-        "only the unseen s1 session counts as preserved; the re-read top session does not"
-    );
-}
-
-fn embedded_claude_and_codex_sessions(conn: &mut Connection) -> (TempDir, PathBuf, PathBuf) {
-    let seeded = seed_claude_and_codex(conn);
-    index_chunks(conn).unwrap();
-    assert_eq!(embed_test_chunks(conn), 2);
-    seed_session_file(conn, "c", "/proj/c.rs");
-    seed_session_file(conn, "s1", "/proj/s1.rs");
-    seeded
-}
-
-// A whole-index snapshot includes orphan vectors. A single-session snapshot follows chunk IDs.
-fn stored_session_rows(conn: &Connection, session: Option<&str>) -> [Vec<Vec<SqlValue>>; 5] {
-    [
-        "SELECT * FROM sessions WHERE ?1 IS NULL OR session_id = ?1 ORDER BY session_id",
-        "SELECT rowid, * FROM messages WHERE ?1 IS NULL OR session_id = ?1 ORDER BY rowid",
-        "SELECT * FROM qa_chunks WHERE ?1 IS NULL OR session_id = ?1 ORDER BY id",
-        "SELECT rowid, chunk_id, sub_idx, embedding FROM vec_chunks WHERE ?1 IS NULL OR chunk_id IN (SELECT id FROM qa_chunks WHERE session_id = ?1) ORDER BY rowid",
-        "SELECT * FROM session_files WHERE ?1 IS NULL OR session_id = ?1 ORDER BY session_id, path",
-    ].map(|sql| {
-        let mut stmt = conn.prepare(sql).unwrap();
-        let columns = stmt.column_count();
-        stmt.query_map([session], |row| (0..columns).map(|i| row.get(i)).collect())
-            .unwrap().collect::<rusqlite::Result<_>>().unwrap()
-    })
-}
-
-#[test]
-fn replacing_a_deleted_log_with_an_unusable_one_keeps_only_the_other_sessions_records() {
-    for (fresh_body, read_error, codex_beyond_depth) in [
-        ("", false, false),
-        ("invalid JSON\n", false, false),
-        #[cfg(unix)]
-        ("", true, false),
-        ("", false, true),
-    ] {
-        let (_dir, mut conn) = setup_test_db();
-        let (_tmp, claude, codex) = embedded_claude_and_codex_sessions(&mut conn);
-        let before = stored_session_rows(&conn, Some("s1"));
-        fs::remove_file(claude.join("c.jsonl")).unwrap();
-        let fresh = claude.join("fresh.jsonl");
-        fs::write(&fresh, fresh_body).unwrap();
-        #[cfg(unix)]
-        if read_error {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&fresh, fs::Permissions::from_mode(0o000)).unwrap();
-        }
-        let diagnostics = match (read_error, fresh_body) {
-            (true, _) => Some(diagnostic(&fresh, Source::Claude, NO_LINE_ERRORS, true)),
-            (false, "") => None,
-            _ => Some(diagnostic(
-                &fresh,
-                Source::Claude,
-                ONE_INVALID_JSON_LINE,
-                false,
-            )),
-        };
-        if codex_beyond_depth {
-            let deep = codex.join("nested/".repeat(10));
-            fs::create_dir_all(&deep).unwrap();
-            fs::rename(codex.join("2026/04/27/s1.jsonl"), deep.join("s1.jsonl")).unwrap();
-            fs::write(codex.join("empty.jsonl"), "").unwrap();
-        }
-        let skipped =
-            codex_beyond_depth.then_some((Source::Codex, SkippedReason::IncompleteEnumeration, 1));
-        for _ in 0..2 {
-            let stats = index_from_dirs(
-                &mut conn,
-                &IndexOptions::incremental(&claude, &codex),
-                false,
-            )
-            .unwrap();
-            assert_eq!((stats.indexed, stats.total_sessions), (0, 1));
-            assert_eq!(stored_session_rows(&conn, None), before);
-            assert_eq!(skipped_roots(&stats), skipped.as_slice());
-            index_chunks(&mut conn).unwrap();
-            assert_eq!(stored_session_rows(&conn, None), before);
+            if !embed_capable {
+                assert_eq!(stats.indexed, 0);
+                index_chunks(&mut conn).unwrap();
+                assert_eq!(stored_session_rows(&conn, None), before);
+            }
             assert_reported_diagnostics(stats.unresolved_files, &conn, diagnostics.as_slice());
         }
     }
@@ -556,95 +493,60 @@ fn replacing_a_deleted_log_with_an_unusable_one_keeps_only_the_other_sessions_re
 #[test]
 fn complete_scan_preserves_sessions_with_unknown_source() {
     let (_dir, mut conn) = setup_test_db();
-    seed_session(&conn, "unknown");
-    conn.execute("UPDATE sessions SET source = 'unknown'", [])
-        .unwrap();
+    conn.seed_session("unknown");
+    conn.batch("UPDATE sessions SET source = 'unknown'");
     let root = TempDir::new().unwrap();
-    let stats = index_from_dirs(
-        &mut conn,
-        &IndexOptions::incremental(root.path(), root.path()),
-        true,
-    )
-    .unwrap();
+    let stats = IndexOptions::for_roots(root.path(), root.path(), false).scan(&mut conn, true);
     assert_eq!(stats.total_sessions, 1);
-    assert_eq!(
-        collect_strings(&conn, "SELECT session_id FROM sessions"),
-        ["unknown"]
-    );
-}
-
-fn rebuild_from_roots(conn: &mut Connection, claude: &Path, codex: &Path) -> IndexStats {
-    let mut opts = IndexOptions::incremental(claude, codex);
-    opts.force = true;
-    index_from_dirs(conn, &opts, true).unwrap()
+    conn.assert_strings("SELECT session_id FROM sessions", &["unknown"]);
 }
 
 #[test]
 fn rebuild_with_every_root_missing_keeps_all_sessions_and_embeddings() {
-    let (_dir, mut conn) = setup_test_db();
-    let (tmp, live_claude, _) = embedded_claude_and_codex_sessions(&mut conn);
+    let (mut log, mut conn) = embedded_claude_and_codex_sessions();
     let before = stored_session_rows(&conn, None);
     let codex_before = stored_session_rows(&conn, Some("s1"));
-    let claude = tmp.path().join("missing_claude");
-    let codex = tmp.path().join("missing_codex");
+    let live_claude = log.claude;
+    log.claude = log.tmp.path().join("missing_claude");
+    log.codex = log.tmp.path().join("missing_codex");
     let (_empty_db, mut empty) = setup_test_db();
-    assert!(
-        rebuild_from_roots(&mut empty, &claude, &codex)
-            .skipped_roots
-            .is_empty()
-    );
-    let stats = rebuild_from_roots(&mut conn, &claude, &codex);
+    log.opts(true).scan(&mut empty, true).assert_skipped(&[]);
+    let stats = log.opts(true).scan(&mut conn, true);
     assert_eq!(stats.total_sessions, 2);
-    assert_eq!(
-        skipped_roots(&stats),
-        [
-            (Source::Claude, SkippedReason::AllRootsMissing, 1),
-            (Source::Codex, SkippedReason::AllRootsMissing, 1)
-        ]
-    );
+    stats.assert_skipped(&[
+        (Source::Claude, SkippedReason::AllRootsMissing, 1),
+        (Source::Codex, SkippedReason::AllRootsMissing, 1),
+    ]);
     assert_eq!(stored_session_rows(&conn, None), before);
-    let resumed = rebuild_from_roots(&mut conn, &live_claude, &codex);
+    log.claude = live_claude;
+    let resumed = log.opts(true).scan(&mut conn, true);
     assert_eq!(resumed.total_sessions, 2);
-    assert_eq!(
-        skipped_roots(&resumed),
-        [(Source::Codex, SkippedReason::AllRootsMissing, 1)]
-    );
+    resumed.assert_skipped(&[(Source::Codex, SkippedReason::AllRootsMissing, 1)]);
     assert_eq!(stored_session_rows(&conn, Some("s1")), codex_before);
-    assert_eq!(
-        query_i64(
-            &conn,
-            "SELECT COUNT(*) FROM qa_chunks WHERE session_id = 'c'"
-        ),
-        0
-    );
+    conn.assert_count("qa_chunks WHERE session_id = 'c'", 0);
 }
 
 #[test]
 fn only_stored_chunks_protect_their_owner_and_a_null_vector_id_stops_the_scan() {
     let (_dir, conn) = setup_test_db();
-    conn.execute_batch(
-        "INSERT INTO qa_chunks (id, session_id, content) VALUES (10, 'protected', ''), (20, 'pending', ''), (30, 'partial', '');",
-    ).unwrap();
+    conn.batch("INSERT INTO qa_chunks (id, session_id, content) VALUES (10, 'protected', ''), (20, 'pending', ''), (30, 'partial', '');");
     let vector = vec![1.0; EMBEDDING_DIMS];
     for (id, sub) in [(10, 0), (10, 1), (30, 2), (98, 0), (99, 0)] {
-        seed_chunk_vector(&conn, id, sub, &vector);
+        conn.seed_chunk_vector(id, sub, &vector);
     }
-    conn.execute_batch(
+    conn.batch(
         "UPDATE vec_chunks SET chunk_id = CAST(10 AS REAL) WHERE rowid =
              (SELECT rowid FROM vec_chunks WHERE chunk_id = 98);",
-    )
-    .unwrap();
+    );
     assert_eq!(
         embedded_session_ids(&conn).unwrap(),
         HashSet::from(["protected".into(), "partial".into()])
     );
-    conn.execute("UPDATE qa_chunks SET session_id = x'FF' WHERE id = 10", [])
-        .unwrap();
-    conn.execute(
+    conn.batch("UPDATE qa_chunks SET session_id = x'FF' WHERE id = 10");
+    conn.run(
         "INSERT INTO vec_chunks (embedding, chunk_id, sub_idx) VALUES (vec_int8(?1), NULL, 0)",
         [vec![0_u8; EMBEDDING_DIMS]],
-    )
-    .unwrap();
+    );
     assert_eq!(
         embedded_session_ids(&conn).unwrap_err().to_string(),
         "Invalid column type Null at index: 0, name: chunk_id"
@@ -654,48 +556,27 @@ fn only_stored_chunks_protect_their_owner_and_a_null_vector_id_stops_the_scan() 
 #[test]
 fn taking_over_an_embedded_session_waits_for_the_model_then_replaces_only_its_old_records() {
     for remove_original in [false, true] {
-        let (_dir, mut conn) = setup_test_db();
-        let log = OneLog::new("claude", "a/collision.jsonl");
+        let (log, mut conn) = SessionLogs::with_index("claude", "a/collision.jsonl");
         let replacement = log.claude.join("b/collision.jsonl");
-        fs::create_dir(log.claude.join("a")).unwrap();
-        fs::create_dir(log.claude.join("b")).unwrap();
-        let turn = |day, question| {
-            serde_json::json!({
-                "type": "user", "message": {"role":"user","content": question},
-                "timestamp": format!("2026-03-{day:02}T00:00:00Z")
-            })
-        };
-        fs::write(
-            &log.file,
-            format!("{}\ninvalid JSON\n", turn(1, "original question")),
-        )
-        .unwrap();
-        assert_eq!(
-            index_from_dirs(&mut conn, &log.opts(), true)
-                .unwrap()
-                .indexed,
-            1
-        );
+        let original = claude::user_line("original question", "2026-03-01T00:00:00Z");
+        files::write(&log.file, format!("{original}\ninvalid JSON\n"));
+        assert_eq!(log.opts(false).scan(&mut conn, true).indexed, 1);
         assert_eq!(index_chunks(&mut conn).unwrap().chunks_created, 1);
         assert_eq!(embed_test_chunks(&mut conn), 1);
-        seed_session_file(&conn, "collision", "/proj/original.rs");
-        fs::write(&replacement, turn(2, "replacement question").to_string()).unwrap();
+        conn.seed_session_file("collision", "/proj/original.rs");
+        files::write(
+            &replacement,
+            r#"{"type":"user","message":{"role":"user","content":"replacement question"},"timestamp":"2026-03-02T00:00:00Z"}"#,
+        );
         let before = stored_session_rows(&conn, None);
-        let diagnostic = diagnostic(&log.file, Source::Claude, ONE_INVALID_JSON_LINE, false);
+        let diagnostic = diagnostic(&log.file, Source::Claude, [1, 0, 0], false);
         if remove_original {
             fs::remove_file(&log.file).unwrap();
         }
 
         for _ in 0..2 {
-            let stats = index_from_dirs(&mut conn, &log.opts(), false).unwrap();
-            assert_eq!(
-                (
-                    stats.indexed,
-                    stats.preserved_embedded,
-                    stats.total_sessions
-                ),
-                (0, 1, 1)
-            );
+            let stats = log.opts(false).scan(&mut conn, false);
+            stats.assert_sessions(0, 1, 1);
             index_chunks(&mut conn).unwrap();
             assert_reported_diagnostics(
                 stats.unresolved_files,
@@ -704,36 +585,26 @@ fn taking_over_an_embedded_session_waits_for_the_model_then_replaces_only_its_ol
             );
             assert_eq!(stored_session_rows(&conn, None), before);
         }
-        let resumed = index_from_dirs(&mut conn, &log.opts(), true).unwrap();
+        let resumed = log.opts(false).scan(&mut conn, true);
+        resumed.assert_sessions(1, 0, 1);
         assert_eq!(
-            (
-                resumed.indexed,
-                resumed.preserved_embedded,
-                resumed.total_sessions
+            conn.strings(
+                "SELECT json_array(session_id, file_path, timestamp, project) FROM sessions"
             ),
-            (1, 0, 1)
+            [
+                serde_json::json!(["collision", replacement, 1_772_409_600_000_i64, ""])
+                    .to_string()
+            ]
         );
-        assert_eq!(
-            collect_strings(
-                &conn,
-                "SELECT json_array(session_id, file_path, timestamp) FROM sessions"
-            ),
-            [serde_json::json!(["collision", replacement, 1_772_409_600_000_i64]).to_string()]
-        );
-        assert_eq!(
-            collect_strings(&conn, "SELECT text FROM messages ORDER BY rowid"),
-            ["replacement question"]
-        );
+        conn.assert_strings(MESSAGE_TEXT, &["replacement question"]);
         assert_eq!(index_chunks(&mut conn).unwrap().chunks_created, 0);
-        assert_eq!(
-            collect_strings(&conn, "SELECT content FROM qa_chunks"),
-            ["replacement question"]
-        );
+        conn.assert_strings(CHUNK_CONTENT, &["replacement question"]);
         let [session_rows, _, _, embeddings, touched_files] = stored_session_rows(&conn, None);
         assert!(embeddings.is_empty() && touched_files.is_empty());
         let (_fresh_dir, mut fresh) = setup_test_db();
-        let replacement_only = IndexOptions::incremental(replacement.parent().unwrap(), &log.codex);
-        scan_and_chunk(&mut fresh, &replacement_only, true);
+        let replacement_only =
+            IndexOptions::for_roots(replacement.parent().unwrap(), &log.codex, false);
+        replacement_only.scan_and_chunk(&mut fresh, true);
         assert_eq!(
             session_rows,
             stored_session_rows(&fresh, None)[0],
@@ -746,7 +617,7 @@ fn taking_over_an_embedded_session_waits_for_the_model_then_replaces_only_its_ol
             fs::remove_file(&log.file).unwrap();
         }
         fs::remove_file(&replacement).unwrap();
-        let removed = index_from_dirs(&mut conn, &log.opts(), false).unwrap();
+        let removed = log.opts(false).scan(&mut conn, false);
         assert_eq!(removed.total_sessions, 0);
         index_chunks(&mut conn).unwrap();
         assert_reported_diagnostics(removed.unresolved_files, &conn, &[]);
@@ -755,63 +626,27 @@ fn taking_over_an_embedded_session_waits_for_the_model_then_replaces_only_its_ol
 }
 
 #[test]
-fn session_log_nested_ten_directories_deep_is_not_indexed_and_its_root_is_reported_as_incompletely_read()
- {
-    let (_dir, mut conn) = setup_test_db();
-    let tmp = TempDir::new().unwrap();
-    let claude_dir = tmp.path().join("claude_projects");
-    let edge_dir = claude_dir.join("d0/d1/d2/d3/d4/d5/d6/d7/d8");
-    let deep_dir = claude_dir.join("d0/d1/d2/d3/d4/d5/d6/d7/d8/d9");
-    fs::create_dir_all(&deep_dir).unwrap();
-    fs::write(claude_dir.join("shallow.jsonl"), FRESHNESS_QUESTION).unwrap();
-    fs::write(edge_dir.join("edge.jsonl"), FRESHNESS_QUESTION).unwrap();
-    fs::write(deep_dir.join("deep.jsonl"), FRESHNESS_QUESTION).unwrap();
-    let absent_codex = tmp.path().join("codex_sessions");
-
-    let stats = index_from_dirs(
-        &mut conn,
-        &IndexOptions::incremental(&claude_dir, &absent_codex),
-        true,
-    )
-    .unwrap();
-
-    assert_eq!(
-        collect_strings(&conn, "SELECT session_id FROM sessions ORDER BY session_id"),
-        ["edge", "shallow"],
-        "a log nested nine directories deep is still indexed"
-    );
-    assert_eq!(
-        skipped_roots(&stats),
-        [(Source::Claude, SkippedReason::IncompleteEnumeration, 0)]
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn symlinked_session_log_is_not_indexed_as_a_second_session() {
+fn scanning_skips_symlinks_indexes_depth_nine_and_reports_depth_ten() {
     use std::os::unix::fs::symlink;
 
-    let (_dir, mut conn) = setup_test_db();
-    let tmp = TempDir::new().unwrap();
-    let claude_dir = tmp.path().join("claude_projects");
-    fs::create_dir_all(&claude_dir).unwrap();
-    let real = claude_dir.join("real.jsonl");
-    fs::write(&real, FRESHNESS_QUESTION).unwrap();
-    symlink(&real, claude_dir.join("link.jsonl")).unwrap();
-    let absent_codex = tmp.path().join("codex_sessions");
+    let (log, mut conn) = SessionLogs::with_index("claude", "real.jsonl");
+    fs::write(&log.file, FRESHNESS_QUESTION).unwrap();
+    symlink(&log.file, log.claude.join("link.jsonl")).unwrap();
+    let opts = log.opts(false);
+    let first = opts.scan(&mut conn, true);
+    first.assert_sessions(1, 0, 1);
+    conn.assert_strings(SESSION_IDS, &["real"]);
+    first.assert_skipped(&[]);
 
-    let stats = index_from_dirs(
-        &mut conn,
-        &IndexOptions::incremental(&claude_dir, &absent_codex),
-        true,
-    )
-    .unwrap();
-
-    assert_eq!((stats.indexed, stats.total_sessions), (1, 1));
-    assert_eq!(
-        collect_strings(&conn, "SELECT session_id FROM sessions"),
-        ["real"]
-    );
+    let edge = log.claude.join("d0/d1/d2/d3/d4/d5/d6/d7/d8");
+    let deep = edge.join("d9");
+    fs::create_dir_all(&deep).unwrap();
+    for path in [edge.join("edge.jsonl"), deep.join("deep.jsonl")] {
+        fs::write(path, FRESHNESS_QUESTION).unwrap();
+    }
+    let next = opts.scan(&mut conn, true);
+    conn.assert_strings(SESSION_IDS, &["edge", "real"]);
+    next.assert_skipped(&[(Source::Claude, SkippedReason::IncompleteEnumeration, 0)]);
 }
 
 #[test]
@@ -819,208 +654,121 @@ fn unreadable_directory_entry_marks_the_root_incompletely_read_and_keeps_the_rea
     use std::{io, iter};
 
     let tmp = TempDir::new().unwrap();
-    fs::write(tmp.path().join("real.jsonl"), "{}").unwrap();
-
-    let entries =
-        iter::once(Err(io::Error::other("injected"))).chain(fs::read_dir(tmp.path()).unwrap());
-
+    let path = tmp.path().join("real.jsonl");
+    fs::write(&path, "{}").unwrap();
+    let read_dir =
+        |dir: &Path| Ok(iter::once(Err(io::Error::other("injected"))).chain(fs::read_dir(dir)?));
     let mut files = Vec::new();
-    let fully_read = collect_from_entries(entries, tmp.path(), &mut files, Source::Claude, 0);
-
-    assert!(
-        !fully_read,
-        "a per-entry error must mark the tree as not fully enumerated"
-    );
-    assert_eq!(
-        files.len(),
-        1,
-        "the readable jsonl is still collected despite the failed entry"
-    );
-    assert!(files[0].0.ends_with("real.jsonl"));
+    assert!(!scan::collect_jsonl_files(
+        tmp.path(),
+        &mut files,
+        Source::Claude,
+        0,
+        &read_dir
+    ));
+    assert_eq!(files, [(path.into(), Source::Claude)]);
 }
 
 #[test]
-fn a_session_chunked_to_nothing_is_not_chunked_again_after_a_reopen_until_its_log_gains_a_turn() {
-    let (dir, mut conn) = setup_test_db();
-    let log = OneLog::new("claude", "s1.jsonl");
-    let answer = r#"{"type":"assistant","cwd":"/proj","message":{"role":"assistant","content":"hi there"},"timestamp":"2026-03-01T00:00:00Z"}"#;
-    let question = r#"{"type":"user","message":{"role":"user","content":"hello"}}"#;
-    fs::write(&log.file, answer).unwrap();
-    let opts = log.opts();
-    assert_eq!(index_from_dirs(&mut conn, &opts, true).unwrap().indexed, 1);
-    let first = Observer::default();
-    index_chunks_observed(&mut conn, &first).unwrap();
-    assert_eq!(first.snapshot()["counts"], completed_chunk_counts(1, 1, 0));
-    assert!(collect_strings(&conn, "SELECT content FROM qa_chunks").is_empty());
-
-    drop(conn);
-    let mut conn = open_db(&dir.path().join("test.db")).unwrap();
-    assert_eq!(index_from_dirs(&mut conn, &opts, true).unwrap().indexed, 0);
-    assert_no_pending_chunks(&mut conn);
-
-    fs::write(&log.file, format!("{answer}\n{question}")).unwrap();
-    assert_eq!(index_from_dirs(&mut conn, &opts, true).unwrap().indexed, 1);
-    let appended = Observer::default();
-    index_chunks_observed(&mut conn, &appended).unwrap();
-    assert_eq!(
-        appended.snapshot()["counts"],
-        completed_chunk_counts(1, 0, 1)
-    );
-    assert_eq!(
-        collect_strings(&conn, "SELECT content FROM qa_chunks"),
-        ["hello"]
-    );
-}
-
-fn roots_with(vars: &[(&str, &str)]) -> SessionRoots {
-    SessionRoots::resolve(Path::new("/home"), |key| {
-        vars.iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, v)| OsString::from(v))
-    })
-}
-
-#[test]
-fn claude_root_precedence_preserves_an_explicit_empty_override() {
-    assert_eq!(roots_with(&[]).claude, Path::new("/home/.claude/projects"));
-    assert_eq!(
-        roots_with(&[("CLAUDE_CONFIG_DIR", "/config")]).claude,
-        Path::new("/config/projects")
-    );
-    for dir in ["/custom", ""] {
-        assert_eq!(
-            roots_with(&[("CLAUDE_CONFIG_DIR", "/config"), ("RECALL_CLAUDE_DIR", dir)]).claude,
-            Path::new(dir)
-        );
+fn session_root_overrides_preserve_empty_values_and_independent_defaults() {
+    for (claude, config, expected) in [
+        (None, None, "/home/.claude/projects"),
+        (None, Some("/config"), "/config/projects"),
+        (None, Some(""), "projects"),
+        (Some("/custom"), Some("/config"), "/custom"),
+        (Some(""), Some("/config"), ""),
+    ] {
+        for live in [None, Some(""), Some("/live")] {
+            for archive in [None, Some(""), Some("/archive")] {
+                let roots = IndexOptions::resolve(Path::new("/home"), false, |key| {
+                    match key {
+                        "RECALL_CLAUDE_DIR" => claude,
+                        "CLAUDE_CONFIG_DIR" => config,
+                        "RECALL_CODEX_DIR" => live,
+                        "RECALL_CODEX_ARCHIVED_DIR" => archive,
+                        _ => None,
+                    }
+                    .map(OsString::from)
+                });
+                let expected_archive = match (live, archive) {
+                    (None, None) => Some("/home/.codex/archived_sessions"),
+                    (_, Some("/archive")) => Some("/archive"),
+                    _ => None,
+                };
+                assert_eq!(roots.claude_dir, Path::new(expected));
+                assert_eq!(
+                    roots.codex_dir,
+                    Path::new(live.unwrap_or("/home/.codex/sessions"))
+                );
+                assert_eq!(
+                    roots.codex_archived_dir.as_deref(),
+                    expected_archive.map(Path::new),
+                    "live={live:?}, archive={archive:?}"
+                );
+            }
+        }
     }
-}
-
-#[test]
-fn codex_archive_default_follows_the_choice_of_live_root() {
-    let resolve = |vars: &[(&str, &str)]| {
-        let roots = roots_with(vars);
-        (roots.codex, roots.archive)
-    };
-    let default = PathBuf::from("/home/.codex/sessions");
-    let archive = Some(PathBuf::from("/archive"));
-    assert_eq!(
-        resolve(&[]),
-        (
-            default.clone(),
-            Some("/home/.codex/archived_sessions".into())
-        )
-    );
-    assert_eq!(
-        resolve(&[("RECALL_CODEX_ARCHIVED_DIR", "")]),
-        (default.clone(), None)
-    );
-    assert_eq!(
-        resolve(&[("RECALL_CODEX_ARCHIVED_DIR", "/archive")]),
-        (default, archive.clone())
-    );
-    assert_eq!(
-        resolve(&[("RECALL_CODEX_DIR", "/live")]),
-        ("/live".into(), None)
-    );
-    assert_eq!(
-        resolve(&[
-            ("RECALL_CODEX_DIR", "/live"),
-            ("RECALL_CODEX_ARCHIVED_DIR", "/archive")
-        ]),
-        ("/live".into(), archive)
-    );
 }
 
 #[test]
 fn relative_and_empty_roots_preserve_their_stored_sessions() {
-    let (_dir, mut conn) = setup_test_db();
-    let (_tmp, _, codex) = seed_claude_and_codex(&mut conn);
+    let (log, mut conn) = seed_claude_and_codex();
     for root in [Path::new("src"), Path::new("")] {
-        let opts = IndexOptions::incremental(root, &codex);
-        let stats = index_from_dirs(&mut conn, &opts, true).unwrap();
-        assert_eq!(
-            skipped_roots(&stats),
-            [(Source::Claude, SkippedReason::IncompleteEnumeration, 1)]
-        );
-        assert_eq!(
-            collect_strings(&conn, "SELECT source FROM sessions ORDER BY source"),
-            ["claude", "codex"]
+        let opts = IndexOptions::for_roots(root, &log.codex, false);
+        let stats = opts.scan(&mut conn, true);
+        stats.assert_skipped(&[(Source::Claude, SkippedReason::IncompleteEnumeration, 1)]);
+        conn.assert_strings(
+            "SELECT source FROM sessions ORDER BY source",
+            &["claude", "codex"],
         );
     }
 }
 
-fn seed_message(conn: &Connection, role: &str, text: &str) -> i64 {
-    conn.execute(
-        "INSERT INTO messages (session_id, role, text) VALUES ('s1', ?1, ?2)",
-        rusqlite::params![role, text],
-    )
-    .unwrap();
-    conn.last_insert_rowid()
-}
-
 fn seed_legacy_chunk(conn: &Connection, id: i64, content: &str) {
-    seed_chunk(conn, id, content);
-    let embedding = MockEmbedder::deterministic_vector(content);
-    seed_chunk_vector(conn, id, 0, &embedding);
+    conn.seed_chunk(id, content);
+    seed_text_vector(conn, id, content);
 }
 
 #[test]
 fn legacy_ranges_are_backfilled_only_when_every_stored_chunk_matches_in_order() {
-    for (stored, matches) in [
-        (vec!["first", "q\na\nb"], true),
-        (vec!["first"], false),
-        (vec!["first", "q\na\nb", "extra"], false),
-        (vec!["first", "q\na"], false),
-        (vec!["q\na\nb", "first"], false),
+    let long = "界".repeat(3_000);
+    for (first, stored, matches) in [
+        ("first", vec!["first", "q\na\nb"], true),
+        (&long, vec![long.as_str()], true),
+        (&long, vec![long.as_str(), "q\na\nb"], true),
+        ("first", vec!["first"], false),
+        ("first", vec!["first", "q\na\nb", "extra"], false),
+        ("first", vec!["first", "q\na"], false),
+        ("first", vec!["q\na\nb", "first"], false),
     ] {
         let (_dir, mut conn) = setup_test_db();
-        seed_session(&conn, "s1");
-        conn.execute_batch(
+        conn.seed_session("s1");
+        conn.run(
             "INSERT INTO messages(rowid, session_id, role, text) VALUES
-            (10, 's1', 'user', 'first'), (20, 's1', 'system', 'unrecognized role'),
+            (10, 's1', 'user', ?1), (20, 's1', 'system', 'unrecognized role'),
             (30, 's1', 'user', 'q'), (40, 's1', 'assistant', 'a'),
             (45, 'other', 'user', 'interleaved'), (50, 's1', 'assistant', 'b')",
-        )
-        .unwrap();
+            [first],
+        );
+        if matches && stored.len() == 1 {
+            conn.batch("DELETE FROM messages WHERE rowid <> 10");
+        }
         for (id, content) in (1..).zip(&stored) {
             seed_legacy_chunk(&conn, id, content);
         }
-        let vectors = vector_rows_with_ids_and_generations(&conn);
+        let vectors = conn.strings(VECTOR_IDENTITIES);
         let count = backfill_rowid_ranges(&mut conn).unwrap();
         assert_eq!(count, usize::from(matches), "{stored:?}");
-        let ranges = collect_strings(
-            &conn,
-            "SELECT json_array(src_rowid_lo, src_rowid_hi) FROM qa_chunks ORDER BY id",
-        );
+        let ranges = conn
+            .strings("SELECT json_array(src_rowid_lo, src_rowid_hi) FROM qa_chunks ORDER BY id");
         let expected = if matches {
-            vec!["[10,10]", "[30,50]"]
+            ["[10,10]", "[30,50]"][..stored.len()].to_vec()
         } else {
             vec!["[null,null]"; stored.len()]
         };
         assert_eq!(ranges, expected, "{stored:?}");
-        assert_eq!(vector_rows_with_ids_and_generations(&conn), vectors);
+        assert_eq!(conn.strings(VECTOR_IDENTITIES), vectors);
     }
-}
-
-#[test]
-fn legacy_long_chunks_keep_their_vectors_when_source_ranges_are_backfilled() {
-    let (_dir, mut conn) = setup_test_db();
-    seed_session(&conn, "s1");
-    let body = "界".repeat(3_000);
-    let row = seed_message(&conn, "user", &body);
-    seed_legacy_chunk(&conn, 1, &body);
-    let vectors = vector_rows_with_ids_and_generations(&conn);
-    assert_eq!(backfill_rowid_ranges(&mut conn).unwrap(), 1);
-    assert_eq!(
-        conn.query_row(
-            "SELECT src_rowid_lo, src_rowid_hi FROM qa_chunks WHERE id = 1",
-            [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-        )
-        .unwrap(),
-        (row, row)
-    );
-    assert_eq!(vector_rows_with_ids_and_generations(&conn), vectors);
 }
 
 #[test]
@@ -1040,11 +788,17 @@ fn invalid_legacy_columns_abort_without_marking_sessions_or_backfilling_ranges()
              CREATE TRIGGER early_update BEFORE UPDATE OF src_rowid_lo ON qa_chunks WHEN OLD.session_id='s2'
              BEGIN SELECT RAISE(ABORT, 'updated before decoding every stored chunk'); END;",
         ),
+        (
+            "content",
+            "UPDATE qa_chunks SET content=x'ff';
+             INSERT INTO messages(session_id,role,text) VALUES ('s1','user','another question');
+             INSERT INTO qa_chunks(session_id,content) VALUES ('s1', CAST(x'ff' AS TEXT));",
+        ),
         ("file_path", "UPDATE sessions SET file_path = x'ff'"),
     ] {
         let (_dir, mut conn) = setup_test_db();
-        seed_session(&conn, "s1");
-        seed_message(&conn, "user", "question");
+        conn.seed_session("s1");
+        conn.seed_message("s1", "user", "question");
         let rejected = |error: Option<anyhow::Error>| {
             matches!(
                 error.as_ref().and_then(anyhow::Error::downcast_ref),
@@ -1052,35 +806,33 @@ fn invalid_legacy_columns_abort_without_marking_sessions_or_backfilling_ranges()
             )
         };
         if column == "text" {
-            conn.execute_batch(corrupt).unwrap();
+            conn.batch(corrupt);
             assert!(
                 rejected(index_chunks(&mut conn).err()),
                 "unknown role with unreadable text"
             );
-            assert_eq!(query_i64(&conn, "SELECT count(*) FROM qa_chunks"), 0);
+            conn.assert_count("qa_chunks", 0);
         }
         seed_legacy_chunk(&conn, 1, "question");
         if column != "text" {
-            conn.execute_batch(corrupt).unwrap();
+            conn.batch(corrupt);
         }
         let result = if column == "file_path" {
-            backfill_session_files(&mut conn, iter::empty(), |_, _| {
+            backfill_session_files(&mut conn, |_| panic!("invalid row reached input lookup"), |_, _| {
                 panic!("invalid pending row was visited")
             })
         } else {
             backfill_rowid_ranges(&mut conn)
         };
         assert!(rejected(result.err()), "{column}");
-        let changed_chunks = "SELECT count(*) FROM qa_chunks WHERE src_rowid_lo IS NOT NULL OR src_rowid_hi IS NOT NULL";
-        let marked_sessions = "SELECT count(*) FROM sessions WHERE files_scanned IS NOT NULL";
-        assert_eq!((query_i64(&conn, changed_chunks), query_i64(&conn, marked_sessions)), (0, 0));
+        conn.assert_count("qa_chunks WHERE src_rowid_lo IS NOT NULL OR src_rowid_hi IS NOT NULL", 0);
+        conn.assert_count("sessions WHERE files_scanned IS NOT NULL", 0);
     }
 }
 
 #[test]
 fn indexing_keeps_valid_edit_and_write_paths_separate_from_message_and_chunk_text() {
-    let (_dir, mut conn) = setup_test_db();
-    let log = OneLog::new("claude", "edit_session.jsonl");
+    let (log, mut conn) = SessionLogs::with_index("claude", "edit_session.jsonl");
     let mut blocks = vec![serde_json::json!({"type":"text", "text":"doing the edits"})];
     for (name, path) in [
         ("Edit", "/proj/alpha.rs"),
@@ -1101,22 +853,13 @@ fn indexing_keeps_valid_edit_and_write_paths_separate_from_message_and_chunk_tex
     let reply =
         serde_json::json!({"type":"assistant","message":{"role":"assistant","content":blocks}});
     fs::write(&log.file, format!("{user}\n{reply}\n")).unwrap();
-    scan_and_chunk(&mut conn, &log.opts(), true);
-    assert_eq!(
-        collect_strings(
-            &conn,
-            "SELECT session_id || ' ' || path FROM session_files ORDER BY path"
-        ),
-        ["edit_session /proj/alpha.rs", "edit_session /proj/beta.rs"]
+    log.opts(false).scan_and_chunk(&mut conn, true);
+    conn.assert_strings(
+        "SELECT session_id || ' ' || path FROM session_files ORDER BY path",
+        &["edit_session /proj/alpha.rs", "edit_session /proj/beta.rs"],
     );
-    assert_eq!(
-        collect_strings(&conn, "SELECT text FROM messages ORDER BY rowid"),
-        ["please edit", "doing the edits"]
-    );
-    assert_eq!(
-        collect_strings(&conn, "SELECT content FROM qa_chunks"),
-        ["please edit\ndoing the edits"]
-    );
+    conn.assert_strings(MESSAGE_TEXT, &["please edit", "doing the edits"]);
+    conn.assert_strings(CHUNK_CONTENT, &["please edit\ndoing the edits"]);
 }
 
 #[test]
@@ -1132,11 +875,10 @@ fn legacy_file_backfill_retries_only_unseen_or_unreadable_known_sources() {
         ("nameless", "codex", ".jsonl.zst"),
     ];
     for (id, source, name) in rows {
-        conn.execute(
+        conn.run(
             "INSERT INTO sessions (session_id, source, file_path) VALUES (?1, ?2, ?3)",
             rusqlite::params![id, source, path(name).to_str().unwrap()],
-        )
-        .unwrap();
+        );
     }
     fs::write(path("unseen.jsonl"), LOG_THAT_EDITS_A_FILE).unwrap();
     fs::write(path("empty.jsonl"), "").unwrap();
@@ -1149,12 +891,12 @@ fn legacy_file_backfill_retries_only_unseen_or_unreadable_known_sources() {
     let pending = "SELECT session_id FROM sessions WHERE files_scanned IS NULL ORDER BY session_id";
     let files = "SELECT session_id || ' ' || path FROM session_files ORDER BY session_id";
     let run = |conn: &mut Connection, inputs: &HashSet<PathBuf>, pending| {
-        let paths = inputs.iter().map(|path| {
-            assert_ne!(pending, 0, "completed sessions need no input lookup");
-            path.as_path()
-        });
         let mut visited = 0;
-        let marked = backfill_session_files(conn, paths, |done, total| {
+        let is_input = |path: &Path| {
+            assert_ne!(pending, 0, "completed sessions need no input lookup");
+            inputs.contains(path)
+        };
+        let marked = backfill_session_files(conn, is_input, |done, total| {
             assert_eq!((done, total), (visited, pending));
             visited += 1;
         })
@@ -1163,14 +905,14 @@ fn legacy_file_backfill_retries_only_unseen_or_unreadable_known_sources() {
         marked
     };
     assert_eq!(run(&mut conn, &inputs, 5), 3);
-    assert_eq!(collect_strings(&conn, pending), ["unreadable", "unseen"]);
-    assert!(collect_strings(&conn, files).is_empty());
+    assert_eq!(conn.strings(pending), ["unreadable", "unseen"]);
+    assert!(conn.strings(files).is_empty());
     assert_eq!(
         load_parse_diagnostics(&conn).unwrap(),
         [diagnostic(
-            &path("unreadable.jsonl"),
+            path("unreadable.jsonl"),
             Source::Claude,
-            NO_LINE_ERRORS,
+            [0; 3],
             true
         )]
     );
@@ -1181,130 +923,102 @@ fn legacy_file_backfill_retries_only_unseen_or_unreadable_known_sources() {
     }
     for expected_marked in [2, 0] {
         assert_eq!(run(&mut conn, &inputs, expected_marked), expected_marked);
-        assert!(collect_strings(&conn, pending).is_empty());
+        assert!(conn.strings(pending).is_empty());
         assert!(load_parse_diagnostics(&conn).unwrap().is_empty());
         assert_eq!(
-            collect_strings(&conn, files),
+            conn.strings(files),
             ["unreadable /proj/edited.rs", "unseen /proj/edited.rs"]
         );
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn settling_uses_the_scanned_paths_and_reads_the_current_database_and_files() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let (db, mut conn) = setup_test_db();
-    let log = OneLog::new("claude", "legacy.jsonl");
+    let (log, mut conn) = SessionLogs::with_index("claude", "legacy.jsonl");
     fs::write(&log.file, LOG_THAT_EDITS_A_FILE).unwrap();
     let locked = log.claude.join("locked.jsonl");
     fs::copy(&log.file, &locked).unwrap();
-    let stats = index_from_dirs(&mut conn, &log.opts(), true).unwrap();
+    let stats = log.opts(false).scan(&mut conn, true);
     let moved = log.claude.join("late.jsonl");
     fs::rename(&log.file, &moved).unwrap();
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-    let writer = open_db(&db.path().join("test.db")).unwrap();
-    writer
-        .execute_batch("UPDATE sessions SET files_scanned = NULL; DELETE FROM session_files;")
-        .unwrap();
-    writer
-        .execute(
-            "INSERT INTO sessions (session_id, source, file_path) VALUES ('late', 'claude', ?1)",
-            [moved.to_str().unwrap()],
-        )
-        .unwrap();
+    let _restore = temporary_mode(&locked, 0);
+    let writer = log.open_index();
+    writer.batch("UPDATE sessions SET files_scanned = NULL; DELETE FROM session_files;");
+    writer.run(
+        "INSERT INTO sessions (session_id, source, file_path) VALUES ('late', 'claude', ?1)",
+        [moved.to_str().unwrap()],
+    );
 
-    let settled = settle(&mut conn, stats, &Observer::default()).unwrap();
+    let (_, diagnostics) = settle(&mut conn, stats.seen_paths, &Observer::default()).unwrap();
     assert_eq!(
-        settled.parse_diagnostics,
-        [&log.file, &locked].map(|p| diagnostic(p, Source::Claude, NO_LINE_ERRORS, true))
+        diagnostics,
+        [&log.file, &locked].map(|p| diagnostic(p, Source::Claude, [0; 3], true))
     );
     assert_eq!(
-        collect_strings(
-            &writer,
+        writer.strings(
             "SELECT session_id FROM sessions WHERE files_scanned IS NULL ORDER BY session_id"
         ),
         ["late", "legacy", "locked"]
     );
-    assert_eq!(query_i64(&writer, "SELECT count(*) FROM session_files"), 0);
+    writer.assert_count("session_files", 0);
 }
 
-fn completed_chunk_counts(sessions: usize, empty: usize, chunks: usize) -> serde_json::Value {
-    serde_json::json!({
-        "chunks_created_committed": chunks,
-        "sessions_chunk_pending": sessions,
-        "sessions_chunk_remaining": 0,
-        "sessions_chunked_committed": sessions,
-        "sessions_chunked_empty": empty,
-    })
+impl chunks::ChunkStats {
+    #[track_caller]
+    fn assert_reads(&self, scans: usize, batches: usize, messages: usize) {
+        assert_eq!(self.message_scans(), scans);
+        assert_eq!(self.message_batches, batches);
+        assert_eq!(self.messages_read, messages);
+    }
 }
 
-fn assert_no_pending_chunks(conn: &mut Connection) {
-    // SQLite resolves the missing table only if the pass attempts to read messages.
-    conn.execute_batch("CREATE TEMP VIEW messages AS SELECT * FROM unexpected_message_read")
-        .unwrap();
+#[track_caller]
+fn assert_chunk_pass(
+    conn: &mut Connection,
+    sessions: usize,
+    empty: usize,
+    chunks: usize,
+) -> chunks::ChunkStats {
+    if sessions == 0 {
+        conn.batch("CREATE TEMP VIEW messages AS SELECT * FROM unexpected_message_read");
+    }
     let (observer, lines) = recording();
-    let stats = index_chunks_observed(conn, &observer)
-        .unwrap_or_else(|e| panic!("an idle pass must leave messages untouched: {e}"));
-    conn.execute_batch("DROP VIEW temp.messages").unwrap();
-    assert_eq!(
-        (
-            stats.chunks_created,
-            stats.message_scans(),
-            stats.message_batches,
-            stats.messages_read
-        ),
-        (0, 0, 0, 0)
-    );
-    assert_eq!(
-        stable_lines(&lines.borrow()),
-        [
-            "index: chunking: started (not yet complete)",
-            "index: chunking: no pending sessions"
-        ]
-    );
+    let stats = index_chunks_observed(conn, &observer).unwrap();
+    assert_eq!(stats.chunks_created, chunks);
     assert_eq!(
         observer.snapshot()["counts"],
-        completed_chunk_counts(0, 0, 0)
+        serde_json::json!({
+            "chunks_created_committed": chunks, "sessions_chunk_pending": sessions,
+            "sessions_chunk_remaining": 0, "sessions_chunked_committed": sessions,
+            "sessions_chunked_empty": empty,
+        })
     );
+    let mut expected = vec!["index: chunking: started (not yet complete)".to_owned()];
+    if sessions == 0 {
+        conn.batch("DROP VIEW temp.messages");
+        stats.assert_reads(0, 0, 0);
+        expected.push("index: chunking: no pending sessions".to_owned());
+    } else {
+        expected.push(format!(
+            "index: chunking: processed={sessions}/{sessions} unprocessed=0 committed=0"
+        ));
+        expected.push("index: chunking: committed".to_owned());
+    }
+    assert_eq!(stable_lines(&lines.borrow()), expected);
+    stats
 }
 
-#[test]
-fn a_failed_chunk_pass_rolls_back_before_a_retry_reports_the_committed_chunks() {
-    let (_dir, mut conn) = setup_test_db();
-    assert_no_pending_chunks(&mut conn);
-    seed_session(&conn, "empty");
-    seed_session(&conn, "empty2");
-    seed_session(&conn, "s1");
-    conn.execute(
-        "UPDATE sessions SET timestamp = 1234 WHERE session_id = 's1'",
-        [],
-    )
-    .unwrap();
-    seed_message(&conn, "user", "question");
-    seed_message(&conn, "unknown-role", "dropped text");
-    conn.execute_batch(
+fn assert_chunk_rollback(conn: &mut Connection, pending: usize) {
+    conn.batch(
         "CREATE TEMP TRIGGER fail_completion BEFORE UPDATE OF chunks_indexed ON sessions
          WHEN NEW.session_id = 's1'
          BEGIN SELECT RAISE(ABORT, 'injected completion failure'); END;",
-    )
-    .unwrap();
+    );
     let (observer, lines) = recording();
 
-    let error = index_chunks_observed(&mut conn, &observer).err();
-    assert_eq!(
-        error.map(|e| e.to_string()).as_deref(),
-        Some("injected completion failure")
-    );
-    assert!(collect_strings(&conn, "SELECT content FROM qa_chunks").is_empty());
-    assert_eq!(
-        query_i64(
-            &conn,
-            "SELECT count(*) FROM sessions WHERE chunks_indexed IS NULL"
-        ),
-        3
-    );
+    let error = index_chunks_observed(conn, &observer).unwrap_err();
+    assert_eq!(error.to_string(), "injected completion failure");
+    assert!(conn.strings(CHUNK_CONTENT).is_empty());
     assert_eq!(
         stable_lines(&lines.borrow()),
         [
@@ -1316,59 +1030,34 @@ fn a_failed_chunk_pass_rolls_back_before_a_retry_reports_the_committed_chunks() 
         observer.snapshot()["counts"],
         serde_json::json!({
             "chunks_created_committed": 0,
-            "sessions_chunk_pending": 3,
-            "sessions_chunk_remaining": 3,
+            "sessions_chunk_pending": pending,
+            "sessions_chunk_remaining": pending,
             "sessions_chunked_committed": 0,
         })
     );
 
-    conn.execute_batch("DROP TRIGGER fail_completion;").unwrap();
-    let (observer, lines) = recording();
-
-    let stats = index_chunks_observed(&mut conn, &observer).unwrap();
-
-    assert_eq!(stats.chunks_created, 1);
-    assert_eq!(
-        stable_lines(&lines.borrow()),
-        [
-            "index: chunking: started (not yet complete)",
-            "index: chunking: processed=3/3 unprocessed=0 committed=0",
-            "index: chunking: committed"
-        ]
-    );
-    assert_eq!(
-        observer.snapshot()["counts"],
-        completed_chunk_counts(3, 2, 1)
-    );
-    assert_eq!(
-        collect_strings(
-            &conn,
-            "SELECT json_array(session_id, content, timestamp, src_rowid_lo, src_rowid_hi) FROM qa_chunks ORDER BY id"
-        ),
-        [r#"["s1","question",1234,1,1]"#]
-    );
-
-    seed_session(&conn, "later");
-    let next = Observer::default();
-    index_chunks_observed(&mut conn, &next).unwrap();
-    assert_eq!(
-        next.snapshot()["counts"],
-        completed_chunk_counts(1, 1, 0),
-        "a second pass on the same connection chunks only the new session"
-    );
+    conn.batch("DROP TRIGGER fail_completion;");
 }
 
-fn query_i64(conn: &Connection, sql: &str) -> i64 {
-    conn.query_row(sql, [], |r| r.get(0)).unwrap()
-}
+#[test]
+fn a_failed_chunk_pass_rolls_back_before_a_retry_reports_the_committed_chunks() {
+    let (_dir, mut conn) = setup_test_db();
+    assert_chunk_pass(&mut conn, 0, 0, 0);
+    conn.seed_session("empty");
+    conn.seed_session("empty2");
+    conn.seed_session("s1");
+    conn.batch("UPDATE sessions SET timestamp = 1234 WHERE session_id = 's1'");
+    conn.seed_message("s1", "user", "question");
+    conn.seed_message("s1", "unknown-role", "dropped text");
+    assert_chunk_rollback(&mut conn, 3);
+    conn.assert_count("sessions WHERE chunks_indexed IS NULL", 3);
+    assert_chunk_pass(&mut conn, 3, 2, 1);
+    conn.assert_strings("SELECT json_array(session_id, content, timestamp, src_rowid_lo, src_rowid_hi) FROM qa_chunks ORDER BY id",
+        &[r#"["s1","question",1234,1,1]"#],
+    );
 
-fn query_plan(conn: &Connection, sql: &str, params: &[&str]) -> Vec<String> {
-    conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-        .unwrap()
-        .query_map(rusqlite::params_from_iter(params), |r| r.get(3))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect()
+    conn.seed_session("later");
+    assert_chunk_pass(&mut conn, 1, 1, 0);
 }
 
 #[test]
@@ -1376,12 +1065,8 @@ fn chunk_batches_count_utf8_source_bytes() {
     let (_dir, mut conn) = setup_test_db();
     let body = "é".repeat(2_097_152);
     for (id, text) in [("a", body.as_str()), ("b", &body), ("c", "x")] {
-        seed_session(&conn, id);
-        conn.execute(
-            "INSERT INTO messages (session_id, role, text) VALUES (?1, 'system', ?2)",
-            [id, text],
-        )
-        .unwrap();
+        conn.seed_session(id);
+        conn.seed_message(id, "system", text);
     }
     assert_eq!(index_chunks(&mut conn).unwrap().message_batches, 2);
 }
@@ -1389,7 +1074,7 @@ fn chunk_batches_count_utf8_source_bytes() {
 #[test]
 fn chunk_batches_of_65_interleaved_sessions_preserve_order_and_search_ranges() {
     let (_dir, mut conn) = setup_test_db();
-    conn.execute_batch(
+    conn.batch(
         "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 64)
          INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime)
          SELECT printf('s%03d', i), 'claude', '/f', '/p', 'slug', 0, 0.0 FROM n;
@@ -1399,107 +1084,49 @@ fn chunk_batches_of_65_interleaved_sessions_preserve_order_and_search_ranges() {
          INSERT INTO messages (session_id, role, text)
          SELECT printf('s%03d', i), role, printf('session %d turn %d', i, turn)
          FROM turns, n ORDER BY turn, i DESC;",
-    )
-    .unwrap();
-    let (observer, lines) = recording();
-
-    let stats = index_chunks_observed(&mut conn, &observer).unwrap();
-
-    assert!(stable_lines(&lines.borrow()).ends_with(&[
-        "index: chunking: processed=65/65 unprocessed=0 committed=0".to_owned(),
-        "index: chunking: committed".to_owned(),
-    ]));
-    assert_eq!(
-        observer.snapshot()["counts"],
-        completed_chunk_counts(65, 0, 65)
     );
-    assert_eq!(
-        collect_strings(
-            &conn,
-            "SELECT json_array(session_id, content, src_rowid_lo, src_rowid_hi) FROM qa_chunks WHERE session_id IN ('s000', 's063', 's064') ORDER BY session_id"
-        ),
-        [
-            r#"["s000","session 0 turn 0\nsession 0 turn 2\nsession 0 turn 3",65,260]"#,
-            r#"["s063","session 63 turn 0\nsession 63 turn 2\nsession 63 turn 3",2,197]"#,
-            r#"["s064","session 64 turn 0\nsession 64 turn 2\nsession 64 turn 3",1,196]"#,
-        ],
-        "the first and last session of the first batch and the session of the second batch \
-         each keep only their own turns, the two answers merged, and their own rowid range"
-    );
-    assert_eq!(
-        query_i64(
-            &conn,
-            "SELECT COUNT(*) FROM qa_chunks c WHERE c.content IS NOT (
-               SELECT group_concat(m.text, char(10) ORDER BY m.rowid) FROM messages m
-               WHERE m.session_id = c.session_id AND m.role IN ('user', 'assistant'))"
-        ),
-        0,
-        "every chunk holds its own session's question and answers, newline-joined in rowid order"
-    );
-    assert_eq!(
-        query_i64(
-            &conn,
-            "SELECT COUNT(*) FROM qa_chunks c WHERE (c.src_rowid_lo, c.src_rowid_hi) IS NOT (
-               SELECT min(m.rowid), max(m.rowid) FROM messages m WHERE m.session_id = c.session_id)"
-        ),
-        0,
-        "every chunk's rowid range runs from its own session's first message to its last"
-    );
-    assert_eq!(
-        (
-            stats.message_scans(),
-            stats.message_batches,
-            stats.messages_read
-        ),
-        (1, 2, 260),
-        "one FTS scan stages every pending message, the sessions cross the 64-session limit into two body batches, and each message is fetched once"
-    );
-    // why-not: whole plan rows, because index names and the FTS5 index string change with the SQLite version and schema
-    conn.execute_batch(CREATE_CHUNK_MESSAGE_ROWS).unwrap();
-    let stage = query_plan(&conn, STAGE_CHUNK_MESSAGES, &[]);
-    assert_eq!(
-        stage.len(),
-        2,
-        "no plan row but the two below scans messages or sessions: {stage:?}"
-    );
-    assert!(
-        stage[0].starts_with("SCAN m VIRTUAL TABLE "),
-        "FTS is the single outer scan: {stage:?}"
-    );
-    assert!(
-        stage[1].starts_with("SEARCH s ")
-            && stage[1].ends_with("(session_id=?)")
-            && !stage[1].contains("AUTOMATIC"),
-        "each staged message probes sessions by their key index, not an automatic one: {stage:?}"
-    );
-    let read = query_plan(&conn, READ_CHUNK_BATCH, &["s000", "s064"]);
-    assert_eq!(
-        read.len(),
-        2,
-        "no plan row but the two below scans messages or sessions: {read:?}"
-    );
-    assert!(
-        read[0].starts_with("SEARCH r USING PRIMARY KEY "),
-        "a batch reads its sessions' staged rows by key range: {read:?}"
-    );
-    assert!(
-        read[1].starts_with("SCAN m VIRTUAL TABLE ") && read[1].contains('='),
-        "each staged row reads its message body by rowid equality, which FTS5 marks with `=` in a virtual table row that always reads SCAN: {read:?}"
-    );
-}
-
-fn diagnostic(
-    path: &Path,
-    source: Source,
-    lines: LineDiagnostics,
-    read_error: bool,
-) -> FileParseDiagnostics {
-    FileParseDiagnostics {
-        file_path: path.to_owned(),
-        source,
-        lines,
-        read_error,
+    let stats = assert_chunk_pass(&mut conn, 65, 0, 65);
+    let expected: Vec<_> = (0..65)
+        .map(|i| {
+            (
+                format!("s{i:03}"),
+                format!("session {i} turn 0\nsession {i} turn 2\nsession {i} turn 3"),
+                65 - i,
+                260 - i,
+            )
+        })
+        .collect();
+    for sql in [
+        "SELECT session_id, content, src_rowid_lo, src_rowid_hi FROM qa_chunks ORDER BY session_id",
+        "SELECT session_id, group_concat(text, char(10) ORDER BY rowid)
+                FILTER (WHERE role IN ('user','assistant')), min(rowid), max(rowid)
+         FROM messages GROUP BY session_id ORDER BY session_id",
+    ] {
+        let actual: Vec<(String, String, i64, i64)> = read_tuples(&conn, sql).unwrap();
+        assert_eq!(actual, expected, "{sql}");
     }
+    stats.assert_reads(1, 2, 260);
+    // why-not: whole plan rows, because index names and the FTS5 index string change with the SQLite version and schema
+    conn.batch(CREATE_CHUNK_MESSAGE_ROWS);
+    let plan = |sql: &str, params: &[&str]| -> [String; 2] {
+        conn.query_plan(sql, rusqlite::params_from_iter(params))
+            .try_into()
+            .expect("expected exactly two plan rows")
+    };
+    let [outer, inner] = plan(STAGE_CHUNK_MESSAGES, &[]);
+    assert!(outer.starts_with("SCAN m VIRTUAL TABLE "), "{outer}");
+    assert!(
+        inner.starts_with("SEARCH s ")
+            && inner.ends_with("(session_id=?)")
+            && !inner.contains("AUTOMATIC"),
+        "{inner}"
+    );
+    let [outer, inner] = plan(READ_CHUNK_BATCH, &["s000", "s064"]);
+    assert!(outer.starts_with("SEARCH r USING PRIMARY KEY "), "{outer}");
+    assert!(
+        inner.starts_with("SCAN m VIRTUAL TABLE ") && inner.contains('='),
+        "{inner}"
+    );
 }
 
 #[track_caller]
@@ -1520,31 +1147,9 @@ fn assert_reported_diagnostics(
     );
 }
 
-const NO_LINE_ERRORS: LineDiagnostics = LineDiagnostics {
-    invalid_json_lines: 0,
-    invalid_utf8_lines: 0,
-    incomplete_tail_lines: 0,
-};
-
-const ONE_INVALID_JSON_LINE: LineDiagnostics = LineDiagnostics {
-    invalid_json_lines: 1,
-    ..NO_LINE_ERRORS
-};
-
-#[cfg(unix)]
-#[path = "../../tests/support/root_skip.rs"]
-#[allow(
-    clippy::duplicate_mod,
-    reason = "src/db/readonly/tests.rs loads the same support file"
-)]
-#[allow(dead_code, reason = "this file calls only skip_if_root")]
-mod root_skip;
-
 #[test]
 fn stored_parse_diagnostics_follow_the_file_through_read_failures_root_outages_and_repairs() {
-    use std::io::Write;
-    let (db, mut conn) = setup_test_db();
-    let log = OneLog::new("claude", "partial.jsonl");
+    let (log, mut conn) = SessionLogs::with_index("claude", "partial.jsonl");
     let valid = b"{\"type\":\"user\",\"message\":{\"content\":\"retained question\"}}\n";
     fs::write(
         &log.file,
@@ -1555,14 +1160,10 @@ fn stored_parse_diagnostics_follow_the_file_through_read_failures_root_outages_a
         .concat(),
     )
     .unwrap();
-    let lines = LineDiagnostics {
-        invalid_json_lines: 2,
-        invalid_utf8_lines: 3,
-        incomplete_tail_lines: 1,
-    };
+    let lines = [2, 3, 1];
     let partial = [diagnostic(&log.file, Source::Claude, lines, false)];
     let scan = |conn: &mut Connection, model, expected: &[FileParseDiagnostics]| {
-        let stats = scan_and_chunk(conn, &log.opts(), model);
+        let stats = log.opts(false).scan_and_chunk(conn, model).scan;
         assert_reported_diagnostics(stats.unresolved_files, conn, expected);
         stats
     };
@@ -1570,36 +1171,29 @@ fn stored_parse_diagnostics_follow_the_file_through_read_failures_root_outages_a
     assert_eq!(embed_test_chunks(&mut conn), 1);
     let saved = stored_session_rows(&conn, None);
     drop(conn);
-    let mut conn = open_db(&db.path().join("test.db")).unwrap();
+    let mut conn = log.open_index();
     assert_eq!(scan(&mut conn, true, &partial).indexed, 0);
     assert_eq!(stored_session_rows(&conn, None), saved);
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let probe = TempDir::new().unwrap();
-        fs::set_permissions(probe.path(), fs::Permissions::from_mode(0o555)).unwrap();
-        if !root_skip::skip_if_root(probe.path()) {
-            let original = fs::metadata(&log.file).unwrap();
-            fs::set_permissions(&log.file, fs::Permissions::from_mode(0o000)).unwrap();
-            let attempt = index_from_dirs(&mut conn, &log.rebuild_opts(), true);
-            fs::set_permissions(&log.file, original.permissions()).unwrap();
-            let attempt = attempt.unwrap();
-            index_chunks(&mut conn).unwrap();
-            assert_eq!((attempt.indexed, attempt.total_sessions), (0, 1));
-            assert_reported_diagnostics(
-                attempt.unresolved_files,
-                &conn,
-                &[diagnostic(&log.file, Source::Claude, lines, true)],
-            );
-            assert_eq!(stored_session_rows(&conn, None), saved);
-            assert_eq!(
-                fs::metadata(&log.file).unwrap().modified().unwrap(),
-                original.modified().unwrap()
-            );
-            assert_eq!(scan(&mut conn, true, &partial).indexed, 1);
-        }
-    }
+    let original = fs::metadata(&log.file).unwrap();
+    let restore = temporary_mode(&log.file, 0);
+    let error = fs::File::open(&log.file).expect_err("fixture must deny reads");
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    let attempt = log.opts(true).scan(&mut conn, true);
+    drop(restore);
+    index_chunks(&mut conn).unwrap();
+    attempt.assert_sessions(0, 0, 1);
+    assert_reported_diagnostics(
+        attempt.unresolved_files,
+        &conn,
+        &[diagnostic(&log.file, Source::Claude, lines, true)],
+    );
+    assert_eq!(stored_session_rows(&conn, None), saved);
+    assert_eq!(
+        fs::metadata(&log.file).unwrap().modified().unwrap(),
+        original.modified().unwrap()
+    );
+    assert_eq!(scan(&mut conn, true, &partial).indexed, 1);
 
     fs::write(&log.file, valid).unwrap();
     let before_preservation = stored_session_rows(&conn, None);
@@ -1607,16 +1201,14 @@ fn stored_parse_diagnostics_follow_the_file_through_read_failures_root_outages_a
     assert_eq!(stored_session_rows(&conn, None), before_preservation);
     let hidden = log.tmp.path().join("hidden");
     fs::rename(&log.claude, &hidden).unwrap();
-    assert_eq!(
-        skipped_roots(&scan(&mut conn, true, &partial)),
-        [(Source::Claude, SkippedReason::AllRootsMissing, 1)]
-    );
+    scan(&mut conn, true, &partial).assert_skipped(&[(
+        Source::Claude,
+        SkippedReason::AllRootsMissing,
+        1,
+    )]);
     fs::rename(hidden, &log.claude).unwrap();
     assert_eq!(scan(&mut conn, true, &[]).indexed, 1);
-    assert_eq!(
-        collect_strings(&conn, "SELECT text FROM messages"),
-        ["retained question"]
-    );
+    conn.assert_strings("SELECT text FROM messages", &["retained question"]);
 
     let tail = log.claude.join("tail.jsonl");
     fs::write(
@@ -1624,59 +1216,37 @@ fn stored_parse_diagnostics_follow_the_file_through_read_failures_root_outages_a
         "{\"type\":\"user\",\"message\":{\"content\":\"completed by append",
     )
     .unwrap();
-    let tail_only = LineDiagnostics {
-        incomplete_tail_lines: 1,
-        ..Default::default()
-    };
-    let unresolved = [diagnostic(&tail, Source::Claude, tail_only, false)];
+    let unresolved = [diagnostic(&tail, Source::Claude, [0, 0, 1], false)];
     assert_eq!(scan(&mut conn, true, &unresolved).total_sessions, 1);
-    fs::OpenOptions::new()
-        .append(true)
-        .open(&tail)
-        .unwrap()
-        .write_all(b"\"}}\n")
-        .unwrap();
+    append_log(&tail, "\"}}\n");
     assert_eq!(scan(&mut conn, true, &[]).total_sessions, 2);
-    assert_eq!(
-        collect_strings(&conn, "SELECT text FROM messages ORDER BY rowid"),
-        ["retained question", "completed by append"]
-    );
+    conn.assert_strings(MESSAGE_TEXT, &["retained question", "completed by append"]);
     fs::remove_file(tail).unwrap();
     let empty = log.claude.join("no-messages.jsonl");
     fs::write(&empty, "invalid\n").unwrap();
-    let without_session = [diagnostic(
-        &empty,
-        Source::Claude,
-        ONE_INVALID_JSON_LINE,
-        false,
-    )];
+    let without_session = [diagnostic(&empty, Source::Claude, [1, 0, 0], false)];
     assert_eq!(scan(&mut conn, true, &without_session).total_sessions, 1);
     fs::remove_file(empty).unwrap();
     scan(&mut conn, true, &[]);
 }
 
-#[cfg(unix)]
 #[test]
 fn colliding_display_paths_keep_independent_diagnostics_until_each_file_is_resolved() {
     use std::os::unix::ffi::OsStringExt;
 
     // why-not: no enumeration, because APFS refuses the file names that are not UTF-8 this test needs
     fn index_paths_without_enumeration(conn: &mut Connection, paths: &[PathBuf]) -> usize {
-        let existing = load_existing_sessions(conn).unwrap();
-        let tx = conn.transaction().unwrap();
-        let ctx = IndexContext {
-            tx: &tx,
-            existing: &existing,
-            force: false,
-            embedded_sessions: EmbeddedSessions::Reembeddable,
-        };
         let scan = ScanCoverage::new(
-            paths.iter().cloned().map(|p| (p, Source::Claude)).collect(),
-            HashMap::from([(Source::Claude, scan::RootScan::ReadExcept(Vec::new()))]),
+            paths
+                .iter()
+                .map(|p| (p.as_path().into(), Source::Claude))
+                .collect(),
+            [(Source::Claude, scan::RootScan::ReadExcept(Vec::new()))].into(),
         );
-        index_all(&ctx, &scan.inputs, &Observer::default()).unwrap();
-        let returned = cleanup_parse_diagnostics(&tx, &scan).unwrap();
-        tx.commit().unwrap();
+        let returned = in_index_transaction(conn, |ctx| {
+            index_all(ctx, &scan.inputs, &Observer::default()).unwrap();
+            cleanup_parse_diagnostics(ctx.tx, &scan).unwrap()
+        });
         index_chunks(conn).unwrap();
         returned
     }
@@ -1693,9 +1263,9 @@ fn colliding_display_paths_keep_independent_diagnostics_until_each_file_is_resol
     let shown = paths[2].to_str().unwrap();
     fs::write(&paths[2], "invalid JSON\n").unwrap();
     let rows = [
-        diagnostic(&paths[2], Source::Claude, ONE_INVALID_JSON_LINE, false),
-        diagnostic(&paths[1], Source::Claude, NO_LINE_ERRORS, true),
-        diagnostic(&paths[0], Source::Claude, NO_LINE_ERRORS, true),
+        diagnostic(&paths[2], Source::Claude, [1, 0, 0], false),
+        diagnostic(&paths[1], Source::Claude, [0; 3], true),
+        diagnostic(&paths[0], Source::Claude, [0; 3], true),
     ];
     let first = index_paths_without_enumeration(&mut conn, &paths);
     assert_reported_diagnostics(first, &conn, &rows);
@@ -1721,155 +1291,103 @@ fn colliding_display_paths_keep_independent_diagnostics_until_each_file_is_resol
         let unresolved = index_paths_without_enumeration(&mut conn, present);
         assert_reported_diagnostics(unresolved, &conn, remaining);
     }
-    assert_eq!(
-        collect_strings(&conn, "SELECT text FROM messages"),
-        ["readable"]
-    );
+    conn.assert_strings("SELECT text FROM messages", &["readable"]);
 }
 
 #[test]
 fn failed_fts_transaction_never_reports_saved_files() {
-    let (_dir, mut conn) = setup_test_db();
-    let source = TempDir::new().unwrap();
-    fs::write(
-        source.path().join("s.jsonl"),
-        r#"{"type":"user","message":{"role":"user","content":"question"}}"#,
-    )
-    .unwrap();
-    conn.execute_batch("CREATE TRIGGER fail_session BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'injected FTS failure'); END;").unwrap();
-    let (observer, lines) = recording();
-    let absent = source.path().join("absent");
-    let opts = IndexOptions::incremental(source.path(), &absent);
-    let error = index_from_dirs_observed(&mut conn, &opts, true, &observer)
-        .err()
-        .unwrap();
-    assert_eq!(
-        error
-            .downcast_ref::<rusqlite::Error>()
-            .map(ToString::to_string)
-            .as_deref(),
-        Some("injected FTS failure"),
-        "the SQLite error that aborted the save, under any context the run adds"
-    );
-    assert_eq!(
-        observer.snapshot()["counts"],
-        serde_json::json!({
-            "files_discovered": 1,
-            "files_remaining": 1,
-            "files_updated_committed": 0,
-        }),
-        "the file whose save failed stays remaining and none counts as committed"
-    );
-    assert!(collect_strings(&conn, "SELECT session_id FROM sessions").is_empty());
-    assert_eq!(
-        stable_lines(&lines.borrow()),
-        [
-            "index: fts_transaction: started (not yet complete)",
-            "index: enumeration: started (not yet complete)",
-            "index: enumeration: complete; unavailable roots reported separately",
-            "index: index_prepare: started (not yet complete)",
-            "index: index_prepare: complete",
-            "index: parse_fts: started (not yet complete)",
-            "index: parse_fts: unfinished; only earlier commit notifications confirm saves",
-            "index: fts_transaction: unfinished; only earlier commit notifications confirm saves"
-        ],
-        "the FTS transaction is reported unfinished, never committed"
-    );
-    conn.execute_batch("DROP TRIGGER fail_session;").unwrap();
-    assert_eq!(index_from_dirs(&mut conn, &opts, true).unwrap().indexed, 1);
-}
-
-#[test]
-fn a_codex_log_whose_name_gives_no_session_id_counts_as_empty_without_being_opened() {
-    let (_dir, mut conn) = setup_test_db();
-    let log = OneLog::new("codex", ".jsonl.zst");
-    fs::write(&log.file, "not a zstd stream").unwrap();
-
-    let counts = counts_of_an_index_and_chunk_pass(&mut conn, &log.opts(), true);
-
-    assert_eq!(
-        (counts, load_parse_diagnostics(&conn).unwrap().len()),
-        (
-            scan_counts(&[("files_discovered", 1), ("files_empty", 1)]),
-            0
-        )
-    );
+    for completed in [0, 1] {
+        let (log, mut conn) = SessionLogs::with_index("claude", "s.jsonl");
+        write_conversation(&log.file, &["question"]);
+        if completed == 1 {
+            write_conversation(&log.claude.join("other.jsonl"), &["other"]);
+        }
+        conn.batch(&format!("CREATE TRIGGER fail_session BEFORE INSERT ON sessions WHEN (SELECT count(*) FROM sessions) = {completed} BEGIN SELECT RAISE(ABORT, 'injected FTS failure'); END;"));
+        let (observer, lines) = recording();
+        let opts = log.opts(false);
+        let error = index_from_dirs_observed(&mut conn, &opts, true, &observer)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.downcast_ref::<rusqlite::Error>().unwrap().to_string(),
+            "injected FTS failure"
+        );
+        let mut expected = serde_json::json!({"files_discovered": completed + 1, "files_remaining": 1, "files_updated_committed": 0});
+        if completed > 0 {
+            for key in FILE_OUTCOMES {
+                expected[key] = usize::from(key == "files_updated").into();
+            }
+        }
+        assert_eq!(observer.snapshot()["counts"], expected);
+        assert!(conn.strings(SESSION_IDS).is_empty());
+        conn.assert_count("messages", 0);
+        assert_eq!(
+            stable_lines(&lines.borrow()),
+            [
+                "index: fts_transaction: started (not yet complete)",
+                "index: enumeration: started (not yet complete)",
+                "index: enumeration: complete; unavailable roots reported separately",
+                "index: index_prepare: started (not yet complete)",
+                "index: index_prepare: complete",
+                "index: parse_fts: started (not yet complete)",
+                "index: parse_fts: unfinished; only earlier commit notifications confirm saves",
+                "index: fts_transaction: unfinished; only earlier commit notifications confirm saves"
+            ],
+            "the FTS transaction is reported unfinished, never committed"
+        );
+        conn.batch("DROP TRIGGER fail_session;");
+        assert_eq!(
+            opts.scan_and_chunk(&mut conn, true).scan.indexed,
+            completed + 1
+        );
+    }
 }
 
 #[test]
 fn file_outcome_counts_partition_empty_failed_and_deferred_work() {
-    let (_dir, mut conn) = setup_test_db();
-    let log = OneLog::new("claude", "good.jsonl");
-    let opts = log.opts();
-    let body = r#"{"type":"user","message":{"role":"user","content":"question"}}"#;
-    assert_eq!(
-        counts_of_an_index_and_chunk_pass(&mut conn, &opts, true),
-        scan_counts(&[]),
-        "a root with no logs reports every file outcome as zero"
-    );
+    let (log, mut conn) = SessionLogs::with_index("claude", "good.jsonl");
+    let opts = log.opts(false);
+    opts.assert_scan_counts(&mut conn, true, &[]);
 
-    fs::write(&log.file, body).unwrap();
+    fs::create_dir(&log.codex).unwrap();
+    fs::write(log.codex.join(".jsonl.zst"), "not a zstd stream").unwrap();
+    opts.assert_scan_counts(&mut conn, true, &[("files_empty", 1)]);
+    assert!(load_parse_diagnostics(&conn).unwrap().is_empty());
+
+    write_conversation(&log.file, &["question"]);
     fs::write(log.claude.join("empty.jsonl"), "\n").unwrap();
     fs::write(log.claude.join("broken.jsonl"), "{broken}\n").unwrap();
-    assert_eq!(
-        counts_of_an_index_and_chunk_pass(&mut conn, &opts, true),
-        scan_counts(&[
-            ("files_discovered", 3),
-            ("files_updated", 1),
-            ("files_empty", 1),
-            ("files_failed", 1),
-            ("files_updated_committed", 1),
-            ("sessions_chunked_committed", 1),
-            ("chunks_created_committed", 1),
-            ("sessions_chunk_pending", 1)
-        ])
-    );
-    assert_eq!(
-        counts_of_an_index_and_chunk_pass(&mut conn, &opts, true),
-        scan_counts(&[
-            ("files_discovered", 3),
-            ("files_unchanged", 1),
-            ("files_empty", 1),
-            ("files_failed", 1)
-        ]),
-        "the empty and broken logs are read again because no session holds them"
-    );
-
-    embed_test_chunks(&mut conn);
-    fs::write(&log.file, format!("{body}\n{body}\n")).unwrap();
-    assert_eq!(
-        counts_of_an_index_and_chunk_pass(&mut conn, &opts, false),
-        scan_counts(&[
-            ("files_discovered", 3),
-            ("files_empty", 1),
-            ("files_failed", 1),
-            ("files_deferred", 1)
-        ]),
-        "a run without the model defers the changed log of an embedded session"
-    );
+    for outcome in ["files_updated", "files_unchanged", "files_deferred"] {
+        let model_available = outcome != "files_deferred";
+        if !model_available {
+            assert_eq!(embed_test_chunks(&mut conn), 1);
+            write_conversation(&log.file, &["question", "question"]);
+        }
+        let mut expected = vec![("files_empty", 2), ("files_failed", 1), (outcome, 1)];
+        if outcome == "files_updated" {
+            expected.extend([
+                ("chunks_created_committed", 1),
+                ("sessions_chunk_pending", 1),
+            ]);
+        }
+        opts.assert_scan_counts(&mut conn, model_available, &expected);
+    }
 }
 
 #[test]
 fn a_model_absent_run_reconciles_an_unembedded_log_that_grew_and_defers_the_embedded_one() {
-    let (_dir, mut conn) = setup_test_db();
-    let log = OneLog::new("claude", "embedded.jsonl");
-    let opts = log.opts();
-    write_reuse_conversation(&log.file, &[("user", "embedded question")]);
-    scan_and_chunk(&mut conn, &opts, true);
+    let (log, mut conn) = SessionLogs::with_index("claude", "embedded.jsonl");
+    let opts = log.opts(false);
+    write_conversation(&log.file, &["embedded question"]);
+    opts.scan_and_chunk(&mut conn, true);
     embed_test_chunks(&mut conn);
-    let embedded = vector_rows_with_ids_and_generations(&conn);
-    write_reuse_conversation(
-        &log.file,
-        &[
-            ("user", "embedded question"),
-            ("user", "embedded follow-up"),
-        ],
-    );
+    let embedded = conn.strings(VECTOR_IDENTITIES);
+    write_conversation(&log.file, &["embedded question", "embedded follow-up"]);
     let unembedded = log.claude.join("unembedded.jsonl");
-    write_reuse_conversation(&unembedded, &[("user", "pending question")]);
-    scan_and_chunk(&mut conn, &opts, false);
+    write_conversation(&unembedded, &["pending question"]);
+    opts.scan_and_chunk(&mut conn, false);
     assert_eq!(
-        chunk_ranges(&conn),
+        conn.strings(CHUNK_RANGES),
         [
             r#"["embedded question",1,1]"#,
             r#"["pending question",2,2]"#
@@ -1877,61 +1395,54 @@ fn a_model_absent_run_reconciles_an_unembedded_log_that_grew_and_defers_the_embe
     );
     let pending_chunk_identity =
         "SELECT json_array(id, generation) FROM qa_chunks WHERE content = 'pending question'";
-    let identity_before = collect_strings(&conn, pending_chunk_identity);
-    conn.execute_batch(
+    let identity_before = conn.strings(pending_chunk_identity);
+    conn.batch(
         "UPDATE qa_chunks SET vec_rowid_lo = (SELECT min(rowid) FROM vec_chunks),
                               vec_rowid_hi = (SELECT max(rowid) FROM vec_chunks)
          WHERE content = 'pending question';",
-    )
-    .unwrap();
-
-    write_reuse_conversation(
-        &unembedded,
-        &[("user", "pending question"), ("user", "appended question")],
     );
-    assert_eq!(
-        counts_of_an_index_and_chunk_pass(&mut conn, &opts, false),
-        scan_counts(&[
-            ("files_discovered", 2),
+
+    write_conversation(&unembedded, &["pending question", "appended question"]);
+    opts.assert_scan_counts(
+        &mut conn,
+        false,
+        &[
             ("files_updated", 1),
             ("files_deferred", 1),
-            ("files_updated_committed", 1),
             ("chunks_matched_committed", 1),
-            ("chunks_reconciled_created_committed", 1)
-        ]),
-        "the index already reconciled the chunks of the grown log, so the chunk pass creates none"
+            ("chunks_reconciled_created_committed", 1),
+        ],
     );
     assert_eq!(
-        collect_strings(&conn, pending_chunk_identity),
+        conn.strings(pending_chunk_identity),
         identity_before,
         "the matched chunk keeps its id and generation"
     );
     assert_eq!(
-        chunk_ranges(&conn),
+        conn.strings(CHUNK_RANGES),
         [
             r#"["embedded question",1,1]"#,
             r#"["pending question",2,2]"#,
             r#"["appended question",3,3]"#,
         ]
     );
-    assert_eq!(
-        collect_strings(
-            &conn,
-            "SELECT text FROM messages WHERE session_id = 'unembedded' ORDER BY rowid"
-        ),
-        ["pending question", "appended question"]
+    conn.assert_strings(
+        "SELECT text FROM messages WHERE session_id = 'unembedded' ORDER BY rowid",
+        &["pending question", "appended question"],
     );
     assert_eq!(
-        vector_rows_with_ids_and_generations(&conn),
+        conn.strings(VECTOR_IDENTITIES),
         embedded,
         "the deferred session keeps its chunk and vector rows"
     );
 }
 
-fn reuse_conversation(messages: &[(&str, &str)]) -> String {
-    messages
+fn conversation(turns: &[&str]) -> String {
+    turns
         .iter()
-        .map(|(role, text)| {
+        .flat_map(|turn| turn.split('\n').enumerate())
+        .map(|(i, text)| {
+            let role = if i == 0 { "user" } else { "assistant" };
             serde_json::json!({"type": role, "message": {"role": role, "content": text}})
                 .to_string()
                 + "\n"
@@ -1939,189 +1450,115 @@ fn reuse_conversation(messages: &[(&str, &str)]) -> String {
         .collect()
 }
 
-fn write_reuse_conversation(path: &Path, messages: &[(&str, &str)]) {
-    fs::write(path, reuse_conversation(messages)).unwrap();
-}
-
-fn chunk_vectors_without_ids(conn: &Connection) -> Vec<String> {
-    collect_strings(
-        conn,
-        "SELECT json_array(c.content, v.sub_idx, hex(v.embedding)) FROM qa_chunks c JOIN vec_chunks v ON c.id = v.chunk_id ORDER BY c.content, v.sub_idx, hex(v.embedding)",
-    )
-}
-
-fn vector_rows_with_ids_and_generations(conn: &Connection) -> Vec<String> {
-    collect_strings(
-        conn,
-        "SELECT json_array(c.id, c.generation, c.content, v.rowid, hex(v.embedding)) FROM qa_chunks c JOIN vec_chunks v ON c.id = v.chunk_id ORDER BY c.id",
-    )
-}
-
-fn embedded_contents(conn: &Connection) -> Vec<String> {
-    collect_strings(
-        conn,
-        "SELECT c.content FROM qa_chunks c JOIN vec_chunks v ON c.id = v.chunk_id ORDER BY c.id",
-    )
+fn write_conversation(path: &Path, turns: &[&str]) {
+    fs::write(path, conversation(turns)).unwrap();
 }
 
 #[test]
 fn a_later_index_writer_keeps_its_session_and_vectors_when_an_earlier_scan_finishes() {
     use rusqlite::{Error as SqliteError, ErrorCode};
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::{cell::RefCell, rc::Rc};
+
     for embed_capable in [false, true] {
-        let (db_dir, mut conn) = setup_test_db();
-        let log = Rc::new(OneLog::new("claude", "new.jsonl"));
-        let writer = open_db(&db_dir.path().join("test.db")).unwrap();
+        let (log, mut conn) = SessionLogs::with_index("claude", "new.jsonl");
+        let writer = log.open_index();
         writer.busy_timeout(Duration::ZERO).unwrap();
-        let writer = RefCell::new(writer);
-        let writer_log = Rc::clone(&log);
-        let index_new = Rc::new(move || -> Result<Vec<String>> {
-            let mut writer = writer.borrow_mut();
-            index_from_dirs(&mut writer, &writer_log.opts(), true)?;
-            index_chunks(&mut writer)?;
-            assert_eq!(
-                embed_pending(&mut writer, &MockEmbedder::new())?.embedded,
-                1
-            );
-            Ok(chunk_vectors_without_ids(&writer))
-        });
-        let outcome = Rc::new(RefCell::new(None));
-        let received = Rc::clone(&outcome);
-        let attempt = Rc::clone(&index_new);
+        let later = Rc::new(RefCell::new(writer));
+        let writer = Rc::clone(&later);
+        let opts = log.opts(false);
         let path = log.file.clone();
-        let observer = Observer::with_reporter(move |line| {
+        let observer = Observer::with_reporter(move |_, line| {
             if line.starts_with("index: enumeration: complete") {
-                write_reuse_conversation(
-                    &path,
-                    &[("user", "new question"), ("assistant", "new answer")],
-                );
-                assert!(
-                    received.replace(Some(attempt())).is_none(),
-                    "enumeration must finish once"
-                );
-            }
-        });
-        index_from_dirs_observed(&mut conn, &log.opts(), embed_capable, &observer).unwrap();
-        let saved = match outcome
-            .take()
-            .expect("the second writer ran at enumeration")
-        {
-            Ok(saved) => saved,
-            Err(error) => {
+                assert!(!path.exists(), "enumeration must finish once");
+                write_conversation(&path, &["new question\nnew answer"]);
+                let error = index_from_dirs_observed(
+                    &mut writer.borrow_mut(),
+                    &opts,
+                    true,
+                    &Observer::default(),
+                )
+                .err()
+                .expect("enumeration holds the immediate write transaction");
                 assert_eq!(
                     error
                         .downcast_ref::<SqliteError>()
                         .and_then(SqliteError::sqlite_error_code),
                     Some(ErrorCode::DatabaseBusy),
-                    "only writer contention permits a retry: {error:#}"
+                    "{error:#}"
                 );
-                index_new().unwrap()
             }
-        };
-        assert_eq!(session_ids(&conn), ["new"]);
+        });
+        let opts = log.opts(false);
+        index_from_dirs_observed(&mut conn, &opts, embed_capable, &observer).unwrap();
+        assert!(conn.strings(SESSION_IDS).is_empty());
+        let mut later = later.borrow_mut();
+        assert_eq!(opts.scan_and_chunk(&mut later, true).scan.indexed, 1);
+        assert_eq!(embed_test_chunks(&mut later), 1);
+        conn.assert_strings(SESSION_IDS, &["new"]);
+        conn.assert_strings(MESSAGE_TEXT, &["new question", "new answer"]);
+        conn.assert_strings(EMBEDDED_CONTENTS, &["new question\nnew answer"]);
         assert_eq!(
-            collect_strings(&conn, "SELECT text FROM messages ORDER BY rowid"),
-            ["new question", "new answer"]
+            conn.strings(VECTOR_CONTENTS),
+            later.strings(VECTOR_CONTENTS)
         );
-        assert_eq!(embedded_contents(&conn), ["new question\nnew answer"]);
-        assert_eq!(chunk_vectors_without_ids(&conn), saved);
     }
 }
 
-fn chunk_ranges(conn: &Connection) -> Vec<String> {
-    collect_strings(
-        conn,
-        "SELECT json_array(content, src_rowid_lo, src_rowid_hi) FROM qa_chunks ORDER BY src_rowid_lo",
-    )
-}
-
-fn session_ids(conn: &Connection) -> Vec<String> {
-    collect_strings(conn, "SELECT session_id FROM sessions ORDER BY session_id")
-}
-
-const SESSION_VECTORS: &str = "SELECT json_array(c.session_id, c.id, c.vec_rowid_lo, c.vec_rowid_hi, v.rowid, v.sub_idx) \
-     FROM vec_chunks v LEFT JOIN qa_chunks c ON c.id = v.chunk_id ORDER BY v.rowid";
-
-fn session_vectors(conn: &Connection, session_id: &str) -> Vec<String> {
-    collect_strings(conn, SESSION_VECTORS)
-        .into_iter()
-        .filter(|row| row.starts_with(&format!("[\"{session_id}\",")))
-        .collect()
-}
-
-fn two_logs_with_two_vectors_per_chunk(conn: &mut Connection) -> OneLog {
-    let log = OneLog::new("claude", "a.jsonl");
-    write_reuse_conversation(
-        &log.file,
-        &[("user", "a question"), ("assistant", "a answer")],
-    );
-    write_reuse_conversation(
-        &log.claude.join("b.jsonl"),
-        &[
-            ("user", "b question"),
-            ("assistant", "b answer"),
-            ("user", "b follow-up"),
-            ("assistant", "b second answer"),
-        ],
-    );
-    assert_eq!(index_from_dirs(conn, &log.opts(), true).unwrap().indexed, 2);
-    index_chunks(conn).unwrap();
-    assert_eq!(
-        embed_pending(conn, &MockEmbedder::with_vectors_per_text(2))
-            .unwrap()
-            .embedded,
-        3
-    );
-    log
-}
-
-fn assert_vector_cleanup(replace_log: bool, foreign_range: bool) {
-    let (_dir, mut conn) = setup_test_db();
-    let log = two_logs_with_two_vectors_per_chunk(&mut conn);
-    let other = session_vectors(&conn, "b");
-    assert_eq!(other.len(), 4);
-    assert_eq!(session_vectors(&conn, "a").len(), 2);
-    if foreign_range {
-        conn.execute_batch(
-            "UPDATE qa_chunks SET (vec_rowid_lo, vec_rowid_hi) =
+#[test]
+fn removing_or_replacing_a_log_deletes_only_vectors_in_its_own_recorded_range() {
+    for (replace_log, foreign_range) in [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let (log, mut conn) = SessionLogs::with_index("claude", "a.jsonl");
+        write_conversation(&log.file, &["a question\na answer"]);
+        write_conversation(
+            &log.claude.join("b.jsonl"),
+            &["b question\nb answer", "b follow-up\nb second answer"],
+        );
+        assert_eq!(log.opts(false).scan(&mut conn, true).indexed, 2);
+        index_chunks(&mut conn).unwrap();
+        assert_eq!(
+            embed_pending(&mut conn, &MockEmbedder::with_vectors_per_text(2))
+                .unwrap()
+                .embedded,
+            3
+        );
+        let a = conn.scalar::<i64>("SELECT id FROM qa_chunks WHERE session_id = 'a'", []);
+        let other_ranges = "SELECT json_array(id,vec_rowid_lo,vec_rowid_hi) FROM qa_chunks WHERE session_id='b' ORDER BY id";
+        let ranges = conn.strings(other_ranges);
+        let mut survivors = embeddings(&conn);
+        assert_eq!(survivors.len(), 6);
+        assert_eq!(survivors.iter().filter(|row| row.1 == a).count(), 2);
+        conn.assert_count(
+            "vec_chunks v JOIN qa_chunks c ON c.id=v.chunk_id WHERE c.session_id='b'",
+            4,
+        );
+        if !foreign_range {
+            survivors.retain(|(_, owner, _, _)| *owner != a);
+        }
+        if foreign_range {
+            conn.batch(
+                "UPDATE qa_chunks SET (vec_rowid_lo, vec_rowid_hi) =
              (SELECT min(vec_rowid_lo), max(vec_rowid_hi) FROM qa_chunks WHERE session_id = 'b')
              WHERE session_id = 'a'",
-        )
-        .unwrap();
-    }
-    if replace_log {
-        write_reuse_conversation(&log.file, &[("user", "replacement")]);
-    } else {
-        fs::remove_file(&log.file).unwrap();
-    }
-    let counts = counts_of_an_index_and_chunk_pass(&mut conn, &log.opts(), true);
-    assert_eq!(counts["chunks_removed_committed"], usize::from(replace_log));
-    let remaining = collect_strings(
-        &conn,
-        "SELECT content FROM qa_chunks WHERE session_id = 'a'",
-    );
-    assert_eq!(
-        remaining,
-        if replace_log {
-            &["replacement"][..]
-        } else {
-            &[]
+            );
         }
-    );
-    assert_eq!(session_vectors(&conn, "b"), other);
-    assert_eq!(
-        query_i64(&conn, "SELECT count(*) FROM vec_chunks"),
-        if foreign_range { 6 } else { 4 }
-    );
-}
-
-#[test]
-fn deleting_a_session_removes_every_vector_of_its_chunks_and_keeps_the_other_sessions_vectors() {
-    assert_vector_cleanup(false, false);
-}
-
-#[test]
-fn deleting_a_session_whose_chunk_records_another_chunks_vector_range_keeps_that_vector() {
-    assert_vector_cleanup(false, true);
+        if replace_log {
+            write_conversation(&log.file, &["replacement"]);
+        } else {
+            fs::remove_file(&log.file).unwrap();
+        }
+        let counts = log.opts(false).scan_and_chunk(&mut conn, true).counts;
+        assert_eq!(counts["chunks_removed_committed"], usize::from(replace_log));
+        let remaining = conn.strings("SELECT content FROM qa_chunks WHERE session_id = 'a'");
+        assert_eq!(
+            remaining,
+            if replace_log {
+                &["replacement"][..]
+            } else {
+                &[]
+            }
+        );
+        assert_eq!(conn.strings(other_ranges), ranges);
+        assert_eq!(embeddings(&conn), survivors);
+    }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{parse_checked_session, turns};
 
 const ROLLOUT_NAME: &str = "rollout-2026-04-27T00-00-00-01900000-0000-7000-8000-000000000001.jsonl";
 const ROLLOUT_TURNS: &str = concat!(
@@ -13,73 +14,93 @@ const ROLLOUT_META: &str = r#"{"timestamp":"2026-04-27T00:00:00Z","type":"sessio
 #[test]
 fn codex_rollouts_keep_their_identity_and_vectors_through_compression_and_relocation() {
     for archive in [false, true] {
-        for body in [
-            format!("{ROLLOUT_META}\n{ROLLOUT_TURNS}"),
-            ROLLOUT_TURNS.into(),
+        for (body, id, project, timestamp) in [
+            (
+                format!("{ROLLOUT_META}\n{ROLLOUT_TURNS}"),
+                rollout_id(1),
+                "/proj",
+                1_777_248_000_000_i64,
+            ),
+            (
+                ROLLOUT_TURNS.into(),
+                ROLLOUT_NAME.trim_end_matches(".jsonl").to_owned(),
+                "",
+                1_777_248_001_000,
+            ),
         ] {
-            let (_db, mut conn) = setup_test_db();
-            let roots = CodexRoots::new();
-            let opts = IndexOptions {
-                codex_archived_dir: archive.then_some(roots.archived.as_path()),
-                ..roots.opts()
-            };
-            let plain = roots.day.join(ROLLOUT_NAME);
+            let (_dir, mut conn, mut opts, day) = archive_index();
+            if !archive {
+                opts.codex_archived_dir = None;
+            }
+            let plain = day.join(ROLLOUT_NAME);
             let mut compressed = plain.with_added_extension("zst");
             fs::write(&plain, &body).unwrap();
             fs::write(&compressed, zstd::encode_all(body.as_bytes(), 0).unwrap()).unwrap();
 
-            let first = scan_and_chunk(&mut conn, &opts, true);
-            assert_eq!((first.indexed, first.total_sessions), (1, 1));
+            let slug = "2026-04-27-01900000";
+            for path in [&plain, &compressed] {
+                let parsed = parse_checked_session(path, Source::Codex);
+                let meta = &parsed.metadata;
+                assert_eq!(meta.session_id, id);
+                assert_eq!(meta.slug, slug);
+                assert_eq!(meta.project, project);
+                assert_eq!(meta.timestamp, Some(timestamp));
+                assert_eq!(
+                    turns(&parsed),
+                    [
+                        (Role::User, "which flag disables the cache"),
+                        (Role::Assistant, "pass --no-cache")
+                    ]
+                );
+                assert!(
+                    parsed.origin.has_records
+                        && !parsed.origin.automated()
+                        && !parsed.origin.identity_conflict
+                );
+                assert!(parsed.diagnostics.is_empty());
+            }
+            let first = opts.scan_and_chunk(&mut conn, true).scan;
+            first.assert_sessions(1, 0, 1);
             assert_eq!(embed_test_chunks(&mut conn), 1);
-            let identity = |conn: &Connection| {
-                collect_strings(
-                    conn,
-                    "SELECT json_array(session_id, slug, project, timestamp) FROM sessions",
-                )
+            let check_owner = |conn: &Connection, path: &Path| {
+                let rows = conn.strings("SELECT json_array(session_id, slug, project, timestamp, file_path) FROM sessions");
+                assert_eq!(
+                    rows,
+                    [serde_json::json!([id, slug, project, timestamp, path]).to_string()]
+                );
             };
-            let owner = |conn: &Connection| collect_strings(conn, "SELECT file_path FROM sessions");
-            let saved = identity(&conn);
-            let vectors = chunk_vectors_without_ids(&conn);
+            check_owner(&conn, &plain);
+            let vectors = conn.strings(VECTOR_CONTENTS);
             assert!(!vectors.is_empty());
-            assert_eq!(index_from_dirs(&mut conn, &opts, true).unwrap().indexed, 0);
-            assert_eq!(owner(&conn), [plain.to_str().unwrap()]);
+            assert_eq!(opts.scan(&mut conn, true).indexed, 0);
+            check_owner(&conn, &plain);
 
-            if archive {
-                let archived = roots.archived.join(compressed.file_name().unwrap());
+            if let Some(dir) = &opts.codex_archived_dir {
+                let archived = dir.join(compressed.file_name().unwrap());
                 fs::rename(&compressed, &archived).unwrap();
                 compressed = archived;
             }
             fs::remove_file(&plain).unwrap();
-            let moved = scan_and_chunk(&mut conn, &opts, true);
+            let moved = opts.scan_and_chunk(&mut conn, true).scan;
             assert_eq!(moved.total_sessions, 1);
-            assert!(moved.skipped_roots.is_empty());
+            moved.assert_skipped(&[]);
             assert_reported_diagnostics(moved.unresolved_files, &conn, &[]);
-            assert_eq!(owner(&conn), [compressed.to_str().unwrap()]);
-            assert_eq!(identity(&conn), saved);
-            assert_eq!(chunk_vectors_without_ids(&conn), vectors);
-
-            // A shadowed archive still exists, but cannot supply legacy file links.
+            let check_moved = |conn: &Connection| {
+                check_owner(conn, &compressed);
+                assert_eq!(conn.strings(VECTOR_CONTENTS), vectors);
+            };
+            check_moved(&conn);
             let twin = compressed.with_extension("");
-            conn.execute("UPDATE sessions SET files_scanned = NULL", [])
-                .unwrap();
+            conn.batch("UPDATE sessions SET files_scanned = NULL");
+            fs::write(&twin, "").unwrap();
             for shadowed in [true, false] {
-                if shadowed {
-                    fs::write(&twin, "").unwrap();
-                } else {
+                if !shadowed {
                     fs::remove_file(&twin).unwrap();
                 }
-                let scan = index_from_dirs(&mut conn, &opts, true).unwrap();
-                settle(&mut conn, scan, &Observer::default()).unwrap();
-                assert_eq!(
-                    query_i64(
-                        &conn,
-                        "SELECT COUNT(*) FROM sessions WHERE files_scanned IS NULL"
-                    ),
-                    i64::from(shadowed)
-                );
-                assert_eq!(owner(&conn), [compressed.to_str().unwrap()]);
-                assert_eq!(identity(&conn), saved);
-                assert_eq!(chunk_vectors_without_ids(&conn), vectors);
+                let scan = opts.scan(&mut conn, true);
+                settle(&mut conn, scan.seen_paths, &Observer::default()).unwrap();
+                conn.assert_count("sessions WHERE files_scanned IS NULL", i64::from(shadowed));
+                check_moved(&conn);
             }
         }
     }
@@ -87,123 +108,127 @@ fn codex_rollouts_keep_their_identity_and_vectors_through_compression_and_reloca
 
 #[test]
 fn only_supported_session_logs_are_indexed_and_a_broken_codex_frame_keeps_its_own_diagnostic() {
-    let roots = CodexRoots::new();
-    fs::create_dir_all(&roots.claude).unwrap();
-    // A matching basename in another root is a separate log.
-    let good = roots
-        .archived
-        .join(ROLLOUT_NAME)
-        .with_added_extension("zst");
-    let corrupt = roots.day.join(rollout_name(3)).with_added_extension("zst");
-    fs::write(roots.day.join(ROLLOUT_NAME), ROLLOUT_TURNS).unwrap();
-    let frame = zstd::encode_all(rollout_body(2, "compressed").as_bytes(), 0).unwrap();
-    fs::write(&good, &frame).unwrap();
-    let claude = zstd::encode_all(FRESHNESS_QUESTION.as_bytes(), 0).unwrap();
-    for (dir, name, bytes) in [
-        (&roots.claude, "a.jsonl.zst", claude.as_slice()),
-        (&roots.claude, "b.zst", &claude),
-        (&roots.claude, "c.jsonl.gz", FRESHNESS_QUESTION.as_bytes()),
-        (&roots.day, "b.zst", &frame),
-        (&roots.day, "c.jsonl.gz", rollout_body(4, "gz").as_bytes()),
-    ] {
-        fs::write(dir.join(name), bytes).unwrap();
-    }
     for broken in [false, true] {
-        let (_db, mut conn) = setup_test_db();
+        let (_dir, mut conn, opts, day) = archive_index();
+        let claude_dir = &opts.claude_dir;
+        fs::create_dir_all(claude_dir).unwrap();
+        let good = opts
+            .codex_archived_dir
+            .as_ref()
+            .unwrap()
+            .join(ROLLOUT_NAME)
+            .with_added_extension("zst");
+        let corrupt = day.join(rollout_name(3)).with_added_extension("zst");
+        fs::write(day.join(ROLLOUT_NAME), ROLLOUT_TURNS).unwrap();
+        let frame = zstd::encode_all(rollout_body(2, "compressed").as_bytes(), 0).unwrap();
+        fs::write(&good, &frame).unwrap();
+        let claude = zstd::encode_all(FRESHNESS_QUESTION.as_bytes(), 0).unwrap();
+        for (dir, name, bytes) in [
+            (claude_dir, "a.jsonl.zst", claude.as_slice()),
+            (claude_dir, "b.zst", &claude),
+            (claude_dir, "c.jsonl.gz", FRESHNESS_QUESTION.as_bytes()),
+            (&day, "b.zst", &frame),
+            (&day, "c.jsonl.gz", rollout_body(4, "gz").as_bytes()),
+        ] {
+            fs::write(dir.join(name), bytes).unwrap();
+        }
         let mut diagnostics = Vec::new();
         if broken {
             fs::write(&corrupt, &frame[..frame.len() / 2]).unwrap();
-            diagnostics.push(diagnostic(&corrupt, Source::Codex, NO_LINE_ERRORS, true));
+            diagnostics.push(diagnostic(&corrupt, Source::Codex, [0; 3], true));
         }
         let observer = Observer::default();
-        let scan = index_from_dirs_observed(&mut conn, &roots.opts(), true, &observer).unwrap();
+        let scan = index_from_dirs_observed(&mut conn, &opts, true, &observer).unwrap();
+        let counts = &observer.snapshot()["counts"];
+        assert_eq!(counts["files_discovered"], 2 + usize::from(broken));
+        scan.assert_sessions(2, 0, 2);
+        let live = day.join(ROLLOUT_NAME);
+        let expected = [
+            ("01900000-0000-7000-8000-000000000002", good.as_path()),
+            (ROLLOUT_NAME.strip_suffix(".jsonl").unwrap(), live.as_path()),
+        ];
+        let owners = conn
+            .strings("SELECT json_array(session_id, file_path) FROM sessions ORDER BY session_id");
         assert_eq!(
-            observer.snapshot()["counts"]["files_discovered"],
-            2 + usize::from(broken)
-        );
-        assert_eq!((scan.indexed, scan.total_sessions), (2, 2));
-        assert_eq!(
-            session_ids(&conn),
-            [
-                "01900000-0000-7000-8000-000000000002",
-                ROLLOUT_NAME.strip_suffix(".jsonl").unwrap()
-            ]
-        );
-        assert_eq!(
-            collect_strings(&conn, "SELECT file_path FROM sessions ORDER BY session_id"),
-            [
-                good.to_str().unwrap(),
-                roots.day.join(ROLLOUT_NAME).to_str().unwrap()
-            ]
+            owners,
+            expected.map(|row| serde_json::json!(row).to_string())
         );
         index_chunks(&mut conn).unwrap();
         assert_reported_diagnostics(scan.unresolved_files, &conn, &diagnostics);
     }
 }
 
+fn rollout_id(n: u8) -> String {
+    format!("01900000-0000-7000-8000-0000000000{n:02}")
+}
+
 fn rollout_name(n: u8) -> String {
-    format!("rollout-2026-04-27T00-00-00-01900000-0000-7000-8000-0000000000{n:02}.jsonl")
+    format!("rollout-2026-04-27T00-00-00-{}.jsonl", rollout_id(n))
 }
 
 fn rollout_body(n: u8, topic: &str) -> String {
-    format!(
-        r#"{{"timestamp":"2026-04-27T00:00:00Z","type":"session_meta","payload":{{"id":"01900000-0000-7000-8000-0000000000{n:02}","cwd":"/proj"}}}}
-{{"timestamp":"2026-04-27T00:00:01Z","type":"response_item","payload":{{"role":"user","content":[{{"type":"input_text","text":"{topic} question"}}]}}}}
-"#
-    )
+    let turn = codex_turn(&rollout_id(n), &format!("{topic} question"));
+    format!("{turn}\n")
 }
 
-struct CodexRoots {
-    tmp: TempDir,
-    claude: PathBuf,
-    sessions: PathBuf,
-    day: PathBuf,
-    archived: PathBuf,
+fn archive_index() -> (TempDir, Connection, IndexOptions, PathBuf) {
+    let (dir, conn) = setup_test_db();
+    let opts = IndexOptions::resolve(dir.path(), false, |_| None);
+    let day = opts.codex_dir.join("2026/04/27");
+    fs::create_dir_all(&day).unwrap();
+    fs::create_dir(opts.codex_archived_dir.as_ref().unwrap()).unwrap();
+    (dir, conn, opts, day)
 }
 
-impl CodexRoots {
-    fn new() -> Self {
-        let tmp = TempDir::new().unwrap();
-        let claude = tmp.path().join("claude_projects");
-        let sessions = tmp.path().join(".codex/sessions");
-        let day = sessions.join("2026/04/27");
-        let archived = tmp.path().join(".codex/archived_sessions");
-        fs::create_dir_all(&day).unwrap();
-        fs::create_dir_all(&archived).unwrap();
-        Self {
-            tmp,
-            claude,
-            sessions,
-            day,
-            archived,
-        }
-    }
+fn seed_archive_owners(live: &Path, archive: &Path) -> [PathBuf; 3] {
+    [
+        (1, live, "live"),
+        (2, archive, "archived"),
+        (3, live, "third"),
+    ]
+    .map(|(n, dir, topic)| {
+        let path = dir.join(rollout_name(n));
+        fs::write(&path, rollout_body(n, topic)).unwrap();
+        path
+    })
+}
 
-    fn opts(&self) -> IndexOptions<'_> {
-        IndexOptions {
-            force: false,
-            claude_dir: &self.claude,
-            codex_dir: &self.sessions,
-            codex_archived_dir: Some(&self.archived),
+#[test]
+fn a_later_archive_is_indexed_even_when_the_live_root_is_missing_or_incomplete() {
+    for incomplete in [false, true] {
+        let (_dir, mut conn, opts, day) = archive_index();
+        let archive = opts.codex_archived_dir.as_ref().unwrap();
+        let [_, archived, _] = seed_archive_owners(&day, archive);
+        opts.scan(&mut conn, true);
+        fs::remove_dir_all(&opts.codex_dir).unwrap();
+        if incomplete {
+            fs::create_dir_all(opts.codex_dir.join("a/b/c/d/e/f/g/h/i/j")).unwrap();
         }
+        fs::remove_file(archived).unwrap();
+        fs::write(archive.join(rollout_name(4)), rollout_body(4, "new")).unwrap();
+        let stats = opts.scan(&mut conn, true);
+        let (expected, reason) = if incomplete {
+            (vec![1, 2, 3, 4], SkippedReason::IncompleteEnumeration)
+        } else {
+            (vec![1, 3, 4], SkippedReason::SomeRootsMissing)
+        };
+        stats.assert_skipped(&[(Source::Codex, reason, expected.len() - 1)]);
+        assert_eq!(
+            conn.strings(SESSION_IDS),
+            expected.into_iter().map(rollout_id).collect::<Vec<_>>()
+        );
     }
 }
 
 #[test]
 fn archive_loss_and_recovery_reconcile_only_confirmed_missing_sessions_and_diagnostics() {
-    let (_db, mut conn) = setup_test_db();
-    let roots = CodexRoots::new();
-    let ids = [1, 2, 3].map(|n| format!("01900000-0000-7000-8000-0000000000{n:02}"));
-    for (n, dir, topic) in [
-        (1, &roots.day, "live"),
-        (2, &roots.archived, "archived"),
-        (3, &roots.day, "deleted"),
-    ] {
-        fs::write(dir.join(rollout_name(n)), rollout_body(n, topic)).unwrap();
-    }
+    let (_dir, mut conn, opts, day) = archive_index();
+    let archived = opts.codex_archived_dir.as_ref().unwrap();
+    let ids = [1, 2, 3].map(rollout_id);
+    let [live, _, deleted] = seed_archive_owners(&day, archived);
     let unreadable = [
-        roots.archived.join(format!("{}.zst", rollout_name(4))),
-        roots.day.join(format!("{}.zst", rollout_name(5))),
+        archived.join(format!("{}.zst", rollout_name(4))),
+        day.join(format!("{}.zst", rollout_name(5))),
     ];
     let mut truncated = zstd::encode_all(rollout_body(4, "broken").as_bytes(), 0).unwrap();
     truncated.truncate(truncated.len() / 2);
@@ -212,78 +237,59 @@ fn archive_loss_and_recovery_reconcile_only_confirmed_missing_sessions_and_diagn
     }
     let diagnostics = unreadable
         .each_ref()
-        .map(|path| diagnostic(path, Source::Codex, NO_LINE_ERRORS, true));
+        .map(|path| diagnostic(path, Source::Codex, [0; 3], true));
     let mut scan = |sessions: &[String], reports: &[FileParseDiagnostics]| {
-        let stats = scan_and_chunk(&mut conn, &roots.opts(), true);
+        let stats = opts.scan_and_chunk(&mut conn, true).scan;
         assert_eq!(stats.total_sessions, sessions.len());
-        assert_eq!(session_ids(&conn), sessions);
+        assert_eq!(conn.strings(SESSION_IDS), sessions);
         assert_reported_diagnostics(stats.unresolved_files, &conn, reports);
         stats
     };
-    assert!(scan(&ids, &diagnostics).skipped_roots.is_empty());
+    scan(&ids, &diagnostics).assert_skipped(&[]);
 
-    fs::remove_dir_all(&roots.archived).unwrap();
-    fs::remove_file(roots.day.join(rollout_name(3))).unwrap();
+    fs::remove_dir_all(archived).unwrap();
+    fs::remove_file(deleted).unwrap();
     fs::remove_file(&unreadable[1]).unwrap();
-    let incomplete = roots.sessions.join("deep");
+    let incomplete = opts.codex_dir.join("deep");
     fs::create_dir_all(incomplete.join("a/b/c/d/e/f/g/h/i")).unwrap();
     let partial = scan(&ids, &diagnostics);
-    assert_eq!(
-        skipped_roots(&partial),
-        [(Source::Codex, SkippedReason::IncompleteEnumeration, 2)]
-    );
+    partial.assert_skipped(&[(Source::Codex, SkippedReason::IncompleteEnumeration, 2)]);
 
     fs::remove_dir_all(incomplete).unwrap();
     let missing = scan(&ids[..2], &diagnostics[..1]);
-    assert_eq!(
-        skipped_roots(&missing),
-        [(Source::Codex, SkippedReason::SomeRootsMissing, 1)]
-    );
+    missing.assert_skipped(&[(Source::Codex, SkippedReason::SomeRootsMissing, 1)]);
     let note = &missing.skipped_roots[0];
-    assert_eq!(note.reason.as_str(), "missing_root");
+    assert_eq!(serde_json::json!(note.reason), "missing_root");
     assert_eq!(
         note.note(),
         "a codex root is unavailable — preserved 1 existing session(s) under it and reconciled the rest; re-run `recall index` once the root is back so a full scan can reconcile them"
     );
 
-    fs::create_dir(&roots.archived).unwrap();
-    assert!(scan(&ids[..1], &[]).skipped_roots.is_empty());
-    fs::remove_dir(&roots.archived).unwrap();
-    fs::remove_file(roots.day.join(rollout_name(1))).unwrap();
-    assert!(scan(&[], &[]).skipped_roots.is_empty());
+    fs::create_dir(archived).unwrap();
+    scan(&ids[..1], &[]).assert_skipped(&[]);
+    fs::remove_dir(archived).unwrap();
+    fs::remove_file(live).unwrap();
+    scan(&[], &[]).assert_skipped(&[]);
 }
 
 #[test]
 fn an_unreadable_archive_or_parent_preserves_logs_moved_out_of_the_live_root() {
-    use std::os::unix::fs::PermissionsExt;
     for lock_parent in [false, true] {
-        let (_db, mut conn) = setup_test_db();
-        let roots = CodexRoots::new();
-        let parent = roots.tmp.path().join("separate");
+        let (dir, mut conn, mut opts, day) = archive_index();
+        let parent = dir.path().join("separate");
         let archive = parent.join("archive");
         fs::create_dir_all(&archive).unwrap();
-        let opts = IndexOptions {
-            codex_archived_dir: Some(&archive),
-            ..roots.opts()
-        };
-        let moved = roots.day.join(rollout_name(3));
-        fs::write(roots.day.join(rollout_name(1)), rollout_body(1, "live")).unwrap();
-        fs::write(archive.join(rollout_name(2)), rollout_body(2, "archived")).unwrap();
-        fs::write(&moved, rollout_body(3, "moved")).unwrap();
-        index_from_dirs(&mut conn, &opts, true).unwrap();
-        let before = session_ids(&conn);
+        opts.codex_archived_dir = Some(archive.clone());
+        let [_, _, moved] = seed_archive_owners(&day, &archive);
+        opts.scan(&mut conn, true);
+        let before = conn.strings(SESSION_IDS);
         assert_eq!(before.len(), 3);
         fs::rename(moved, archive.join(rollout_name(3))).unwrap();
         let locked = if lock_parent { &parent } else { &archive };
-        let permissions = fs::metadata(locked).unwrap().permissions();
-        fs::set_permissions(locked, fs::Permissions::from_mode(0o000)).unwrap();
-        let stats = index_from_dirs(&mut conn, &opts, true);
-        fs::set_permissions(locked, permissions).unwrap();
-        assert_eq!(
-            skipped_roots(&stats.unwrap()),
-            [(Source::Codex, SkippedReason::IncompleteEnumeration, 2)]
-        );
-        assert_eq!(session_ids(&conn), before);
+        let _restore = temporary_mode(locked, 0);
+        let stats = opts.scan(&mut conn, true);
+        stats.assert_skipped(&[(Source::Codex, SkippedReason::IncompleteEnumeration, 2)]);
+        assert_eq!(conn.strings(SESSION_IDS), before);
     }
 }
 
@@ -293,44 +299,81 @@ fn a_rewritten_archive_log_can_replace_only_the_session_it_still_owns() {
     let inherited = (1, "live", Some("inherited question"));
     let renamed = (2, "archive", Some("renamed question"));
     let empty = (1, "archive", None);
-    for (has_heir, body, updated, empty_files, expected) in [
-        (false, new_body.as_str(), 1, 0, vec![renamed]),
-        (true, new_body.as_str(), 2, 0, vec![inherited, renamed]),
-        (false, ROLLOUT_META, 1, 0, vec![empty]),
-        (true, ROLLOUT_META, 1, 1, vec![inherited]),
+    struct Case<'a> {
+        has_heir: bool,
+        body: &'a str,
+        updated: usize,
+        empty_files: usize,
+        owners: &'a [(u8, &'a str, Option<&'a str>)],
+    }
+    for case in [
+        Case {
+            has_heir: false,
+            body: &new_body,
+            updated: 1,
+            empty_files: 0,
+            owners: &[renamed],
+        },
+        Case {
+            has_heir: true,
+            body: &new_body,
+            updated: 2,
+            empty_files: 0,
+            owners: &[inherited, renamed],
+        },
+        Case {
+            has_heir: false,
+            body: ROLLOUT_META,
+            updated: 1,
+            empty_files: 0,
+            owners: &[empty],
+        },
+        Case {
+            has_heir: true,
+            body: ROLLOUT_META,
+            updated: 1,
+            empty_files: 1,
+            owners: &[inherited],
+        },
     ] {
-        let (_db, mut conn) = setup_test_db();
-        let roots = CodexRoots::new();
-        let archive = roots.archived.join("rollout-a.jsonl");
-        let live = roots.day.join("rollout-b.jsonl");
+        let (_dir, mut conn, opts, day) = archive_index();
+        let archive = opts
+            .codex_archived_dir
+            .as_ref()
+            .unwrap()
+            .join("rollout-a.jsonl");
+        let live = day.join("rollout-b.jsonl");
         fs::write(&archive, rollout_body(1, "first")).unwrap();
-        index_from_dirs(&mut conn, &roots.opts(), true).unwrap();
-        if has_heir {
+        opts.scan(&mut conn, true);
+        if case.has_heir {
             fs::write(&live, rollout_body(1, "inherited")).unwrap();
         }
-        fs::write(&archive, body).unwrap();
+        fs::write(&archive, case.body).unwrap();
 
         let observer = Observer::default();
-        let stats = index_from_dirs_observed(&mut conn, &roots.opts(), true, &observer).unwrap();
-        assert_eq!(stats.indexed, updated);
-        assert_eq!(observer.snapshot()["counts"]["files_empty"], empty_files);
-        let mut owners = Vec::new();
-        let mut messages = Vec::new();
-        for (id, owner, question) in expected {
-            let session = format!("01900000-0000-7000-8000-0000000000{id:02}");
-            let path = if owner == "live" { &live } else { &archive };
-            owners.push(serde_json::json!([session, path]).to_string());
-            if let Some(question) = question {
-                messages.push(serde_json::json!([session, question]).to_string());
-            }
-        }
+        let stats = index_from_dirs_observed(&mut conn, &opts, true, &observer).unwrap();
+        assert_eq!(stats.indexed, case.updated);
         assert_eq!(
-            collect_strings(
-                &conn,
-                "SELECT json_array(session_id, file_path) FROM sessions ORDER BY session_id"
-            ),
-            owners
+            observer.snapshot()["counts"]["files_empty"],
+            case.empty_files
         );
-        assert_eq!(collect_strings(&conn, MESSAGES_BY_SESSION), messages);
+        let expected: Vec<_> = case
+            .owners
+            .iter()
+            .copied()
+            .map(|(id, owner, question)| {
+                let path = if owner == "live" { &live } else { &archive };
+                serde_json::json!([rollout_id(id), path, question.as_slice()]).to_string()
+            })
+            .collect();
+        assert_eq!(
+            conn.strings(
+                "SELECT json_array(s.session_id, s.file_path,
+                            json(CASE WHEN m.rowid IS NULL THEN '[]' ELSE json_array(m.text) END))
+                 FROM sessions s FULL JOIN messages m ON m.session_id = s.session_id
+                 ORDER BY s.session_id, m.rowid"
+            ),
+            expected
+        );
     }
 }

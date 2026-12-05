@@ -1,11 +1,10 @@
-use std::fs;
+use crate::test_support::turns;
 
 use serde_json::json;
 
 use super::*;
-use crate::parser::tests::{
-    DATED_ROLLOUT, parse_checked_session, turns, write_test_jsonl as write_jsonl,
-};
+use crate::parser::Source;
+use crate::parser::tests::{DATED_ROLLOUT, parse_at, parse_lines};
 
 const USER_TURN: &str = r#"{"timestamp":"2026-01-18T01:40:00Z","type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"hello"}]}}"#;
 #[test]
@@ -28,6 +27,7 @@ fn slug_prefers_the_session_directory_then_the_rollout_date_and_keeps_the_filena
         ("rollout-2026-1-18T01.jsonl", "rollout-"),
         ("rollout-2026-13-01T00-00-00-x.jsonl", "rollout-"),
         ("rollout-2026-02-30T00-00-00-x.jsonl", "rollout-"),
+        ("rollout-2026-+3-01T00-00-00-x.jsonl", "rollout-"),
         ("other-2026-01-18.jsonl", "other-20"),
         ("sessions/2026/xx/99/session.jsonl", "2026-xx-99"),
         (
@@ -36,10 +36,8 @@ fn slug_prefers_the_session_directory_then_the_rollout_date_and_keeps_the_filena
         ),
     ] {
         let path = root.path().join("archived_sessions").join(relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, USER_TURN).unwrap();
         assert_eq!(
-            parse_checked_session(&path, Source::Codex).metadata.slug,
+            parse_at(&path, Source::Codex, USER_TURN).metadata.slug,
             expected,
             "{relative}"
         );
@@ -117,13 +115,19 @@ fn conflicting_metadata_ids_stay_conflicted_even_after_an_id_matches_again() {
         ("fixed", &["other", "fixed"], "fixed", true),
         ("rollout-test", &["fixed", "fixed"], "fixed", false),
     ] {
-        let mut log = CodexLog::new(filename.to_owned());
-        for id in ids {
-            log.observe(&json!({"type":"session_meta","payload":{"id":id,"thread_source":"guardian_review"}}));
-        }
-        assert_eq!(log.session_id, expected);
-        assert_eq!(log.origin.identity_conflict, conflict);
-        assert_eq!(log.origin.automated(), !conflict);
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(format!("{filename}.jsonl"));
+        let lines = ids
+            .iter()
+            .map(|id| {
+                json!({"type":"session_meta","payload":{"id":id,"thread_source":"guardian_review"}})
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        let parsed = parse_at(&path, Source::Codex, lines.join("\n"));
+        assert_eq!(parsed.metadata.session_id, expected);
+        assert_eq!(parsed.origin.identity_conflict, conflict);
+        assert_eq!(parsed.origin.automated(), !conflict);
     }
 }
 
@@ -132,21 +136,22 @@ fn only_response_items_carry_messages_and_only_session_metadata_sets_the_project
     let quoted = r#"Explain approval review and {"thread_source":"guardian_review"}"#;
     let user = json!({"type":"response_item","role":"assistant","payload":{
         "role":"user","source":{"subagent":"review"},"content":quoted}});
-    let tmp = write_jsonl(&[
-        "null",
-        r#"{"type":"session_meta","payload":{"id":17,"thread_source":"subagent"}}"#,
-        r#"{"type":"event_msg","role":"user","content":"ignored event"}"#,
-        r#"{"type":"turn_context","role":"assistant","content":"ignored context"}"#,
-        r#"{"type":"response_item","role":"user","payload":{"role":"developer","content":"ignored developer"}}"#,
-        r#"{"type":"response_item","payload":{"role":17,"content":"ignored malformed role"}}"#,
-        r#"{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\nCurrent working directory: /ignored\n</environment_context>"}]}"#,
-        r#"{"type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"<user_instructions>system instructions</user_instructions>"}]}}"#,
-        &user.to_string(),
-        r#"{"role":"assistant","content":"a record without a type"}"#,
-        r#"{"type":"response_item","payload":{"role":"assistant","content":"answer"}}"#,
-    ]);
-
-    let parsed = parse_checked_session(tmp.path(), Source::Codex);
+    let parsed = parse_lines(
+        Source::Codex,
+        &[
+            "null",
+            r#"{"type":"session_meta","payload":{"id":17,"thread_source":"subagent"}}"#,
+            r#"{"type":"event_msg","role":"user","content":"ignored event"}"#,
+            r#"{"type":"turn_context","role":"assistant","content":"ignored context"}"#,
+            r#"{"type":"response_item","role":"user","payload":{"role":"developer","content":"ignored developer"}}"#,
+            r#"{"type":"response_item","payload":{"role":17,"content":"ignored malformed role"}}"#,
+            r#"{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\nCurrent working directory: /ignored\n</environment_context>"}]}"#,
+            r#"{"type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"<user_instructions>system instructions</user_instructions>"}]}}"#,
+            &user.to_string(),
+            r#"{"role":"assistant","content":"a record without a type"}"#,
+            r#"{"type":"response_item","payload":{"role":"assistant","content":"answer"}}"#,
+        ],
+    );
 
     assert_eq!(
         turns(&parsed),
@@ -156,61 +161,4 @@ fn only_response_items_carry_messages_and_only_session_metadata_sets_the_project
     assert!(parsed.origin.has_records);
     assert!(!parsed.origin.automated());
     assert!(parsed.diagnostics.is_empty());
-}
-
-const ROLLOUT_NAME: &str = "rollout-2026-04-27T00-00-00-01900000-0000-7000-8000-000000000001.jsonl";
-const META: &str = r#"{"timestamp":"2026-04-27T00:00:00Z","type":"session_meta","payload":{"id":"01900000-0000-7000-8000-000000000001","cwd":"/proj"}}"#;
-const TURNS: &str = concat!(
-    r#"{"timestamp":"2026-04-27T00:00:01Z","type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"compressed question"}]}}"#,
-    "\n",
-    r#"{"timestamp":"2026-04-27T00:00:02Z","type":"response_item","payload":{"role":"assistant","content":[{"type":"output_text","text":"compressed answer"}]}}"#,
-    "\n",
-);
-
-#[test]
-fn plain_and_compressed_logs_resolve_the_same_metadata_and_turns_with_or_without_a_header() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("sessions/2026/04/27");
-    fs::create_dir_all(&dir).unwrap();
-    for (body, id, project, timestamp) in [
-        (
-            format!("{META}\n{TURNS}"),
-            "01900000-0000-7000-8000-000000000001",
-            "/proj",
-            1_777_248_000_000,
-        ),
-        (
-            TURNS.to_owned(),
-            ROLLOUT_NAME.strip_suffix(".jsonl").unwrap(),
-            "",
-            1_777_248_001_000,
-        ),
-    ] {
-        for (name, bytes) in [
-            (ROLLOUT_NAME.to_owned(), body.as_bytes().to_owned()),
-            (
-                format!("{ROLLOUT_NAME}.zst"),
-                zstd::encode_all(body.as_bytes(), 0).unwrap(),
-            ),
-        ] {
-            let path = dir.join(name);
-            fs::write(&path, bytes).unwrap();
-            let parsed = parse_checked_session(&path, Source::Codex);
-            assert_eq!(parsed.metadata.session_id, id);
-            assert_eq!(parsed.metadata.slug, "2026-04-27-01900000");
-            assert_eq!(parsed.metadata.project, project);
-            assert_eq!(parsed.metadata.timestamp, Some(timestamp));
-            assert_eq!(
-                turns(&parsed),
-                [
-                    (Role::User, "compressed question"),
-                    (Role::Assistant, "compressed answer")
-                ]
-            );
-            assert!(parsed.origin.has_records);
-            assert!(!parsed.origin.automated());
-            assert!(!parsed.origin.identity_conflict);
-            assert!(parsed.diagnostics.is_empty());
-        }
-    }
 }

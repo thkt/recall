@@ -37,46 +37,39 @@ impl Refusal {
 }
 
 pub fn schema_state(conn: &Connection) -> Result<SchemaState> {
-    let sessions = table_def(conn, "sessions")?;
-    let messages = table_def(conn, "messages")?;
-    let chunks = table_def(conn, "qa_chunks")?;
-    let vectors = table_def(conn, "vec_chunks")?;
-    let lacks = |definition: &Option<String>, markers: &[&str]| {
-        definition
-            .as_ref()
-            .is_some_and(|sql| markers.iter().any(|marker| !sql.contains(marker)))
-    };
-    if lacks(
-        &sessions,
-        &[
-            "session_type",
-            "files_scanned",
-            "file_size",
-            "chunks_indexed",
-        ],
-    ) || lacks(&messages, &[FTS_TOKENIZER])
-        || lacks(&chunks, &["src_rowid_lo", "generation"])
-        || lacks(&vectors, &["sub_idx"])
-        || chunks
-            .as_ref()
-            .is_some_and(|sql| sql.contains("chunk_hash"))
-    {
-        return Ok(SchemaState::Refused(Refusal::Unsupported));
+    let mut state = SchemaState::Current;
+    const SESSION_MARKERS: &[&str] = &[
+        "session_type",
+        "files_scanned",
+        "file_size",
+        "chunks_indexed",
+    ];
+    for (name, required) in [
+        ("sessions", SESSION_MARKERS),
+        ("messages", &[FTS_TOKENIZER]),
+        ("qa_chunks", &["src_rowid_lo", "generation"]),
+        ("vec_chunks", &["sub_idx"]),
+    ] {
+        match table_def(conn, name)? {
+            Some(sql)
+                if required.iter().any(|marker| !sql.contains(marker))
+                    || (name == "qa_chunks" && sql.contains("chunk_hash")) =>
+            {
+                state = SchemaState::Refused(Refusal::Unsupported);
+            }
+            None if name == "sessions" => state = SchemaState::Empty,
+            None if state == SchemaState::Current => {
+                state = SchemaState::Refused(Refusal::Incomplete)
+            }
+            _ => {}
+        }
     }
-    if sessions.is_none() {
-        return Ok(SchemaState::Empty);
+    for name in ["messages_vocab", "parse_diagnostics", "qa_chunk_generation"] {
+        if state == SchemaState::Current && table_def(conn, name)?.is_none() {
+            return Ok(SchemaState::Refused(Refusal::Incomplete));
+        }
     }
-    let complete = messages.is_some()
-        && chunks.is_some()
-        && vectors.is_some()
-        && table_def(conn, "messages_vocab")?.is_some()
-        && table_def(conn, "parse_diagnostics")?.is_some()
-        && table_def(conn, "qa_chunk_generation")?.is_some();
-    Ok(if complete {
-        SchemaState::Current
-    } else {
-        SchemaState::Refused(Refusal::Incomplete)
-    })
+    Ok(state)
 }
 
 pub(crate) fn require_supported_schema(conn: &Connection) -> Result<()> {

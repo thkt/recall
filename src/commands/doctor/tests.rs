@@ -1,54 +1,74 @@
+use crate::test_support::TestSql as _;
+use crossbeam_utils::atomic::AtomicCell;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::db::collect_strings;
-use crate::embedder;
-use crate::embedding::{ChunkedEmbedding, Embed, EmbedError, EmbedOptions};
-use crate::model::tests::{CachedArtifacts, FakeHost, SharedCell};
+use crate::commands::{open_or_create_db, search::run_search_with, status::run_status_with};
+use crate::db::embeddings;
+use crate::model::tests::{FakeHost, no_recover};
 use crate::output::render_text_notes;
-use crate::test_support::{bare_empty_db, command_index, printed_envelope, seed_healthy_index};
+use crate::test_support::failing_model;
+use crate::test_support::{
+    QueryEmbedder, bare_empty_db, command_index, permissions::temporary_mode, printed_envelope,
+    search_command, seed_healthy_index, seed_orphan_vector,
+};
 
 use super::*;
 
-fn passing_check(name: &str) -> Value {
-    json!({ "name": name, "detail": null, "ok": true, "remedy": null })
-}
+#[path = "../../../tests/support/doctor_report.rs"]
+mod report;
+use report::{healthy_report, model_check, passing_check, report_text};
 
 fn failed_check(name: &str, detail: &str, remedy: &str) -> Value {
     json!({ "name": name, "detail": detail, "ok": false, "remedy": remedy })
 }
 
-fn healthy_report() -> Value {
-    json!({
-        "data": {
-            "checks": (["integrity", "orphan_embeddings", "orphan_chunks", "model_identity", "model"].map(passing_check)),
-            "healthy": true,
-            "model_recovered": null,
-            "model_recovery_retryable": null,
-            "repaired": null,
-        },
-        "degraded": false,
-        "notes": [],
-    })
+fn prepend_failure(report: &mut Value, index: usize, detail: &str, remedy: &str) {
+    let check = &mut report["data"]["checks"][index];
+    let name = check["name"].as_str().unwrap();
+    let note = json!(format!("{name}: {remedy}"));
+    *check = failed_check(name, detail, remedy);
+    report["data"]["healthy"] = json!(false);
+    report["degraded"] = json!(true);
+    report["notes"].as_array_mut().unwrap().insert(0, note);
 }
 
-fn assert_report(out: &CommandOutput, header: &str, expected: &Value) {
+fn expect_orphans(report: &mut Value, chunks: bool, embeddings: bool) {
+    if chunks {
+        prepend_failure(
+            report,
+            2,
+            "1 chunk(s) reference a missing session",
+            "recall rebuild",
+        );
+    }
+    if embeddings {
+        prepend_failure(
+            report,
+            1,
+            "1 embedding(s) reference a missing chunk",
+            "recall doctor --fix",
+        );
+    }
+}
+
+fn assert_report(out: &CommandOutput, expected: &Value) {
+    assert_eq!(render_text_notes(out), "");
     assert_eq!(printed_envelope(out), *expected);
-    assert_eq!(out.markdown.split_once("  ").unwrap().0, header);
-}
-
-fn unhealthy_report(notes: &[&str]) -> Value {
-    let mut expected = healthy_report();
-    expected["data"]["healthy"] = json!(false);
-    expected["degraded"] = json!(true);
-    expected["notes"] = json!(notes);
-    expected
+    assert_eq!(out.markdown, report_text(expected));
 }
 
 impl FakeHost {
+    fn broken_probe() -> Self {
+        Self {
+            probe_result: || anyhow::bail!("probe failed"),
+            ..Self::healthy()
+        }
+    }
+
     fn diagnose(
         &self,
         path: &Path,
@@ -57,247 +77,188 @@ impl FakeHost {
     ) -> CommandOutput {
         let root = path.parent().unwrap();
         self.serve(root, &root.join("probe"), |host| {
-            run_doctor(false, fix, &Some(path.to_path_buf()), host, recover)
+            run_doctor(false, fix, path, host, recover)
         })
         .unwrap()
     }
 }
 
-fn no_recover() -> Result<(), RecallError> {
-    panic!("model recovery must not run")
-}
-
-struct WidthEmbedder(usize);
-
-impl Embed for WidthEmbedder {
-    fn embed_query(&self, _text: &str) -> Result<Vec<f32>, EmbedError> {
-        Ok(vec![0.0; self.0])
-    }
-    fn embed_document(&self, _text: &str) -> Result<ChunkedEmbedding, EmbedError> {
-        unreachable!("doctor probe only calls embed_query")
-    }
-    fn embed_documents_batch(
-        &self,
-        _texts: &[&str],
-        _options: &EmbedOptions,
-    ) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
-        unreachable!("doctor probe only calls embed_query")
-    }
-}
-
-#[test]
-fn doctor_reports_both_orphans_but_repairs_only_embeddings() {
-    let (_dir, path) = command_index(|conn| {
-        seed_healthy_index(conn);
-        let vector = embedder::MockEmbedder::deterministic_vector("orphan");
-        db::seed_chunk_vector(conn, 999, 0, &vector);
-        conn.execute(
-            "INSERT INTO qa_chunks (id, session_id, content) VALUES (2, 'ghost', 'x')",
-            [],
-        )
-        .unwrap();
-    });
-    let host = FakeHost::healthy();
-    let before = host.diagnose(&path, false, no_recover);
-    assert_eq!(render_text_notes(&before), "");
-    assert_eq!(
-        before.markdown,
-        concat!(
-            "Health: degraded\n  integrity [ok]\n",
-            "  orphan_embeddings [FAIL] 1 embedding(s) reference a missing chunk -> recall doctor --fix\n",
-            "  orphan_chunks [FAIL] 1 chunk(s) reference a missing session -> recall rebuild\n",
-            "  model_identity [ok]\n  model [ok]\n",
-        )
-    );
-    let mut expected = unhealthy_report(&[
-        "orphan_embeddings: recall doctor --fix",
-        "orphan_chunks: recall rebuild",
-    ]);
-    expected["data"]["checks"][1] = failed_check(
-        "orphan_embeddings",
-        "1 embedding(s) reference a missing chunk",
-        "recall doctor --fix",
-    );
-    expected["data"]["checks"][2] = failed_check(
-        "orphan_chunks",
-        "1 chunk(s) reference a missing session",
-        "recall rebuild",
-    );
-    assert_eq!(printed_envelope(&before), expected);
-
-    expected["data"]["checks"][1] = passing_check("orphan_embeddings");
-    expected["notes"] = json!(["orphan_chunks: recall rebuild"]);
-    for repaired in [1, 0] {
-        let out = host.diagnose(&path, true, no_recover);
-        expected["data"]["repaired"] = json!({"orphan_embeddings": repaired});
-        assert_report(
-            &out,
-            &format!("Health: degraded\nRepaired orphan_embeddings: {repaired} row(s)\n"),
-            &expected,
-        );
-    }
-    let (reader, _) = db::open_db_readonly(&path).unwrap();
-    assert_eq!(
-        collect_strings(
-            &reader,
-            "SELECT json_array(chunk_id, sub_idx) FROM vec_chunks"
-        ),
-        ["[1,0]"]
-    );
-    assert_eq!(
-        collect_strings(&reader, "SELECT session_id FROM qa_chunks WHERE id=2"),
-        ["ghost"]
-    );
-}
-
-#[test]
-fn doctor_reports_model_probe_failures() {
-    let (_dir, path) = command_index(seed_healthy_index);
-    for (host, detail) in [
-        (
-            FakeHost {
-                probe_result: || anyhow::bail!("probe failed"),
-                ..FakeHost::healthy()
-            },
-            "model not loadable: model probe failed",
-        ),
-        (
-            FakeHost {
-                model: || Ok(Arc::new(WidthEmbedder(EMBEDDING_DIMS - 1))),
-                ..FakeHost::healthy()
-            },
-            "embedding width 767 != expected 768",
-        ),
-        (
-            FakeHost {
-                model: || Ok(Arc::new(embedder::MockEmbedder::failing_after(0))),
-                ..FakeHost::healthy()
-            },
-            "model embed failed: embedding inference failed: mock failure",
-        ),
-    ] {
-        let out = host.diagnose(&path, false, no_recover);
-        assert_eq!(
-            out.data["checks"][4],
-            failed_check("model", detail, "recall model download")
-        );
-        assert!(out.degraded);
-    }
-}
-
 #[test]
 fn a_fix_preserves_valid_vectors_and_reports_each_repair_it_performs() {
-    let (_dir, path) = command_index(seed_healthy_index);
-    let (reader, _) = db::open_db_readonly(&path).unwrap();
-    let vectors = || {
-        collect_strings(
-            &reader,
-            "SELECT json_array(rowid, chunk_id, sub_idx, hex(embedding)) FROM vec_chunks ORDER BY rowid",
-        )
-    };
-    let original = vectors();
-    let orphan_vector = embedder::MockEmbedder::deterministic_vector("orphan");
-    let corrupt = || FakeHost {
-        artifacts: SharedCell::new(CachedArtifacts::Corrupt),
-        ..FakeHost::healthy()
-    };
-    for (host, orphan, recover) in [
-        (FakeHost::healthy(), 1, false),
-        (FakeHost::not_installed(), 0, true),
-        (corrupt(), 0, true),
-        (FakeHost::not_installed(), 1, true),
-    ] {
-        if orphan == 1 {
-            let writer = db::open_existing_db(&path).unwrap();
-            db::seed_chunk_vector(&writer, 999, 0, &orphan_vector);
+    use DegradedReason::{NotInstalled, ProbeFailed};
+    for artifacts in [Ok(()), Err(NotInstalled), Err(ProbeFailed)] {
+        for (ghost, orphan) in [(false, 0), (true, 0), (false, 1), (true, 1)] {
+            let (_dir, path) = command_index(|conn| {
+                seed_healthy_index(conn);
+                if ghost {
+                    conn.batch(
+                        "INSERT INTO qa_chunks (id, session_id, content) VALUES (2, 'ghost', 'x')",
+                    );
+                }
+            });
+            let (reader, _) = db::open_db_readonly(&path).unwrap();
+            let original = embeddings(&reader);
+            assert!(matches!(original.as_slice(), [(_, 1, Some(0), _)]));
+            if orphan == 1 {
+                seed_orphan_vector(&db::open_existing_db(&path).unwrap());
+            }
+            let host = FakeHost {
+                artifacts: AtomicCell::new(artifacts),
+                ..FakeHost::healthy()
+            };
+            if artifacts.is_ok() {
+                let mut before = healthy_report(true);
+                expect_orphans(&mut before, ghost, orphan == 1);
+                assert_report(&host.diagnose(&path, false, no_recover), &before);
+            }
+            let mut expected = healthy_report(true);
+            expect_orphans(&mut expected, ghost, false);
+            for (removed, recover) in [(orphan, artifacts.is_err()), (0, false)] {
+                let out = host.diagnose(&path, true, || {
+                    assert_eq!(
+                        embeddings(&reader),
+                        original,
+                        "database repair must commit before model recovery"
+                    );
+                    host.install_if(recover)
+                });
+                expected["data"]["model_recovered"] = json!(recover.then_some(true));
+                expected["data"]["repaired"] = json!({"orphan_embeddings": removed});
+                assert_report(&out, &expected);
+                assert_eq!(embeddings(&reader), original);
+                reader.assert_count(
+                    "qa_chunks WHERE id=2 AND session_id='ghost'",
+                    i64::from(ghost),
+                );
+            }
         }
-        let out = host.diagnose(&path, true, || {
-            assert!(recover, "a healthy model must not be fetched");
-            assert_eq!(
-                vectors(),
-                original,
-                "database repair must commit before model recovery"
-            );
-            host.install();
-            Ok(())
-        });
-        let mut expected = healthy_report();
-        expected["data"]["model_recovered"] = json!(recover.then_some(true));
-        expected["data"]["repaired"] = json!({"orphan_embeddings": orphan});
-        let model_line = if recover { "Recovered model\n" } else { "" };
-        assert_report(
-            &out,
-            &format!("Health: healthy\nRepaired orphan_embeddings: {orphan} row(s)\n{model_line}"),
-            &expected,
-        );
-        assert_eq!(vectors(), original);
     }
 }
 
 #[test]
-fn recovery_errors_keep_probe_health_and_report_retryability() {
-    let broken_probe = || FakeHost {
-        probe_result: || anyhow::bail!("probe failed"),
-        ..FakeHost::healthy()
-    };
-    let (_dir, path) = command_index(seed_healthy_index);
-    for (host, result, message, healthy, retryable, probes) in [
-        (
-            FakeHost::not_installed(),
-            Err(RecallError::Internal("GPU backend unavailable".into())),
-            "GPU backend unavailable",
-            true,
-            false,
-            0,
-        ),
-        (
-            broken_probe(),
-            Err(RecallError::TempFailure("download interrupted".into())),
-            "download interrupted",
-            false,
-            true,
-            1,
-        ),
-        (
-            broken_probe(),
-            Ok(()),
-            "re-fetched model still fails its probe",
-            false,
-            false,
-            2,
-        ),
-    ] {
-        let out = host.diagnose(&path, true, || result);
-        assert_eq!(host.probes.get(), probes);
-        assert_eq!(out.data["healthy"], healthy);
-        assert!(out.degraded);
-        assert_eq!(out.data["model_recovered"], false);
-        assert_eq!(out.data["model_recovery_retryable"], retryable);
-        let mut notes = Vec::new();
-        if !healthy {
-            notes.push("model: recall model download".to_owned());
+fn repair_errors_preserve_check_health_vector_bytes_and_note_order() {
+    const READ_ONLY: &str = "attempt to write a readonly database";
+    for read_only in [false, true] {
+        let (_dir, path) = command_index(seed_healthy_index);
+        let (reader, _) = db::open_db_readonly(&path).unwrap();
+        let original = embeddings(&reader);
+        let _restore = read_only.then(|| temporary_mode(&path, 0o444));
+        let narrow = FakeHost {
+            model: || {
+                Ok(Arc::new(QueryEmbedder(|_: &str| {
+                    Ok(vec![0.0; EMBEDDING_DIMS - 1])
+                })))
+            },
+            ..FakeHost::healthy()
+        };
+        let failed_query = FakeHost {
+            model: || Ok(failing_model()),
+            ..FakeHost::healthy()
+        };
+        for (host, installed, fault) in [
+            (FakeHost::healthy(), true, None),
+            (FakeHost::not_installed(), false, None),
+            (
+                FakeHost::broken_probe(),
+                true,
+                Some("model not loadable: model probe failed"),
+            ),
+            (narrow, true, Some("embedding width 767 != expected 768")),
+            (
+                failed_query,
+                true,
+                Some("model embed failed: embedding inference failed: mock failure"),
+            ),
+        ] {
+            let mut before = healthy_report(installed);
+            if let Some(detail) = fault {
+                prepend_failure(&mut before, 4, detail, "recall model download");
+            }
+            assert_report(&host.diagnose(&path, false, no_recover), &before);
+            for (fetch, retryable) in [
+                (
+                    Err(RecallError::Internal("GPU backend unavailable".into())),
+                    false,
+                ),
+                (
+                    Err(RecallError::TempFailure("download interrupted".into())),
+                    true,
+                ),
+                (Ok(()), false),
+            ] {
+                let mut expected = before.clone();
+                let notes = expected["notes"].as_array_mut().unwrap();
+                if read_only {
+                    notes.push(json!(format!(
+                        "fix: orphan_embeddings: repair failed: {READ_ONLY}"
+                    )));
+                } else {
+                    seed_orphan_vector(&db::open_existing_db(&path).unwrap());
+                }
+                let recover = !installed || fault.is_some();
+                let probe_count =
+                    usize::from(installed) * (1 + usize::from(recover && fetch.is_ok()));
+                if recover {
+                    let message = fetch
+                        .as_ref()
+                        .err()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "re-fetched model still fails its probe".into());
+                    notes.push(json!(format!("fix: model: recovery failed: {message}")));
+                }
+                let degraded = !notes.is_empty();
+                expected["degraded"] = json!(degraded);
+                expected["data"]["repaired"] =
+                    json!({"orphan_embeddings": (!read_only).then_some(1)});
+                expected["data"]["model_recovered"] = json!(recover.then_some(false));
+                expected["data"]["model_recovery_retryable"] = json!(recover.then_some(retryable));
+                let probes = host.probes.load();
+                let out = host.diagnose(&path, true, || {
+                    assert!(recover, "a healthy model must not be fetched");
+                    fetch
+                });
+                assert_eq!(host.probes.load() - probes, probe_count);
+                assert_eq!(embeddings(&reader), original);
+                assert_report(&out, &expected);
+            }
         }
-        notes.push(format!("fix: model: recovery failed: {message}"));
-        assert_eq!(printed_envelope(&out)["notes"], json!(notes));
-        assert!(
-            out.markdown
-                .contains(&format!("Model recovery failed: {message}\n"))
-        );
     }
 }
 
 #[test]
-fn doctor_reports_unhealthy_and_does_not_create_db_when_absent() {
-    let db_dir = tempfile::TempDir::new().unwrap();
-    let db_path = db_dir.path().join("missing.db");
-    let host = FakeHost::healthy();
-
-    host.diagnose(&db_path, true, no_recover);
-    assert!(
-        !db_path.exists(),
-        "doctor must not create the database while diagnosing"
+fn null_owners_change_what_doctor_counts_and_repairs() {
+    let (_dir, path) = command_index(|_| {});
+    let conn = db::open_existing_db(&path).unwrap();
+    conn.seed_chunk(1, "stored");
+    conn.run(
+        "INSERT INTO vec_chunks (embedding) VALUES (vec_int8(?1))",
+        [vec![0u8; EMBEDDING_DIMS]],
     );
-    assert_eq!(host.probes.get(), 0, "a missing index loads no model");
+    for (change, orphan_chunks, orphan_vectors) in [
+        ("", true, false),
+        (
+            "INSERT INTO sessions(session_id) VALUES (NULL)",
+            false,
+            false,
+        ),
+        ("DELETE FROM qa_chunks", false, true),
+    ] {
+        conn.batch(change);
+        let mut before = healthy_report(true);
+        expect_orphans(&mut before, orphan_chunks, orphan_vectors);
+        assert_report(
+            &FakeHost::healthy().diagnose(&path, false, no_recover),
+            &before,
+        );
+        assert_eq!(
+            fix_orphan_embeddings(&conn).unwrap(),
+            usize::from(orphan_vectors)
+        );
+        conn.assert_count(
+            "vec_chunks WHERE chunk_id IS NULL",
+            i64::from(!orphan_vectors),
+        );
+    }
 }
 
 #[test]
@@ -317,55 +278,63 @@ fn missing_tables_fail_their_own_checks_and_leave_integrity_passing() {
 }
 
 #[test]
-fn verbose_doctor_of_a_healthy_index_prints_the_database_path() {
-    let (db_dir, db_path) = command_index(seed_healthy_index);
+fn doctor_skips_a_missing_index_and_prints_the_path_of_a_healthy_index_in_verbose_mode() {
+    let db_dir = tempfile::TempDir::new().unwrap();
+    let db_path = db_dir.path().join("missing.db");
+    let host = FakeHost::healthy();
 
-    let out = FakeHost::healthy()
+    let out = host.diagnose(&db_path, true, no_recover);
+    assert_report(&out, &report::no_index_report());
+    assert!(
+        !db_path.exists(),
+        "doctor must not create the database while diagnosing"
+    );
+    assert_eq!(host.probes.load(), 0, "a missing index loads no model");
+    seed_healthy_index(&open_or_create_db(&db_path).unwrap());
+    let out = host
         .serve(db_dir.path(), &db_dir.path().join("probe"), |host| {
-            run_doctor(true, false, &Some(db_path.clone()), host, no_recover)
+            run_doctor(true, false, &db_path, host, no_recover)
         })
         .unwrap();
 
-    assert_eq!(
-        out.markdown,
-        format!(
-            concat!(
-                "Health: healthy\n",
-                "  integrity [ok]\n",
-                "  orphan_embeddings [ok]\n",
-                "  orphan_chunks [ok]\n",
-                "  model_identity [ok]\n",
-                "  model [ok]\n",
-                "DB: {}\n",
-            ),
-            db_path.display()
-        )
-    );
-    assert_eq!(printed_envelope(&out), healthy_report());
+    let expected = healthy_report(true);
+    assert_eq!(printed_envelope(&out), expected);
+    let body = report_text(&expected);
+    assert_eq!(out.markdown, format!("{body}DB: {}\n", db_path.display()));
 }
 
 #[test]
 fn doctor_checks_unusable_schemas_without_modifying_them() {
     let empty = tempfile::tempdir().unwrap();
-    let (_partial_dir, partial) = command_index(|conn| {
-        seed_healthy_index(conn);
-        conn.execute_batch("DROP TABLE messages_vocab").unwrap();
-    });
-    let (_dir, old) = command_index(|conn| {
-        seed_healthy_index(conn);
-        conn.execute_batch(
-            "DROP TABLE messages_vocab;
-             DROP TABLE messages;
-             CREATE VIRTUAL TABLE messages USING fts5(session_id UNINDEXED, role, text, tokenize='unicode61');
-             CREATE VIRTUAL TABLE messages_vocab USING fts5vocab(messages, row);"
-        ).unwrap();
-    });
+    let incomplete_index = |ddl| {
+        command_index(|conn| {
+            seed_healthy_index(conn);
+            conn.batch("DROP TABLE messages_vocab");
+            conn.batch(ddl);
+        })
+    };
+    let (_partial_dir, partial) = incomplete_index("");
+    let (_dir, old) = incomplete_index(
+        "DROP TABLE messages;
+         CREATE VIRTUAL TABLE messages USING fts5(session_id UNINDEXED, role, text, tokenize='unicode61');
+         CREATE VIRTUAL TABLE messages_vocab USING fts5vocab(messages, row);"
+    );
     let blank = bare_empty_db(empty.path());
     let blank_detail = format!(
         "no index: database has never been indexed; recall cannot confirm this file ({}) was created by recall — verify the path if this is unexpected",
         blank.display()
     );
+    let invalid = empty.path().join("invalid.db");
+    fs::write(&invalid, b"this is not a sqlite database").unwrap();
     for (path, name, (detail, remedy)) in [
+        (
+            invalid,
+            "integrity",
+            (
+                "cannot open database: file is not a database",
+                CORRUPT_DB_REMEDY,
+            ),
+        ),
         (
             blank,
             "index",
@@ -376,58 +345,29 @@ fn doctor_checks_unusable_schemas_without_modifying_them() {
     ] {
         let original = fs::read(&path).unwrap();
         for fix in [false, true] {
-            let out = FakeHost::healthy().diagnose(&path, fix, no_recover);
-            assert_eq!(
-                out.data["checks"],
-                json!([
-                    failed_check(name, detail, remedy),
-                    passing_check("model_identity"),
-                    passing_check("model")
-                ])
-            );
-            assert!(out.degraded);
-            assert!(out.data["repaired"].is_null());
-            assert!(fs::read(&path).unwrap() == original);
+            for (installed, host) in [
+                (false, FakeHost::not_installed()),
+                (true, FakeHost::healthy()),
+            ] {
+                let recover = fix && !installed;
+                let out = host.diagnose(&path, fix, || host.install_if(recover));
+                let mut checks = vec![failed_check(name, detail, remedy)];
+                if name != "integrity" {
+                    checks.push(passing_check("model_identity"));
+                }
+                checks.push(model_check(installed || recover));
+                let mut expected = report::check_report(&checks, &[&format!("{name}: {remedy}")]);
+                expected["data"]["model_recovered"] = json!(recover.then_some(true));
+                assert_report(&out, &expected);
+                assert!(fs::read(&path).unwrap() == original);
+            }
         }
     }
 }
 
 #[test]
-fn a_failed_repair_reports_each_error_in_order_and_preserves_the_health_of_the_checks() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let (_dir, path) = command_index(seed_healthy_index);
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
-    let mut expected = healthy_report();
-    expected["data"]["repaired"] = json!({"orphan_embeddings": null});
-    expected["degraded"] = json!(true);
-    expected["notes"] =
-        json!(["fix: orphan_embeddings: repair failed: attempt to write a readonly database"]);
-    let mut header =
-        "Health: healthy\nRepair failed orphan_embeddings: attempt to write a readonly database\n"
-            .to_owned();
-    let out = FakeHost::healthy().diagnose(&path, true, no_recover);
-    assert_report(&out, &header, &expected);
-    assert_eq!(render_text_notes(&out), "");
-
-    let out = FakeHost::not_installed().diagnose(&path, true, || {
-        Err(RecallError::TempFailure("download interrupted".into()))
-    });
-    expected["data"]["checks"][4]["detail"] = json!("model not installed; search runs FTS-only");
-    expected["data"]["model_recovered"] = json!(false);
-    expected["data"]["model_recovery_retryable"] = json!(true);
-    expected["notes"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!("fix: model: recovery failed: download interrupted"));
-    header.push_str("Model recovery failed: download interrupted\n");
-    assert_report(&out, &header, &expected);
-    assert_eq!(render_text_notes(&out), "");
-}
-
-#[test]
-fn a_broken_identity_blocks_orphan_repair_and_only_a_model_mismatch_blocks_recovery() {
-    for (change, detail, remedy, recover) in [
+fn identity_failures_preserve_the_index_explain_text_only_reads_and_gate_model_recovery() {
+    for (change, reason, remedy, recover) in [
         (
             "UPDATE embedding_identity SET fingerprint='other-model'",
             "index embedding identity mismatch; use a separate --db-path for this model or select the matching --model-manifest",
@@ -436,81 +376,52 @@ fn a_broken_identity_blocks_orphan_repair_and_only_a_model_mismatch_blocks_recov
         ),
         (
             "ALTER TABLE embedding_identity RENAME COLUMN fingerprint TO broken",
-            "check could not run: no such column: fingerprint in SELECT fingerprint FROM embedding_identity WHERE singleton=1 at offset 7",
+            "no such column: fingerprint in SELECT fingerprint FROM embedding_identity WHERE singleton=1 at offset 7",
             "build this model in a separate --db-path",
             true,
         ),
     ] {
         let (_dir, path) = command_index(|conn| {
             seed_healthy_index(conn);
-            conn.execute_batch(change).unwrap();
+            conn.seed_message("s1", "user", "healthy");
+            conn.batch(change);
         });
-        let mut expected = unhealthy_report(&[&format!("model_identity: {remedy}")]);
-        expected["data"]["checks"][3] = failed_check("model_identity", detail, remedy);
-        let header = if recover {
-            expected["data"]["model_recovered"] = json!(true);
-            "Health: degraded\nRecovered model\n"
+        let status = run_status_with(false, &path, || true).unwrap();
+        let search = run_search_with(search_command("healthy"), &Some(path.clone()), || {
+            panic!("identity check failed but the model loader ran")
+        })
+        .unwrap();
+        assert_eq!(search.data["results"][0]["session_id"], "s1");
+        let note = format!("semantic search unavailable: {reason}; results are text-only");
+        for out in [status, search] {
+            let json = printed_envelope(&out);
+            assert_eq!(json["degraded"], true);
+            assert_eq!(json["notes"], serde_json::json!([note]));
+            assert_eq!(render_text_notes(&out), format!("note: {note}\n"));
+        }
+        let detail = if recover {
+            format!("check could not run: {reason}")
         } else {
-            expected["data"]["checks"][4]["detail"] =
-                json!("model not installed; search runs FTS-only");
-            "Health: degraded\n"
+            reason.to_owned()
         };
+        let mut expected = healthy_report(recover);
+        prepend_failure(&mut expected, 3, &detail, remedy);
+        if recover {
+            expected["data"]["model_recovered"] = json!(true);
+        }
         for orphan in [false, true] {
             if orphan {
-                let writer = db::open_existing_db(&path).unwrap();
-                let vector = embedder::MockEmbedder::deterministic_vector("orphan");
-                db::seed_chunk_vector(&writer, 999, 0, &vector);
-                expected["data"]["checks"][1] = failed_check(
-                    "orphan_embeddings",
-                    "1 embedding(s) reference a missing chunk",
-                    "recall doctor --fix",
-                );
-                expected["notes"]
-                    .as_array_mut()
-                    .unwrap()
-                    .insert(0, json!("orphan_embeddings: recall doctor --fix"));
+                seed_orphan_vector(&db::open_existing_db(&path).unwrap());
+                expect_orphans(&mut expected, false, true);
             }
             let original = fs::read(&path).unwrap();
             let host = FakeHost::not_installed();
-            let out = host.diagnose(&path, true, || {
-                assert!(recover, "a mismatching index must not change the model");
-                host.install();
-                Ok(())
-            });
-            assert_report(&out, header, &expected);
+            let out = host.diagnose(&path, true, || host.install_if(recover));
+            assert_report(&out, &expected);
             assert!(
                 fs::read(&path).unwrap() == original,
                 "identity and vectors must stay intact"
             );
         }
-    }
-}
-
-#[test]
-fn doctor_reports_invalid_database_and_can_still_recover_the_model() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("recall.db");
-    let invalid = b"this is not a sqlite database";
-    fs::write(&path, invalid).unwrap();
-    for fix in [false, true] {
-        let host = FakeHost::not_installed();
-        let out = host.diagnose(&path, fix, || {
-            assert!(fix);
-            host.install();
-            Ok(())
-        });
-        assert_eq!(
-            out.data["checks"][0],
-            failed_check(
-                "integrity",
-                "cannot open database: file is not a database",
-                CORRUPT_DB_REMEDY
-            )
-        );
-        assert_eq!(out.data["checks"].as_array().unwrap().len(), 2);
-        assert_eq!(out.data["checks"][1]["name"], "model");
-        assert_eq!(out.data["model_recovered"], json!(fix.then_some(true)));
-        assert!(out.degraded);
-        assert_eq!(fs::read(&path).unwrap(), invalid);
     }
 }

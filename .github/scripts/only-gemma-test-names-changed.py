@@ -1,4 +1,3 @@
-"""Exit successfully only for renames that keep the public CLI tests selected."""
 import re
 import subprocess
 import sys
@@ -9,7 +8,6 @@ base = subprocess.run(["git", "show", f"{sys.argv[1]}:{path}"], capture_output=T
 if base.returncode or not path.is_file():
     sys.exit(1)
 
-# Keep both attributes and the whole function body in the byte comparison.
 header = re.compile(
     rb'^(#\[test\]\n#\[ignore = "[^"\n]*"\]\nfn )'
     rb'(public_model_cli_contract[a-zA-Z0-9_]*)(?=\(\) \{$)', re.MULTILINE

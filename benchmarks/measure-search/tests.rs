@@ -108,15 +108,7 @@ echo "{\"degraded\":$degraded,\"data\":{\"results\":[\"private-session\"]}}"
             args.drop_from_memory.push(args.queries.clone());
         }
         let mut stdout = Vec::new();
-        let code = args.run(&mut stdout).unwrap();
-        assert_eq!(
-            code,
-            if pass {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
-        );
+        assert_eq!(args.run(&mut stdout).unwrap(), pass);
         let r: Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(r["within_limit"], pass);
         assert_eq!(r["queries"], 2);
@@ -156,49 +148,35 @@ echo "{\"degraded\":$degraded,\"data\":{\"results\":[\"private-session\"]}}"
 }
 
 #[test]
-fn refuses_empty_queries_and_missing_or_unmappable_files() {
+fn invalid_benchmark_inputs_stop_before_writing_a_report() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("queries");
-    fs::write(&path, "# only comments\n").unwrap();
-    let args = Args {
-        binary: "unused".into(),
-        queries: path.clone(),
-        db_path: None,
-        runs: 1,
-        limit_seconds: 2.0,
-        drop_from_memory: vec![dir.path().join("absent.db")],
+    let binary = dir.path().join("recall");
+    let queries = dir.path().join("queries");
+    let mut args = Args::parse_from([Path::new("measure-search"), &binary, &queries]);
+    let rejects = |args: &Args, expected: &str| {
+        let mut stdout = Vec::new();
+        assert_eq!(args.run(&mut stdout).unwrap_err().to_string(), expected);
+        assert!(stdout.is_empty());
     };
+    args.drop_from_memory.push(dir.path().join("absent.db"));
+    for (limit, input, expected) in [
+        (f64::NAN, "needle", "--limit-seconds must be finite"),
+        (2.0, "# only comments\n", "the queries file holds no query"),
+        (2.0, "needle", "--drop-from-memory names no file: absent.db"),
+    ] {
+        args.limit_seconds = limit;
+        fs::write(&queries, input).unwrap();
+        rejects(&args, expected);
+    }
+    fs::write(&queries, "").unwrap();
     assert_eq!(
-        args.run(Vec::new()).unwrap_err().to_string(),
-        "the queries file holds no query"
-    );
-    fs::write(&path, "query").unwrap();
-    assert_eq!(
-        args.run(Vec::new()).unwrap_err().to_string(),
-        "--drop-from-memory names no file: absent.db"
-    );
-    fs::write(&path, "").unwrap();
-    assert_eq!(
-        page_cache::drop_files(slice::from_ref(&path))
+        page_cache::drop_files(slice::from_ref(&queries))
             .unwrap_err()
             .to_string(),
         "cannot map queries"
     );
-}
-
-#[test]
-fn invalid_limits_and_unavailable_index_statistics_stop_the_report() {
-    let dir = tempfile::tempdir().unwrap();
-    let binary = dir.path().join("recall");
-    let queries = dir.path().join("queries");
     fs::write(&queries, "needle").unwrap();
-    let mut args = Args::parse_from([Path::new("measure-search"), &binary, &queries]);
-    args.limit_seconds = f64::NAN;
-    assert_eq!(
-        args.run(Vec::new()).unwrap_err().to_string(),
-        "--limit-seconds must be finite"
-    );
-    args.limit_seconds = 2.0;
+    args.drop_from_memory.clear();
     for (script, expected) in [
         (
             "echo unavailable >&2; exit 1",
@@ -208,8 +186,6 @@ fn invalid_limits_and_unavailable_index_statistics_stop_the_report() {
     ] {
         fs::write(&binary, format!("#!/bin/sh\n{script}\n")).unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut stdout = Vec::new();
-        assert_eq!(args.run(&mut stdout).unwrap_err().to_string(), expected);
-        assert!(stdout.is_empty());
+        rejects(&args, expected);
     }
 }

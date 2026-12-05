@@ -1,27 +1,44 @@
-use std::rc::{Rc, Weak};
+use crate::test_support::QUANTIZATION_CASES;
+#[path = "../../tests/support/child.rs"]
+mod child;
+
+use crate::test_support::TestSql as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
-use crate::db::{
-    collect_strings, open_db, seed_chunk, seed_chunk_vector, seed_session, setup_test_db,
-};
-use crate::embedding::EMBEDDING_DIMS;
-use crate::index_observer::{recording, stable_lines};
-use crate::test_support::vec_chunk_count;
+use crate::db::{open_db, read_tuples, setup_test_db};
+use crate::embedding::{EMBEDDING_DIMS, EmbedError};
+use crate::index_observer::{recording, recording_with, stable_lines};
+use crate::test_support::seed_text_vector;
 use rusqlite::types::Type;
+use std::{cell::RefCell, rc::Rc};
 
 pub(crate) fn embed_pending(conn: &mut Connection, embedder: &dyn Embed) -> Result<EmbedResult> {
-    observe(conn, embedder, None, &Observer::default())
+    observe(conn, embedder, &Observer::default())
 }
 
 fn observe(
     conn: &mut Connection,
     embedder: &dyn Embed,
-    progress: Option<&dyn Fn(usize, usize)>,
     observer: &Observer,
 ) -> Result<EmbedResult> {
-    embed_pending_observed(conn, embedder, progress, &EmbedOptions::default(), observer)
+    embed_pending_observed(conn, embedder, &EmbedOptions::default(), observer)
+}
+
+fn recording_commits(
+    check: impl FnMut(&Observer, usize, usize) + 'static,
+) -> (Observer, Rc<RefCell<Vec<String>>>) {
+    let check = RefCell::new(check);
+    recording_with(move |observer, line| {
+        if line.starts_with("index: embedding_db_save: committed (") {
+            (check.borrow_mut())(
+                observer,
+                observer.recorded_count("chunks_saved"),
+                observer.recorded_count("chunks_pending_snapshot"),
+            );
+        }
+    })
 }
 
 fn assert_settled_counts(
@@ -46,6 +63,17 @@ fn assert_settled_counts(
     }
 }
 
+#[track_caller]
+fn assert_single_window_run(conn: &Connection, result: &EmbedResult, saved: usize, failed: usize) {
+    assert_eq!((result.embedded, result.failed_count), (saved, failed));
+    conn.assert_count("vec_chunks", saved as i64);
+    assert_eq!(pending_count(conn).unwrap(), failed);
+}
+
+fn matching_lines(lines: &[String], text: &str) -> usize {
+    lines.iter().filter(|line| line.contains(text)).count()
+}
+
 fn logged_counts(line: &str) -> serde_json::Value {
     serde_json::from_str(
         line.strip_prefix("index: embedding counts: ")
@@ -55,18 +83,24 @@ fn logged_counts(line: &str) -> serde_json::Value {
 }
 
 #[derive(Debug)]
-pub(crate) struct MockEmbedder {
+pub(crate) struct MockEmbedder<F = fn(&mut Vec<ChunkedEmbedding>)> {
+    after_inference: F,
     call_count: AtomicUsize,
     fail_after: Option<usize>,
     max_batch: usize,
-    fail_on_texts: Vec<String>,
+    fail_on_texts: Vec<&'static str>,
     captured_options: Mutex<Vec<EmbedOptions>>,
     vectors_per_text: usize,
 }
 
 impl MockEmbedder {
     pub(crate) fn new() -> Self {
-        Self {
+        Self::after_inference(|_| {})
+    }
+
+    fn after_inference<F: Fn(&mut Vec<ChunkedEmbedding>)>(hook: F) -> MockEmbedder<F> {
+        MockEmbedder {
+            after_inference: hook,
             call_count: AtomicUsize::new(0),
             fail_after: None,
             max_batch: usize::MAX,
@@ -83,13 +117,9 @@ impl MockEmbedder {
         }
     }
 
-    pub(crate) fn failing_on_text(text: &str) -> Self {
-        Self::failing_on_texts(&[text])
-    }
-
-    pub(crate) fn failing_on_texts(texts: &[&str]) -> Self {
+    pub(crate) fn failing_on<const N: usize>(texts: [&'static str; N]) -> Self {
         Self {
-            fail_on_texts: texts.iter().map(|text| (*text).to_owned()).collect(),
+            fail_on_texts: texts.into(),
             ..Self::new()
         }
     }
@@ -109,13 +139,6 @@ impl MockEmbedder {
         self.captured_options.lock().unwrap().clone()
     }
 
-    fn inference_error(message: String) -> EmbedError {
-        EmbedError::Inference {
-            message,
-            source: None,
-        }
-    }
-
     pub(crate) fn deterministic_vector(text: &str) -> Vec<f32> {
         let dims = EMBEDDING_DIMS;
         let mut v = vec![0.0f32; dims];
@@ -132,28 +155,25 @@ impl MockEmbedder {
     }
 }
 
-impl Embed for MockEmbedder {
+impl<F: Fn(&mut Vec<ChunkedEmbedding>) + Send + Sync> Embed for MockEmbedder<F> {
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
         let count = self.call_count.fetch_add(1, Ordering::SeqCst);
         if self.fail_after.is_some_and(|limit| count >= limit) {
-            return Err(Self::inference_error("mock failure".to_owned()));
+            return Err(anyhow::anyhow!("mock failure").into());
         }
-        Ok(Self::deterministic_vector(text))
+        Ok(MockEmbedder::deterministic_vector(text))
     }
 
     fn embed_document(&self, text: &str) -> Result<ChunkedEmbedding, EmbedError> {
-        let count = self.call_count.fetch_add(1, Ordering::SeqCst);
-        if self.fail_after.is_some_and(|limit| count >= limit) {
-            return Err(Self::inference_error("mock failure".to_owned()));
+        let mut chunks = vec![self.embed_query(text)?];
+        if self.vectors_per_text == 0 {
+            return Err(EmbedError::EmptySequence);
         }
-        ChunkedEmbedding::try_new(
-            (0..self.vectors_per_text)
-                .map(|sub_idx| match sub_idx {
-                    0 => Self::deterministic_vector(text),
-                    _ => Self::deterministic_vector(&format!("{text}#{sub_idx}")),
-                })
-                .collect(),
-        )
+        chunks.extend(
+            (1..self.vectors_per_text)
+                .map(|i| MockEmbedder::deterministic_vector(&format!("{text}#{i}"))),
+        );
+        ChunkedEmbedding::try_new(chunks)
     }
 
     fn embed_documents_batch(
@@ -163,79 +183,73 @@ impl Embed for MockEmbedder {
     ) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
         self.captured_options.lock().unwrap().push(*options);
         if texts.len() > self.max_batch {
-            return Err(Self::inference_error("batch too large".to_owned()));
+            return Err(anyhow::anyhow!("batch too large").into());
         }
         if let Some(poison) = self
             .fail_on_texts
             .iter()
-            .find(|poison| texts.contains(&poison.as_str()))
+            .find(|poison| texts.contains(poison))
         {
-            return Err(Self::inference_error(format!("poison text: {poison}")));
+            return Err(anyhow::anyhow!("poison text: {poison}").into());
         }
-        texts.iter().map(|t| self.embed_document(t)).collect()
+        let mut vectors = texts
+            .iter()
+            .map(|t| self.embed_document(t))
+            .collect::<Result<_, _>>()?;
+        (self.after_inference)(&mut vectors);
+        Ok(vectors)
     }
 }
 
-fn seed_chunks(conn: &Connection, count: usize, content: impl Fn(i64) -> String) {
-    seed_session(conn, "s1");
-    for id in 1..=count as i64 {
-        seed_chunk(conn, id, &content(id));
-    }
+fn pending_index(
+    contents: impl IntoIterator<Item = impl AsRef<str>>,
+) -> (tempfile::TempDir, Connection) {
+    let (dir, mut conn) = setup_test_db();
+    let tx = conn.transaction().unwrap();
+    tx.seed_pending_chunks(contents);
+    tx.commit().unwrap();
+    (dir, conn)
 }
 
 #[test]
 fn successful_batches_survive_a_poison_batch_and_failed_chunks_retry() {
-    let (_dir, mut conn) = setup_test_db();
-    seed_chunks(&conn, 1024, |id| format!("content_{id:04}"));
-    seed_chunk(&conn, 1025, "x");
+    let (_dir, mut conn) = pending_index((1..=1024).map(|id| format!("content_{id:04}")));
+    conn.seed_chunk(1025, "x");
 
-    let poisoned = MockEmbedder::failing_on_text("x");
+    let poisoned = MockEmbedder::failing_on(["x"]);
     let (observer, lines) = recording();
-    let first = observe(&mut conn, &poisoned, None, &observer).unwrap();
+    let first = observe(&mut conn, &poisoned, &observer).unwrap();
     let counts = observer.snapshot()["counts"].clone();
     assert_settled_counts(&observer, 1024, 1, 0, 0);
-    assert!(
-        !lines
-            .borrow()
-            .iter()
-            .any(|line| line.contains("poison text"))
-    );
-    assert_eq!(
-        lines
-            .borrow()
-            .iter()
-            .filter(|line| line.contains("embedding_db_save: committed"))
-            .count(),
-        15
-    );
-    assert_eq!((first.embedded, first.failed_count), (1024, 1));
-    assert_eq!(vec_chunk_count(&conn), 1024);
-    assert_eq!(pending_count(&conn).unwrap(), 1);
+    let events = lines.borrow();
+    assert_eq!(matching_lines(&events, "poison text"), 0);
+    assert_eq!(matching_lines(&events, "embedding_db_save: committed"), 15);
+    drop(events);
+    assert_single_window_run(&conn, &first, 1024, 1);
 
     assert_eq!(counts["pending_pages"], 2);
     assert_eq!(counts["inference_chunks"], 1279);
     assert_eq!(counts["inference_batches"], 23);
-    let second = embed_pending(&mut conn, &MockEmbedder::new()).unwrap();
-    assert_eq!((second.embedded, second.failed_count), (1, 0));
-    let missing: i64 = conn.query_row(
-        "SELECT count(*) FROM qa_chunks c WHERE NOT EXISTS (SELECT 1 FROM vec_chunks v WHERE v.chunk_id = c.id)",
-        [], |row| row.get(0),
-    ).unwrap();
-    assert_eq!(missing, 0);
+    assert_eq!(
+        assert_resume(&mut conn, 1, &observer),
+        (1..=1025).collect::<Vec<_>>()
+    );
 }
 
 #[test]
 fn batch_splitting_stops_after_two_failures_and_retries_only_the_failing_half() {
     for (size, broken, batches, failed) in [
         (1, MockEmbedder::failing_after(0), 1, 1),
+        (5, MockEmbedder::failing_on(["content_0001"]), 5, 1),
+        (5, MockEmbedder::failing_on(["content_0005"]), 7, 1),
         (128, MockEmbedder::failing_after(0), 3, 128),
         (
             128,
-            MockEmbedder::failing_on_texts(&["content_0001", "content_0128"]),
+            MockEmbedder::failing_on(["content_0001", "content_0128"]),
             3,
             128,
         ),
-        (128, MockEmbedder::failing_on_text("content_0128"), 15, 1),
+        (128, MockEmbedder::failing_on(["content_0128"]), 15, 1),
         (
             128,
             MockEmbedder {
@@ -246,70 +260,43 @@ fn batch_splitting_stops_after_two_failures_and_retries_only_the_failing_half() 
             0,
         ),
     ] {
-        let (_dir, mut conn) = setup_test_db();
-        seed_chunks(&conn, size, |id| format!("content_{id:04}"));
-        let observer = Rc::new_cyclic(|weak: &Weak<Observer>| {
-            let observer = weak.clone();
-            Observer::with_reporter(move |line| {
-                let inference = line.starts_with("index: inference:");
-                if inference || line.contains("embedding_db_save: started") {
-                    let counts = &observer.upgrade().unwrap().snapshot()["counts"];
-                    let unattempted = if inference && counts["inference_batches"] == 1 {
-                        size
-                    } else {
-                        0
-                    };
-                    assert_eq!(counts["chunks_unattempted"], unattempted, "{line}");
-                }
-            })
+        let (_dir, mut conn) = pending_index((1..=size).map(|id| format!("content_{id:04}")));
+        let observer = Observer::with_reporter(move |observer, line| {
+            let inference = line.starts_with("index: inference:");
+            if inference || line.contains("embedding_db_save: started") {
+                let first = inference && observer.recorded_count("inference_batches") == 1;
+                let expected = if first { size } else { 0 };
+                assert_eq!(
+                    observer.recorded_count("chunks_unattempted"),
+                    expected,
+                    "{line}"
+                );
+            }
         });
-        let result = observe(&mut conn, &broken, None, &observer).unwrap();
+        let result = observe(&mut conn, &broken, &observer).unwrap();
         assert_eq!(observer.snapshot()["counts"]["inference_batches"], batches);
-        assert_eq!(
-            (result.embedded, result.failed_count),
-            (size - failed, failed)
-        );
-        assert_eq!(vec_chunk_count(&conn), (size - failed) as i64);
-        assert_eq!(pending_count(&conn).unwrap(), failed);
-    }
-}
-
-struct AfterInference<F: Fn(&mut Vec<ChunkedEmbedding>)>(F);
-
-impl<F: Fn(&mut Vec<ChunkedEmbedding>) + Send + Sync> Embed for AfterInference<F> {
-    fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
-        MockEmbedder::new().embed_query(text)
-    }
-
-    fn embed_document(&self, text: &str) -> Result<ChunkedEmbedding, EmbedError> {
-        MockEmbedder::new().embed_document(text)
-    }
-
-    fn embed_documents_batch(
-        &self,
-        texts: &[&str],
-        options: &EmbedOptions,
-    ) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
-        let mut result = MockEmbedder::new().embed_documents_batch(texts, options)?;
-        (self.0)(&mut result);
-        Ok(result)
+        assert_single_window_run(&conn, &result, size - failed, failed);
+        assert_settled_counts(&observer, size - failed, failed, 0, 0);
     }
 }
 
 #[test]
-fn incomplete_batch_leaves_its_chunks_pending() {
-    let (_dir, mut conn) = setup_test_db();
-    seed_chunks(&conn, 2, |id| format!("document {id}"));
-    let result = embed_pending(
-        &mut conn,
-        &AfterInference(|vectors| {
-            vectors.pop();
-        }),
-    )
-    .unwrap();
-    assert_eq!((result.embedded, result.failed_count), (0, 2));
-    assert_eq!(pending_count(&conn).unwrap(), 2);
-    assert_eq!(vec_chunk_count(&conn), 0);
+fn wrong_document_count_leaves_every_chunk_pending() {
+    for bodies in [["document 1", "document 2"], ["same", "same"]] {
+        for extra in [false, true] {
+            let (_dir, mut conn) = pending_index(bodies);
+            let model = MockEmbedder::after_inference(|vectors| {
+                if extra {
+                    vectors
+                        .push(ChunkedEmbedding::try_new(vec![vec![1.0; EMBEDDING_DIMS]]).unwrap());
+                } else {
+                    vectors.pop();
+                }
+            });
+            let result = embed_pending(&mut conn, &model).unwrap();
+            assert_single_window_run(&conn, &result, 0, 2);
+        }
+    }
 }
 
 fn saved_vector(conn: &Connection, id: i64) -> (i64, Vec<u8>) {
@@ -321,114 +308,109 @@ fn saved_vector(conn: &Connection, id: i64) -> (i64, Vec<u8>) {
     .unwrap()
 }
 
-fn assert_vectors_match_current_content(conn: &Connection) {
-    let mut stmt = conn
-        .prepare(
-            "SELECT v.embedding, c.content, v.sub_idx FROM vec_chunks v \
-             LEFT JOIN qa_chunks c ON c.id = v.chunk_id",
-        )
-        .unwrap();
-    let rows = stmt.query_map([], |row| row.try_into()).unwrap();
-    for row in rows {
-        let (bytes, content, sub_idx): (Vec<u8>, String, i64) = row.unwrap();
-        assert_eq!(
-            bytes,
-            quantize_int8(&MockEmbedder::deterministic_vector(&content))
-        );
-        assert_eq!(sub_idx, 0);
+fn pending_ids(conn: &Connection) -> Vec<i64> {
+    let mut ids: Vec<_> = pending_snapshot(conn)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+fn assert_stored_windows(conn: &Connection, windows: i64) -> Vec<i64> {
+    let rows: Vec<(i64, i64, String, Vec<u8>)> = read_tuples(conn, "SELECT v.chunk_id, v.sub_idx, c.content, v.embedding FROM vec_chunks v
+         LEFT JOIN qa_chunks c ON c.id = v.chunk_id AND v.rowid BETWEEN c.vec_rowid_lo AND c.vec_rowid_hi
+         ORDER BY v.chunk_id, v.sub_idx").unwrap();
+    let mut owners = Vec::new();
+    for group in rows.chunk_by(|left, right| left.0 == right.0) {
+        assert_eq!(group.len() as i64, windows);
+        owners.push(group[0].0);
+        for (expected, (_, sub_idx, text, bytes)) in (0..).zip(group) {
+            assert_eq!(*sub_idx, expected);
+            let window = if expected == 0 {
+                text.clone()
+            } else {
+                format!("{text}#{expected}")
+            };
+            assert_eq!(
+                *bytes,
+                quantize_int8(MockEmbedder::deterministic_vector(&window))
+            );
+        }
     }
+    owners
+}
+
+pub(crate) fn assert_resume(
+    conn: &mut Connection,
+    expected: usize,
+    observer: &Observer,
+) -> Vec<i64> {
+    assert_eq!(pending_count(conn).unwrap(), expected);
+    let result = observe(conn, &MockEmbedder::new(), observer).unwrap();
+    assert_eq!((result.embedded, result.failed_count), (expected, 0));
+    assert_settled_counts(observer, expected, 0, 0, 0);
+    assert_eq!(observer.recorded_count("inference_chunks"), expected);
+    assert_eq!(pending_count(conn).unwrap(), 0);
+    assert_stored_windows(conn, 1)
 }
 
 #[test]
-fn interrupted_inference_saves_only_unchanged_generations_and_preserves_newer_vectors() {
-    let (dir, mut conn) = setup_test_db();
-    seed_chunks(&conn, 7, |id| {
-        if id == 1 {
-            "unchanged input that sorts last".to_owned()
-        } else {
-            format!("old {id}")
-        }
-    });
+fn interrupted_inference_replaces_vectors_only_for_the_same_content_and_generation() {
+    let (dir, mut conn) = pending_index([
+        "unchanged input that sorts last",
+        "old 2",
+        "old 3",
+        "old 4",
+        "old 5",
+        "old 6",
+        "old 7",
+    ]);
     let other_saved = Mutex::new(None);
-    let embedder = AfterInference(|_| {
+    let embedder = MockEmbedder::after_inference(|_| {
         let mut other = open_db(&dir.path().join("test.db")).unwrap();
         let tx = other.transaction().unwrap();
-        tx.execute_batch(
-            "UPDATE qa_chunks SET content = 'updated content' WHERE id = 2;
+        tx.batch(
+            "UPDATE qa_chunks SET content = 'temporary content' WHERE id = 6;
+             UPDATE qa_chunks SET content = 'old 6' WHERE id = 6;
+             UPDATE qa_chunks SET content = 'updated content' WHERE id = 2;
              DELETE FROM qa_chunks WHERE id IN (3, 4, 5, 7);
              INSERT INTO qa_chunks (id, session_id, content) VALUES
                 (4, 's1', 'replacement content'), (5, 's1', 'old 5'),
                 (7, 's1', 'another worker saved this');",
-        )
-        .unwrap();
-        tx.commit().unwrap();
-        seed_chunk_vector(
-            &other,
-            7,
-            0,
-            &MockEmbedder::deterministic_vector("another worker saved this"),
         );
-        *other_saved.lock().unwrap() = Some(saved_vector(&other, 7));
+        tx.commit().unwrap();
+        seed_text_vector(&other, 6, "distinguishable vector from the other worker");
+        seed_text_vector(&other, 7, "another worker saved this");
+        *other_saved.lock().unwrap() = Some([6, 7].map(|id| saved_vector(&other, id)));
     });
-    let progress = Mutex::new(Vec::new());
-    let observer = Observer::default();
-    let result = observe(
-        &mut conn,
-        &embedder,
-        Some(&|done, total| progress.lock().unwrap().push((done, total))),
-        &observer,
-    )
-    .unwrap();
+    let (observer, lines) = recording_commits(|_, done, total| assert_eq!((done, total), (2, 7)));
+    let result = observe(&mut conn, &embedder, &observer).unwrap();
     assert_eq!((result.embedded, result.failed_count), (2, 0));
-    assert_eq!(*progress.lock().unwrap(), vec![(2, 7)]);
-    assert_settled_counts(&observer, 2, 0, 5, 0);
     assert_eq!(
-        Some(saved_vector(&conn, 7)),
-        other_saved.into_inner().unwrap()
+        matching_lines(&lines.borrow(), "embedding_db_save: committed"),
+        1
     );
-    assert_vectors_match_current_content(&conn);
-    let mut pending: Vec<_> = pending_snapshot(&conn)
-        .unwrap()
-        .iter()
-        .map(|c| c.id)
-        .collect();
-    pending.sort_unstable();
-    assert_eq!(pending, vec![2, 4, 5]);
-    assert_eq!(pending_count(&conn).unwrap(), 3);
-    let retry = embed_pending(&mut conn, &MockEmbedder::new()).unwrap();
-    assert_eq!(retry.embedded, 3);
-    assert_eq!(pending_count(&conn).unwrap(), 0);
-    assert_vectors_match_current_content(&conn);
+    assert_settled_counts(&observer, 2, 0, 5, 0);
+    let [same_generation, new_generation] = other_saved.into_inner().unwrap().unwrap();
+    assert_ne!(saved_vector(&conn, 6).1, same_generation.1);
+    assert_eq!(saved_vector(&conn, 7), new_generation);
+    assert_stored_windows(&conn, 1);
+    assert_eq!(pending_ids(&conn), [2, 4, 5]);
+    assert_resume(&mut conn, 3, &Observer::default());
 }
 
 #[test]
 fn overlapping_index_processes_keep_vectors_for_the_replacement_text() {
+    use crate::test_support::{test_process, wait_for};
     use std::env;
     use std::fs;
     use std::path::Path;
-    use std::process::{Child, Command};
     use std::sync::Arc;
-    use std::thread;
-    use std::time::{Duration, Instant};
 
-    use crate::commands::index::index_and_report_with;
+    use crate::commands::index::index_and_report_observed;
     use crate::indexer::IndexOptions;
-
-    fn wait_until(mut ready: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !ready() {
-            assert!(Instant::now() < deadline, "index process barrier timed out");
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    struct Worker(Child);
-    impl Drop for Worker {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
 
     fn write_session(root: &Path, text: &str) {
         fs::write(root.join("claude/session.jsonl"), format!(
@@ -437,13 +419,12 @@ fn overlapping_index_processes_keep_vectors_for_the_replacement_text() {
     }
 
     fn index(root: &Path, embedder: Arc<dyn Embed>, expected_embedded: usize) {
-        let result = index_and_report_with(
+        let result = index_and_report_observed(
             &Some(root.join("race.db")),
-            &IndexOptions {
-                force: true,
-                ..IndexOptions::incremental(&root.join("claude"), &root.join("codex"))
-            },
+            &IndexOptions::for_roots(&root.join("claude"), &root.join("codex"), true),
             || Ok(embedder),
+            EmbedOptions::default(),
+            Observer::stderr(),
         )
         .unwrap();
         assert_eq!(result.data["embedded"], expected_embedded);
@@ -456,9 +437,9 @@ fn overlapping_index_processes_keep_vectors_for_the_replacement_text() {
         let owned_root = root.to_owned();
         index(
             root,
-            Arc::new(AfterInference(move |_| {
+            Arc::new(MockEmbedder::after_inference(move |_| {
                 fs::write(owned_root.join("inference-ready"), b"ready").unwrap();
-                wait_until(|| owned_root.join("resume").exists());
+                wait_for(30, || owned_root.join("resume").exists().then_some(()));
             })),
             0,
         );
@@ -470,20 +451,18 @@ fn overlapping_index_processes_keep_vectors_for_the_replacement_text() {
     fs::create_dir(root.join("claude")).unwrap();
     fs::create_dir(root.join("codex")).unwrap();
     write_session(root, "old synthetic question");
-    let test = "embedder::tests::overlapping_index_processes_keep_vectors_for_the_replacement_text";
-    let mut old = Worker(
-        Command::new(env::current_exe().unwrap())
-            .args(["--exact", test, "--nocapture"])
-            .env("RECALL_EMBED_RACE_ROOT", root)
-            .spawn()
-            .unwrap(),
+    let mut old = child::spawn(
+        test_process(
+            "embedder::tests::overlapping_index_processes_keep_vectors_for_the_replacement_text",
+        )
+        .env("RECALL_EMBED_RACE_ROOT", root),
     );
-    wait_until(|| {
+    wait_for(30, || {
         assert!(
-            old.0.try_wait().unwrap().is_none(),
+            old.try_wait().unwrap().is_none(),
             "old worker exited before inference"
         );
-        root.join("inference-ready").exists()
+        root.join("inference-ready").exists().then_some(())
     });
     let conn = open_db(&root.join("race.db")).unwrap();
     let session_chunk = || -> (i64, i64, String) {
@@ -502,102 +481,69 @@ fn overlapping_index_processes_keep_vectors_for_the_replacement_text() {
     assert_eq!(body, "new synthetic question");
     let saved = saved_vector(&conn, id);
     fs::write(root.join("resume"), b"resume").unwrap();
-    wait_until(|| {
-        old.0.try_wait().unwrap().is_some_and(|status| {
-            assert!(status.success(), "old index worker failed: {status}");
-            true
-        })
-    });
+    let status = wait_for(30, || old.try_wait().unwrap());
+    assert!(status.success(), "old index worker failed: {status}");
     assert_eq!(
         saved_vector(&conn, id),
         saved,
         "a stale worker must preserve the new vector row and bytes"
     );
-    assert_eq!(vec_chunk_count(&conn), 1);
+    conn.assert_count("vec_chunks", 1);
     assert_eq!(pending_count(&conn).unwrap(), 0);
-    assert_vectors_match_current_content(&conn);
+    assert_stored_windows(&conn, 1);
 }
 
 #[test]
 fn later_save_failures_return_the_first_error_and_retry_only_rolled_back_batches() {
-    let (dir, mut conn) = setup_test_db();
-    seed_chunks(&conn, 1281, |id| format!("private input {id:04}"));
-    conn.execute_batch(
+    let (dir, mut conn) = pending_index((1..=1281).map(|id| format!("private input {id:04}")));
+    conn.batch(
         "CREATE TEMP TRIGGER reject_save BEFORE UPDATE OF vec_rowid_lo ON qa_chunks
         WHEN NEW.id = 1154 BEGIN SELECT RAISE(ABORT, 'second save'); END;",
-    )
-    .unwrap();
-    let reader = open_db(&dir.path().join("test.db")).unwrap();
-    let saved_ids = || {
-        reader
-            .prepare("SELECT chunk_id FROM vec_chunks ORDER BY chunk_id")
-            .unwrap()
-            .query_map([], |row| row.get::<_, i64>(0))
-            .unwrap()
-            .collect::<SqlResult<Vec<_>>>()
-            .unwrap()
+    );
+    let reader = Rc::new(open_db(&dir.path().join("test.db")).unwrap());
+    let saved_ids = |conn: &Connection| -> Vec<i64> {
+        read_column(
+            conn,
+            "SELECT chunk_id FROM vec_chunks ORDER BY chunk_id",
+            [],
+        )
+        .unwrap()
     };
     let batches = AtomicUsize::new(0);
-    let embedder = AfterInference(|vectors| {
+    let embedder = MockEmbedder::after_inference(|vectors| {
         if batches.fetch_add(1, Ordering::SeqCst) == 8 {
             vectors[1] = ChunkedEmbedding::try_new(vec![vec![0.0; 1]]).unwrap();
         }
     });
-    let (observer, lines) = recording();
-    let commits = Mutex::new(Vec::new());
-    let error = observe(
-        &mut conn,
-        &embedder,
-        Some(&|done, total| {
-            assert!(
-                lines
-                    .borrow()
-                    .last()
-                    .unwrap()
-                    .contains("embedding_db_save: committed")
-            );
-            let mut expected: Vec<i64> = (1..=i64::try_from(done.min(1024)).unwrap()).collect();
-            if done == 1025 {
-                expected.push(1281);
-            }
-            assert_eq!(saved_ids(), expected);
-            commits.lock().unwrap().push((done, total));
-        }),
-        &observer,
-    )
-    .err()
-    .expect("the second page must fail to save");
+    let committed_reader = Rc::clone(&reader);
+    let mut expected_commits = (128..=1024).step_by(128).chain([1025]);
+    let (observer, lines) = recording_commits(move |_, done, total| {
+        assert_eq!((Some(done), total), (expected_commits.next(), 1281));
+        let mut expected: Vec<i64> = (1..=i64::try_from(done.min(1024)).unwrap()).collect();
+        if done == 1025 {
+            expected.push(1281);
+        }
+        assert_eq!(saved_ids(&committed_reader), expected);
+    });
+    let error = observe(&mut conn, &embedder, &observer)
+        .err()
+        .expect("the second page must fail to save");
     assert!(
         error.to_string().contains("Dimension mismatch"),
         "must reach the failing vector INSERT: {error}"
     );
     assert_eq!(batches.load(Ordering::SeqCst), 11);
     assert_eq!(
-        *commits.lock().unwrap(),
-        (1..=8)
-            .map(|batch| (batch * 128, 1281))
-            .chain([(1025, 1281)])
-            .collect::<Vec<_>>()
+        saved_ids(&reader),
+        (1..=1024).chain([1281]).collect::<Vec<_>>()
     );
-    assert_eq!(saved_ids(), (1..=1024).chain([1281]).collect::<Vec<_>>());
     assert_settled_counts(&observer, 1025, 0, 0, 256);
+    let lines = lines.borrow();
+    assert_eq!(matching_lines(&lines, "embedding_db_save: committed"), 9);
     assert_eq!(
-        lines
-            .borrow()
-            .iter()
-            .filter(|line| line.contains("embedding_db_save: committed"))
-            .count(),
-        9
-    );
-    assert_eq!(
-        lines
-            .borrow()
-            .iter()
-            .filter(|line| line.contains("embedding_db_save: failed; batch rolled back"))
-            .count(),
+        matching_lines(&lines, "embedding_db_save: failed; batch rolled back"),
         2
     );
-    let lines = lines.borrow();
     let initial = lines
         .iter()
         .find(|line| line.starts_with("index: embedding counts: "))
@@ -606,46 +552,54 @@ fn later_save_failures_return_the_first_error_and_retry_only_rolled_back_batches
     assert_eq!(first_counts["chunks_unattempted"], 1281);
     assert_eq!(first_counts["chunks_saved"], 0);
 
-    let remaining = pending_snapshot(&reader).unwrap();
-    let mut remaining_ids: Vec<_> = remaining.iter().map(|chunk| chunk.id).collect();
-    remaining_ids.sort_unstable();
-    assert_eq!(remaining_ids, (1025..=1280).collect::<Vec<_>>());
-    conn.execute_batch("DROP TRIGGER reject_save;").unwrap();
-    let resumed = Observer::default();
-    let result = observe(&mut conn, &MockEmbedder::new(), None, &resumed).unwrap();
-    assert_eq!(result.embedded, 256);
-    assert_settled_counts(&resumed, 256, 0, 0, 0);
-    assert_eq!(saved_ids(), (1..=1281).collect::<Vec<_>>());
+    assert_eq!(pending_ids(&reader), (1025..=1280).collect::<Vec<_>>());
+    conn.batch("DROP TRIGGER reject_save;");
+    assert_resume(&mut conn, 256, &Observer::default());
+    assert_eq!(saved_ids(&reader), (1..=1281).collect::<Vec<_>>());
     assert_eq!(pending_count(&reader).unwrap(), 0);
-    assert_vectors_match_current_content(&reader);
+}
+
+#[test]
+fn a_rolled_back_half_stays_pending_while_the_other_half_retries_inference() {
+    let (_dir, mut conn) = pending_index(["a", "b", "c", "d"]);
+    conn.batch(
+        "CREATE TEMP TRIGGER reject_b BEFORE UPDATE OF vec_rowid_lo ON qa_chunks
+         WHEN NEW.content = 'b' BEGIN SELECT RAISE(ABORT, 'cannot save b'); END;",
+    );
+    let (observer, _) = recording();
+    let error = observe(&mut conn, &MockEmbedder::failing_on(["d"]), &observer)
+        .err()
+        .expect("the save error must reach the caller");
+    assert!(error.to_string().contains("cannot save b"));
+    assert_eq!(observer.recorded_count("inference_batches"), 5);
+    assert_settled_counts(&observer, 1, 1, 0, 2);
+    assert_eq!(pending_ids(&conn), [1, 2, 4]);
 }
 
 #[test]
 fn failed_database_save_is_counted_without_claiming_a_commit() {
-    let (_dir, mut conn) = setup_test_db();
-    seed_chunks(&conn, 1, |_| "private input".to_owned());
-    conn.execute_batch("PRAGMA query_only = ON;").unwrap();
+    let (_dir, mut conn) = pending_index((1..=4).map(|id| format!("private input {id}")));
+    conn.batch("PRAGMA query_only = ON;");
     let (observer, lines) = recording();
-    assert!(observe(&mut conn, &MockEmbedder::new(), None, &observer).is_err());
-    assert_settled_counts(&observer, 0, 0, 0, 1);
-    let saves: Vec<_> = stable_lines(&lines.borrow())
+    let model = MockEmbedder {
+        max_batch: 2,
+        ..MockEmbedder::new()
+    };
+    assert!(observe(&mut conn, &model, &observer).is_err());
+    assert_settled_counts(&observer, 0, 0, 0, 4);
+    assert_eq!(observer.snapshot()["counts"]["inference_batches"], 3);
+    let lines = lines.borrow();
+    let saves: Vec<_> = stable_lines(&lines)
         .into_iter()
         .filter(|line| line.contains("embedding_db_save:"))
         .collect();
-    assert_eq!(
-        saves,
-        [
-            "index: embedding_db_save: started (not yet complete)",
-            "index: embedding_db_save: failed; batch rolled back"
-        ]
-    );
-    conn.execute_batch("PRAGMA query_only = OFF;").unwrap();
-    assert_eq!(
-        embed_pending(&mut conn, &MockEmbedder::new())
-            .unwrap()
-            .embedded,
-        1
-    );
+    let rolled_back = [
+        "index: embedding_db_save: started (not yet complete)",
+        "index: embedding_db_save: failed; batch rolled back",
+    ];
+    assert_eq!(saves, rolled_back.repeat(2));
+    conn.batch("PRAGMA query_only = OFF;");
+    assert_eq!(embed_pending(&mut conn, &model).unwrap().embedded, 4);
     assert_eq!(pending_count(&conn).unwrap(), 0);
 }
 
@@ -653,71 +607,44 @@ const EIGHT_MIB: usize = 8 * 1024 * 1024;
 
 #[test]
 fn byte_bounded_pages_preserve_unicode_nuls_and_an_oversized_chunk() {
-    let (_dir, mut conn) = setup_test_db();
-    seed_session(&conn, "s1");
-    seed_chunk(&conn, 1, &"c".repeat(EIGHT_MIB + 1));
-    seed_chunk(&conn, 2, &"b".repeat(EIGHT_MIB / 2));
-    seed_chunk(&conn, 3, &"a".repeat(EIGHT_MIB / 2 - 3));
-    seed_chunk(&conn, 4, "é\0x");
-    let observer = Observer::default();
-    let pages = Mutex::new(Vec::new());
-    let result = observe(
-        &mut conn,
-        &MockEmbedder::new(),
-        Some(&|done, total| {
-            let counts = observer.snapshot()["counts"].clone();
-            pages.lock().unwrap().push((
-                done,
-                total,
-                counts["pending_body_bytes_peak"].as_u64().unwrap(),
-            ));
-        }),
-        &observer,
-    )
-    .unwrap();
-    assert_eq!(result.embedded, 4);
+    let (_dir, mut conn) = pending_index([
+        "c".repeat(EIGHT_MIB + 1),
+        "b".repeat(EIGHT_MIB / 2),
+        "a".repeat(EIGHT_MIB / 2 - 3),
+        "é\0x".into(),
+    ]);
+    let mut pages = [(2, 4, 4_194_305), (3, 4, 4_194_305), (4, 4, 8_388_609)].into_iter();
+    let (observer, lines) = recording_commits(move |observer, done, total| {
+        let peak = observer.recorded_count("pending_body_bytes_peak");
+        assert_eq!(Some((done, total, peak)), pages.next());
+    });
+    let result = observe(&mut conn, &MockEmbedder::new(), &observer).unwrap();
+    assert_single_window_run(&conn, &result, 4, 0);
     assert_eq!(
-        *pages.lock().unwrap(),
-        vec![(2, 4, 4_194_305), (3, 4, 4_194_305), (4, 4, 8_388_609)]
+        matching_lines(&lines.borrow(), "embedding_db_save: committed"),
+        3
     );
     assert_eq!(observer.snapshot()["counts"]["pending_pages"], 3);
     assert_eq!(observer.snapshot()["counts"]["inference_batches"], 3);
-    assert_eq!(pending_count(&conn).unwrap(), 0);
-    assert_vectors_match_current_content(&conn);
+    assert_stored_windows(&conn, 1);
 }
 
 #[test]
 fn later_pages_reject_replaced_and_deleted_generations_without_loading_new_bodies() {
-    let (dir, mut conn) = setup_test_db();
-    seed_chunks(&conn, 1027, |id| format!("input {id:04}"));
-    let mut other = open_db(&dir.path().join("test.db")).unwrap();
-    let (observer, lines) = recording();
-    let other = Mutex::new(&mut other);
-    let result = observe(
-        &mut conn,
-        &MockEmbedder::new(),
-        Some(&|done, total| {
-            assert_eq!(total, 1027);
-            if done != 128 {
-                return;
-            }
-            let writer = other.lock().unwrap();
-            writer
-                .execute("DELETE FROM qa_chunks WHERE id IN (1025, 1026, 1027)", [])
-                .unwrap();
-            seed_chunk(&writer, 1026, &"x".repeat(EIGHT_MIB + 1));
-            seed_chunk(&writer, 1027, "input 1027");
-            seed_chunk(&writer, 1028, "new input");
-            seed_chunk_vector(
-                &writer,
-                1027,
-                0,
-                &MockEmbedder::deterministic_vector("input 1027"),
-            );
-        }),
-        &observer,
-    )
-    .unwrap();
+    let (dir, mut conn) = pending_index((1..=1027).map(|id| format!("input {id:04}")));
+    let writer = open_db(&dir.path().join("test.db")).unwrap();
+    let (observer, lines) = recording_commits(move |_, done, total| {
+        assert_eq!(total, 1027);
+        if done != 128 {
+            return;
+        }
+        writer.batch("DELETE FROM qa_chunks WHERE id IN (1025, 1026, 1027)");
+        writer.seed_chunk(1026, &"x".repeat(EIGHT_MIB + 1));
+        writer.seed_chunk(1027, "input 1027");
+        writer.seed_chunk(1028, "new input");
+        seed_text_vector(&writer, 1027, "input 1027");
+    });
+    let result = observe(&mut conn, &MockEmbedder::new(), &observer).unwrap();
     assert_eq!(result.embedded, 1024);
     let counts = observer.snapshot()["counts"].clone();
     let lines = lines.borrow();
@@ -725,63 +652,65 @@ fn later_pages_reject_replaced_and_deleted_generations_without_loading_new_bodie
     assert_settled_counts(&observer, 1024, 0, 3, 0);
     assert_eq!(counts["inference_chunks"], 1024);
     assert_eq!(counts["pending_body_bytes_peak"], 10_240);
-    assert_eq!(pending_count(&conn).unwrap(), 2);
-    let resumed = embed_pending(&mut conn, &MockEmbedder::new()).unwrap();
-    assert_eq!(resumed.embedded, 2);
-    assert_eq!(pending_count(&conn).unwrap(), 0);
-    let (rows, distinct): (i64, i64) = conn
-        .query_row(
-            "SELECT COUNT(*), COUNT(DISTINCT chunk_id) FROM vec_chunks",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!((rows, distinct), (1027, 1027));
-    assert_vectors_match_current_content(&conn);
+    assert_eq!(
+        assert_resume(&mut conn, 2, &Observer::default()),
+        (1..=1024).chain(1026..=1028).collect::<Vec<_>>()
+    );
 }
 
 #[test]
 fn resaving_chunks_replaces_their_vectors_after_checking_every_recorded_range() {
-    let (_dir, mut conn) = setup_test_db();
-    seed_chunks(&conn, 2, |id| format!("content {id}"));
+    let (_dir, mut conn) = pending_index((1..=2).map(|id| format!("content {id}")));
     let pending = pending_snapshot(&conn).unwrap();
     assert_eq!(pending[0].id, 1);
     embed_pending(&mut conn, &MockEmbedder::with_vectors_per_text(2)).unwrap();
-    conn.execute("UPDATE qa_chunks SET content = 'changed' WHERE id = 1", [])
-        .unwrap();
+    conn.batch("UPDATE qa_chunks SET content = 'changed' WHERE id = 1");
     let chunks = load_page(&conn, &pending[..1]).unwrap();
     assert_eq!(chunks[0].content, "changed");
-    let vectors = [MockEmbedder::with_vectors_per_text(3)
-        .embed_document(&chunks[0].content)
-        .unwrap()];
+    let (mut vector, mut expected): (Vec<_>, Vec<_>) = QUANTIZATION_CASES
+        .into_iter()
+        .flat_map(|(inputs, levels)| inputs.into_iter().zip(levels))
+        .unzip();
+    vector.resize(EMBEDDING_DIMS, 0.0);
+    expected.resize(EMBEDDING_DIMS, 0);
+    let vectors = [ChunkedEmbedding::try_new(vec![
+        vec![0.0; EMBEDDING_DIMS],
+        vector,
+        vec![0.0; EMBEDDING_DIMS],
+    ])
+    .unwrap()];
     assert_eq!(save_embeddings(&mut conn, &chunks, &vectors).unwrap(), 1);
-    assert_eq!(
-        collect_strings(
-            &conn,
-            "SELECT json_array(rowid, chunk_id, sub_idx) FROM vec_chunks ORDER BY rowid"
-        ),
-        ["[3,2,0]", "[4,2,1]", "[5,1,0]", "[6,1,1]", "[7,1,2]"]
+    let stored: Vec<u8> = conn.scalar(
+        "SELECT embedding FROM vec_chunks WHERE chunk_id = 1 AND sub_idx = 1",
+        [],
     );
-    assert_eq!(
-        collect_strings(
-            &conn,
-            "SELECT json_array(id, vec_rowid_lo, vec_rowid_hi) FROM qa_chunks ORDER BY id"
-        ),
-        ["[1,5,7]", "[2,3,4]"]
+    assert_eq!(stored, bytemuck::cast_slice::<i8, u8>(&expected));
+    conn.assert_strings(
+        "SELECT json_array(rowid, chunk_id, sub_idx) FROM vec_chunks ORDER BY rowid",
+        &["[3,2,0]", "[4,2,1]", "[5,1,0]", "[6,1,1]", "[7,1,2]"],
+    );
+    conn.assert_strings(
+        "SELECT json_array(id, vec_rowid_lo, vec_rowid_hi) FROM qa_chunks ORDER BY id",
+        &["[1,5,7]", "[2,3,4]"],
     );
     assert_eq!(save_embeddings(&mut conn, &chunks, &vectors).unwrap(), 1);
-    assert_eq!(vec_chunk_count(&conn), 5);
-    assert_eq!(
-        collect_strings(
-            &conn,
-            "SELECT json_array(v.sub_idx, v.rowid - c.vec_rowid_lo, c.vec_rowid_hi - c.vec_rowid_lo) FROM qa_chunks c JOIN vec_chunks v ON c.id = v.chunk_id WHERE c.id = 1 ORDER BY v.sub_idx"
-        ),
-        ["[0,0,2]", "[1,1,2]", "[2,2,2]"]
+    conn.assert_count("vec_chunks", 5);
+    conn.assert_strings("SELECT json_array(v.sub_idx, v.rowid - c.vec_rowid_lo, c.vec_rowid_hi - c.vec_rowid_lo) FROM qa_chunks c JOIN vec_chunks v ON c.id = v.chunk_id WHERE c.id = 1 ORDER BY v.sub_idx",
+        &["[0,0,2]", "[1,1,2]", "[2,2,2]"],
     );
 
-    conn.execute("UPDATE qa_chunks SET vec_rowid_hi = x'ff' WHERE id = 2", [])
-        .unwrap();
-    let chunks = load_page(&conn, &pending).unwrap();
+    conn.run(
+        "UPDATE qa_chunks SET content = ?",
+        ["x".repeat(EIGHT_MIB / 2 + 1)],
+    );
+    conn.batch("UPDATE qa_chunks SET vec_rowid_hi = x'ff' WHERE id = 2");
+    let (page, rest) = split_batch(&pending, PENDING_PAGE_CHUNKS, |chunk| chunk.bytes);
+    assert!(rest.is_empty());
+    let chunks = load_page(&conn, page).unwrap();
+    assert_eq!(
+        chunks.iter().map(|c| c.content.len()).sum::<usize>(),
+        EIGHT_MIB + 2
+    );
     let wrong_width = ChunkedEmbedding::try_new(vec![vec![0.0]]).unwrap();
     let [valid] = vectors;
     let error = save_embeddings(&mut conn, &chunks, &[wrong_width, valid]).unwrap_err();
@@ -789,77 +718,15 @@ fn resaving_chunks_replaces_their_vectors_after_checking_every_recorded_range() 
         matches!(error.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::InvalidColumnType(_, name, Type::Blob)) if name == "vec_rowid_hi"),
         "{error}"
     );
-    assert_eq!(vec_chunk_count(&conn), 5);
-}
-
-#[test]
-fn indexing_stores_each_embedding_component_times_300_rounded_into_int8() {
-    let (_dir, mut conn) = setup_test_db();
-    seed_chunks(&conn, 1, |_| "rounding".to_owned());
-    let pending = pending_snapshot(&conn).unwrap();
-    let chunks = load_page(&conn, &pending).unwrap();
-    let mut vector = vec![0.0; EMBEDDING_DIMS];
-    vector[..11].copy_from_slice(&[
-        0.1,
-        -0.2,
-        0.375,
-        -0.375,
-        127.0 / 300.0,
-        0.43,
-        -0.43,
-        1.0,
-        -1.0,
-        0.0001,
-        f32::NAN,
-    ]);
-    let embeddings = [ChunkedEmbedding::try_new(vec![vector]).unwrap()];
-    assert_eq!(save_embeddings(&mut conn, &chunks, &embeddings).unwrap(), 1);
-
-    let stored: Vec<u8> = conn
-        .query_row(
-            "SELECT embedding FROM vec_chunks WHERE chunk_id = 1",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let mut expected = vec![0i8; EMBEDDING_DIMS];
-    expected[..11].copy_from_slice(&[30, -60, 113, -113, 127, 127, -127, 127, -127, 0, 0]);
-    assert_eq!(stored, bytemuck::cast_slice::<i8, u8>(&expected));
+    conn.assert_count("vec_chunks", 5);
 }
 
 #[test]
 fn identical_text_is_inferred_once_and_saved_for_every_chunk() {
-    let (_dir, mut conn) = setup_test_db();
-    seed_chunks(&conn, 4, |id| {
-        if id % 2 == 0 { "abc" } else { "ABC" }.to_owned()
-    });
+    let (_dir, mut conn) = pending_index(["!!z", "z!!", "!!z", "z!!"]);
     let model = MockEmbedder::with_vectors_per_text(2);
     let result = embed_pending(&mut conn, &model).unwrap();
     assert_eq!(model.calls(), 2);
     assert_eq!(result.embedded, 4);
-    assert_eq!(vec_chunk_count(&conn), 8);
-    let mut stmt = conn
-        .prepare(
-            "SELECT v.embedding, c.content, v.sub_idx FROM vec_chunks v
-         JOIN qa_chunks c ON c.id = v.chunk_id AND v.rowid BETWEEN c.vec_rowid_lo AND c.vec_rowid_hi
-         ORDER BY c.id, v.sub_idx",
-        )
-        .unwrap();
-    let rows = stmt
-        .query_map([], |row| row.try_into())
-        .unwrap()
-        .collect::<SqlResult<Vec<(Vec<u8>, String, i64)>>>()
-        .unwrap();
-    assert_eq!(rows.len(), 8);
-    for (bytes, text, sub_idx) in rows {
-        let window = if sub_idx == 0 {
-            text
-        } else {
-            format!("{text}#{sub_idx}")
-        };
-        assert_eq!(
-            bytes,
-            quantize_int8(&MockEmbedder::deterministic_vector(&window))
-        );
-    }
+    assert_eq!(assert_stored_windows(&conn, 2), [1, 2, 3, 4]);
 }

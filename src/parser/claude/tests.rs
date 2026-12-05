@@ -1,23 +1,26 @@
-use std::fs;
+use crate::test_support::turns;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::*;
-use crate::parser::tests::{parse_checked_session, turns, write_test_jsonl as write_jsonl};
+use crate::parser::Source;
+use crate::parser::tests::{parse_at, parse_lines};
 
 #[test]
 fn a_session_keeps_nonmeta_turns_and_the_first_visible_header() {
-    let tmp = write_jsonl(&[
-        "not valid json",
-        r#"{"type":"file-history-snapshot","messageId":"abc","snapshot":{}}"#,
-        r#"{"type":"progress","cwd":"","slug":17,"data":{"type":"hook_progress"}}"#,
-        r#"{"type":"user","isMeta":true,"cwd":"/ignore","slug":"ignored","timestamp":"2020-01-01T00:00:00Z","message":{"role":"user","content":"private meta"}}"#,
-        r#"{"type":"assistant","cwd":"/home/me/project","timestamp":"2026-03-02T00:00:00Z","message":{"role":"assistant","content":[{"type":"text","text":"answer"},{"type":"tool_use","id":"t1","name":"Bash","input":{}},{"type":"thinking","thinking":"hmm"}]}}"#,
-        r#"{"type":"user","cwd":"/later","slug":"my-session","timestamp":"2026-03-01T12:00:00Z","message":{"role":"user","content":"hello world"}}"#,
-        r#"{"type":"progress","cwd":"/later","slug":"later"}"#,
-        "{broken",
-    ]);
-    let parsed = parse_checked_session(tmp.path(), Source::Claude);
+    let parsed = parse_lines(
+        Source::Claude,
+        &[
+            "not valid json",
+            r#"{"type":"file-history-snapshot","messageId":"abc","snapshot":{}}"#,
+            r#"{"type":"progress","cwd":"","slug":17,"data":{"type":"hook_progress"}}"#,
+            r#"{"type":"user","isMeta":true,"cwd":"/ignore","slug":"ignored","timestamp":"2020-01-01T00:00:00Z","message":{"role":"user","content":"private meta"}}"#,
+            r#"{"type":"assistant","cwd":"/home/me/project","timestamp":"2026-03-02T00:00:00Z","message":{"role":"assistant","content":[{"type":"text","text":"answer"},{"type":"tool_use","id":"t1","name":"Bash","input":{}},{"type":"thinking","thinking":"hmm"}]}}"#,
+            r#"{"type":"user","cwd":"/later","slug":"my-session","timestamp":"2026-03-01T12:00:00Z","message":{"role":"user","content":"hello world"}}"#,
+            r#"{"type":"progress","cwd":"/later","slug":"later"}"#,
+            "{broken",
+        ],
+    );
     assert_eq!(
         turns(&parsed),
         [(Role::Assistant, "answer"), (Role::User, "hello world")]
@@ -31,53 +34,42 @@ fn a_session_keeps_nonmeta_turns_and_the_first_visible_header() {
 
 #[test]
 fn only_turns_check_identity_and_only_nonmeta_turns_contribute_sidechain_evidence() {
-    let path = Path::new("session.jsonl");
-    for (entry, expected) in [
-        (
-            json!({"type":"user","isSidechain":true,"message":{"content":"help"}}),
-            (true, true, false),
-        ),
-        (
-            json!({"type":"assistant","isSidechain":true,"message":{"content":[]}}),
-            (true, true, false),
-        ),
-        (
-            json!({"type":"user","isSidechain":"true","message":{"content":"help"}}),
-            (true, false, false),
-        ),
-        (
-            json!({"type":"summary","isSidechain":true}),
-            (false, false, false),
-        ),
-        (
-            json!({"type":"user","agentId":"agent-a","message":{"content":"Explain {\"isSidechain\":true}"}}),
-            (true, false, false),
-        ),
-        (
-            json!({"role":"user","sessionId":"unrelated","isSidechain":true,"content":"human question"}),
-            (false, false, false),
-        ),
-        (
-            json!({"type":"user","isMeta":true,"sessionId":"session","isSidechain":true}),
-            (false, false, false),
-        ),
-        (
-            json!({"type":"user","isMeta":true,"sessionId":"other","isSidechain":true}),
-            (false, false, true),
-        ),
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    for (kind, turn) in [
+        ("user", true),
+        ("assistant", true),
+        ("summary", false),
+        ("", false),
     ] {
-        let mut log = ClaudeOrigin::new(path, "session");
-        log.observe(&entry);
-        let origin = log.origin;
-        assert_eq!(
-            (
-                origin.has_records,
-                origin.automated(),
-                origin.identity_conflict
-            ),
-            expected,
-            "{entry}"
-        );
+        for id in [None, Some("session"), Some("other")] {
+            for flag in [Value::Null, json!(true), json!("true")] {
+                for meta in [false, true] {
+                    let mut entry = json!({"role":"user","agentId":"agent-a","message":{"content":"Explain {\"isSidechain\":true}"}});
+                    if !kind.is_empty() {
+                        entry["type"] = json!(kind);
+                    }
+                    if let Some(id) = id {
+                        entry["sessionId"] = json!(id);
+                    }
+                    if !flag.is_null() {
+                        entry["isSidechain"] = flag.clone();
+                    }
+                    entry["isMeta"] = json!(meta);
+                    let bytes = serde_json::to_vec(&entry).unwrap();
+                    let origin = parse_at(&path, Source::Claude, bytes).origin;
+                    let conflict = turn && id == Some("other");
+                    let visible = turn && !meta;
+                    assert_eq!(origin.has_records, visible, "{entry}");
+                    assert_eq!(origin.identity_conflict, conflict, "{entry}");
+                    assert_eq!(
+                        origin.automated(),
+                        visible && flag == true && !conflict,
+                        "{entry}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -88,65 +80,61 @@ fn an_agent_log_requires_the_subagents_layout_and_accepts_only_its_own_or_its_pa
     let turn = json!({"type":"user","sessionId":parent,"agentId":"example","isSidechain":true,"message":{"content":"Review this sample module."}}).to_string();
     let answer = json!({"type":"assistant","sessionId":parent,"agentId":"example","isSidechain":true,"message":{"content":"The sample looks correct."}});
     let both = format!("{turn}\n{answer}\n");
-    for (relative, subagent, parent_matches) in [
+    for (directory, recognized_parent) in [
+        ("", None),
+        ("subagents", None),
+        ("project/subagents", None),
+        (&format!("{parent}/other"), None),
+        (&format!("{parent}/subagents"), Some(parent)),
         (
-            &format!("{parent}/subagents/agent-example.jsonl")[..],
-            true,
-            true,
+            "22222222-2222-4222-8222-222222222222/subagents",
+            Some("other"),
         ),
-        (
-            "22222222-2222-4222-8222-222222222222/subagents/agent-example.jsonl",
-            true,
-            false,
-        ),
-        ("subagents/agent-a.jsonl", false, false),
-        ("project/subagents/agent-a.jsonl", false, false),
-        (&format!("{parent}/subagents/session.jsonl"), false, false),
-        (&format!("{parent}/subagents/agent-.jsonl"), false, false),
-        (
-            &format!("{parent}/subagents/agent-example.txt"),
-            false,
-            false,
-        ),
-        ("agent-example.jsonl", false, false),
-        ("agent-other.jsonl", false, false),
-        ("agent-.jsonl", false, false),
-        ("session.jsonl", false, false),
-        ("agent-example.txt", false, false),
     ] {
-        let path = root.path().join(relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let id = path.file_stem().unwrap().to_str().unwrap();
-        let own_id = json!({"type":"user","sessionId":id}).to_string();
-        for (body, automated, conflict, turns) in [
-            (r#"{"type":"user"}"#, subagent, false, 0),
-            (&own_id, subagent, false, 0),
-            (&turn, parent_matches, !parent_matches, 1),
-            (&both, parent_matches, !parent_matches, 2),
+        for (file, agent_name) in [
+            ("agent-example.jsonl", true),
+            ("agent-a.jsonl", true),
+            ("agent-other.jsonl", true),
+            ("session.jsonl", false),
+            ("agent-.jsonl", false),
+            ("agent-example.txt", false),
         ] {
-            fs::write(&path, body).unwrap();
-            let parsed = parse_checked_session(&path, Source::Claude);
-            assert_eq!(parsed.metadata.session_id, id, "{relative}");
-            assert_eq!(parsed.messages.len(), turns, "{relative}");
-            assert_eq!(parsed.origin.automated(), automated, "{relative}");
-            assert_eq!(parsed.origin.identity_conflict, conflict, "{relative}");
+            let path = root.path().join(directory).join(file);
+            let id = path.file_stem().unwrap().to_str().unwrap();
+            let own_id = json!({"type":"user","sessionId":id}).to_string();
+            let subagent = agent_name && recognized_parent.is_some();
+            let accepts_parent = agent_name && recognized_parent == Some(parent);
+            for (body, automated, conflict, turns) in [
+                (r#"{"type":"user"}"#, subagent, false, 0),
+                (&own_id, subagent, false, 0),
+                (&turn, accepts_parent, !accepts_parent, 1),
+                (&both, accepts_parent, !accepts_parent, 2),
+            ] {
+                let parsed = parse_at(&path, Source::Claude, body);
+                assert_eq!(parsed.metadata.session_id, id, "{path:?}");
+                assert_eq!(parsed.messages.len(), turns, "{path:?}");
+                assert_eq!(parsed.origin.automated(), automated, "{path:?}");
+                assert_eq!(parsed.origin.identity_conflict, conflict, "{path:?}");
+            }
         }
     }
 }
 
 #[test]
 fn the_record_type_alone_decides_the_role_and_only_boolean_flags_count() {
-    let tmp = write_jsonl(&[
-        "null",
-        r#"{"type":"progress","cwd":"/project","slug":"from-progress","timestamp":"2026-03-01T00:00:00Z"}"#,
-        r#"{"type":"user","role":"assistant","isMeta":"true","isSidechain":"true","message":{"content":"question"}}"#,
-        r#"{"type":"human","message":{"content":"a record type no current log uses"}}"#,
-        r#"{"role":"assistant","content":[{"type":"text","text":"a record without a type"}]}"#,
-        r#"{"type":"user","message":"a message that is a bare string"}"#,
-        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"answer"}]}}"#,
-        r#"{"type":"user","isMeta":true,"cwd":"/ignored","timestamp":"2020-01-01T00:00:00Z","message":{"content":"meta"}}"#,
-    ]);
-    let parsed = parse_checked_session(tmp.path(), Source::Claude);
+    let parsed = parse_lines(
+        Source::Claude,
+        &[
+            "null",
+            r#"{"type":"progress","cwd":"/project","slug":"from-progress","timestamp":"2026-03-01T00:00:00Z"}"#,
+            r#"{"type":"user","role":"assistant","isMeta":"true","isSidechain":"true","message":{"content":"question"}}"#,
+            r#"{"type":"human","message":{"content":"a record type no current log uses"}}"#,
+            r#"{"role":"assistant","content":[{"type":"text","text":"a record without a type"}]}"#,
+            r#"{"type":"user","message":"a message that is a bare string"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"answer"}]}}"#,
+            r#"{"type":"user","isMeta":true,"cwd":"/ignored","timestamp":"2020-01-01T00:00:00Z","message":{"content":"meta"}}"#,
+        ],
+    );
     assert_eq!(
         turns(&parsed),
         [(Role::User, "question"), (Role::Assistant, "answer")]

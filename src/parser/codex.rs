@@ -1,17 +1,12 @@
-use std::path::Path;
-
-use anyhow::Result;
+use itertools::Itertools;
 use serde_json::Value;
 
-use super::{SessionOrigin, is_uuid};
-use crate::date::days_from_civil;
+use super::is_uuid;
+use crate::date::parse_calendar_date;
 
-use super::{
-    Message, ParseResult, Role, SessionData, Source, extract_text, parse_jsonl_entries,
-    read_first_string, session_id_from_path, update_earliest,
-};
+use super::{ParseResult, Role, read_first_string, update_earliest};
 
-const CODEX_SKIP_MARKERS: &[&str] = &[
+pub(super) const SKIP_MARKERS: &[&str] = &[
     "<user_instructions>",
     "<environment_context>",
     "<permissions instructions>",
@@ -19,10 +14,8 @@ const CODEX_SKIP_MARKERS: &[&str] = &[
 ];
 
 fn single_tag(value: &Value) -> Option<(&str, &Value)> {
-    let object = value.as_object()?;
-    let mut fields = object.iter();
-    let (tag, payload) = fields.next()?;
-    fields.next().is_none().then_some((tag, payload))
+    let (tag, payload) = value.as_object()?.iter().exactly_one().ok()?;
+    Some((tag, payload))
 }
 
 fn codex_automated(payload: &Value) -> bool {
@@ -52,118 +45,44 @@ fn codex_automated(payload: &Value) -> bool {
     }
 }
 
-pub(super) enum CodexEntry<'a> {
-    Metadata(&'a Value),
-    Message(Role, &'a Value),
-}
-
-pub(super) struct CodexLog {
-    pub(super) session_id: String,
-    pub(super) origin: SessionOrigin,
-    saw_metadata_id: bool,
-}
-
-impl CodexLog {
-    pub(super) fn new(session_id: String) -> Self {
-        Self {
-            session_id,
-            origin: SessionOrigin::default(),
-            saw_metadata_id: false,
+pub(super) fn observe(session: &mut ParseResult, indexing: bool) -> impl FnMut(&mut Value) + '_ {
+    let mut saw_metadata_id = false;
+    move |entry| {
+        let meta = &mut session.metadata;
+        let origin = &mut session.origin;
+        if indexing {
+            update_earliest(&mut meta.timestamp, entry);
         }
-    }
-
-    pub(super) fn observe<'a>(&mut self, entry: &'a Value) -> Option<CodexEntry<'a>> {
-        let payload = entry.get("payload")?;
-        match entry.get("type")?.as_str()? {
-            "session_meta" => {
-                if let Some(id) = payload
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                {
-                    let provisional = self.session_id.starts_with("rollout-");
-                    if self.saw_metadata_id || !provisional {
-                        self.origin.identity_conflict |= id != self.session_id;
-                    }
+        let payload = &entry["payload"];
+        match entry["type"].as_str() {
+            Some("session_meta") => {
+                if let Some(id) = payload["id"].as_str().filter(|id| !id.is_empty()) {
+                    let provisional = meta.session_id.starts_with("rollout-");
+                    origin.identity_conflict |=
+                        (saw_metadata_id || !provisional) && id != meta.session_id;
                     if provisional {
-                        id.clone_into(&mut self.session_id);
+                        id.clone_into(&mut meta.session_id);
                     }
-                    self.saw_metadata_id = true;
-                    self.origin.has_records = true;
-                    self.origin.automation_observed |= codex_automated(payload);
+                    saw_metadata_id = true;
+                    origin.has_records = true;
+                    origin.automation_observed |= codex_automated(payload);
                 }
-                Some(CodexEntry::Metadata(payload))
+                if indexing {
+                    read_first_string(&mut meta.project, payload, "cwd");
+                }
             }
-            "response_item" => {
-                let role = Role::from_db(payload.get("role")?.as_str()?)?;
-                self.origin.has_records = true;
-                Some(CodexEntry::Message(role, &payload["content"]))
+            Some("response_item")
+                if let Some(role) = payload["role"].as_str().and_then(Role::from_db) =>
+            {
+                session.observe_turn(role, entry, indexing);
             }
-            _ => None,
+            _ => {}
         }
     }
-}
-
-pub fn parse_codex_session(path: &Path) -> Result<Option<ParseResult>> {
-    let Some(initial_session_id) = session_id_from_path(path) else {
-        return Ok(None);
-    };
-
-    let path_str = path.to_string_lossy();
-    let date_slug = extract_date_from_path(&path_str);
-    let uuid_short = extract_uuid_short(&initial_session_id);
-
-    let mut log = CodexLog::new(initial_session_id);
-    let mut project = String::new();
-    let mut earliest_ts = None;
-
-    let (messages, diagnostics) = parse_jsonl_entries(path, |entry| {
-        update_earliest(&mut earliest_ts, entry);
-        match log.observe(entry)? {
-            CodexEntry::Metadata(payload) => {
-                read_first_string(&mut project, payload, "cwd");
-                None
-            }
-            CodexEntry::Message(role, content) => {
-                let text = extract_text(content, None);
-                if text.is_empty() || CODEX_SKIP_MARKERS.iter().any(|m| text.starts_with(m)) {
-                    None
-                } else {
-                    Some(Message { role, text })
-                }
-            }
-        }
-    })?;
-
-    let CodexLog {
-        session_id, origin, ..
-    } = log;
-
-    let slug = match (date_slug, uuid_short) {
-        (Some(d), Some(u)) => format!("{d}-{u}"),
-        (Some(part), None) | (None, Some(part)) => part,
-        (None, None) => session_id.chars().take(8).collect(),
-    };
-
-    Ok(Some(ParseResult {
-        metadata: SessionData {
-            session_id,
-            source: Source::Codex,
-            file_path: path_str.into_owned(),
-            project,
-            slug,
-            timestamp: earliest_ts,
-        },
-        messages,
-        scanned_files: Vec::new(),
-        diagnostics,
-        origin,
-    }))
 }
 
 fn extract_date_from_path(path: &str) -> Option<String> {
-    let segments: Vec<_> = path.split('/').collect();
-    for &[dir, year, month, day] in segments.array_windows() {
+    for (dir, year, month, day) in path.split('/').tuple_windows() {
         if dir == "sessions"
             && year.len() == 4
             && year.bytes().all(|c| c.is_ascii_digit())
@@ -175,34 +94,32 @@ fn extract_date_from_path(path: &str) -> Option<String> {
     }
     let name = path.rsplit('/').next()?;
     let date = name.strip_prefix("rollout-")?.get(..10)?;
-    let is_shaped = date.bytes().enumerate().all(|(i, b)| match i {
-        4 | 7 => b == b'-',
-        _ => b.is_ascii_digit(),
-    });
-    let is_date = is_shaped
-        && days_from_civil(
-            date[..4].parse().ok()?,
-            date[5..7].parse().ok()?,
-            date[8..].parse().ok()?,
-        )
-        .is_some();
-    is_date.then(|| date.to_owned())
+    if date.bytes().filter(u8::is_ascii_digit).count() != 8 {
+        return None;
+    }
+    parse_calendar_date(date).map(|_| date.to_owned())
 }
 
-fn extract_uuid_short(filename: &str) -> Option<String> {
-    let parts: Vec<_> = filename.split('-').collect();
-    parts
-        .array_windows()
-        .find_map(|&[short, second, third, fourth, tail]| {
-            (short.len() == 8
-                && [second, third, fourth].iter().all(|part| part.len() == 4)
-                && tail.len() >= 12
-                && short
-                    .bytes()
-                    .chain(second.bytes())
-                    .all(|c| c.is_ascii_hexdigit()))
-            .then(|| short.to_owned())
-        })
+pub(super) fn filename_slug(path: &str, filename: &str) -> String {
+    let short =
+        filename
+            .split('-')
+            .tuple_windows()
+            .find_map(|(short, second, third, fourth, tail)| {
+                (short.len() == 8
+                    && [second, third, fourth].iter().all(|part| part.len() == 4)
+                    && tail.len() >= 12
+                    && short
+                        .bytes()
+                        .chain(second.bytes())
+                        .all(|c| c.is_ascii_hexdigit()))
+                .then_some(short)
+            });
+    extract_date_from_path(path)
+        .as_deref()
+        .into_iter()
+        .chain(short)
+        .join("-")
 }
 
 #[cfg(test)]

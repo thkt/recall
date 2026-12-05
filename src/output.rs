@@ -1,11 +1,10 @@
-use std::borrow::Cow;
 use std::io::{self, ErrorKind, Write};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 
 use crate::ansi;
-use crate::envelope::{CommandOutput, render_json_success};
+use crate::envelope::CommandOutput;
 use crate::error::error_envelope;
 
 pub(crate) fn finish(result: Result<CommandOutput>, json_mode: bool) -> ExitCode {
@@ -32,21 +31,22 @@ pub(crate) fn finish(result: Result<CommandOutput>, json_mode: bool) -> ExitCode
     }
 }
 
-fn write_success(
+pub(crate) fn write_success(
     out: &CommandOutput,
     json_mode: bool,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> io::Result<()> {
-    let body = if json_mode {
-        Cow::Owned(render_json_success(out))
+    let written = if json_mode {
+        serde_json::to_writer(&mut *stdout, out)
+            .map_err(io::Error::from)
+            .and_then(|()| stdout.write_all(b"\n"))
     } else {
-        Cow::Borrowed(out.markdown.as_str())
-    };
-    let written = match body.as_ref() {
-        "" => Ok(()),
-        text if text.ends_with('\n') => stdout.write_all(text.as_bytes()),
-        text => writeln!(stdout, "{text}"),
+        match out.markdown.as_str() {
+            "" => Ok(()),
+            text if text.ends_with('\n') => stdout.write_all(text.as_bytes()),
+            text => writeln!(stdout, "{text}"),
+        }
     };
     if let Err(e) = written
         && e.kind() != ErrorKind::BrokenPipe

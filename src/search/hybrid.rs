@@ -15,32 +15,43 @@ pub(crate) fn recency_factor(now_ms: i64, ts: Option<i64>) -> f64 {
     1.0 + RECENCY_BOOST_WEIGHT * (-LN_2 * age_days / RECENCY_HALF_LIFE_DAYS).exp()
 }
 
-pub(crate) fn rrf_merge_sessions<'a>(
-    fts_hits: impl IntoIterator<Item = (&'a str, f64)>,
-    vec_hits: impl IntoIterator<Item = (&'a str, f64)>,
-) -> Vec<(&'a str, f64)> {
+pub(super) type FusedScores<'a> = HashMap<&'a str, (f64, Option<i64>)>;
+
+pub(super) fn rrf_merge_sessions<'a, S: AsRef<str>>(
+    text: &'a mut [(S, f64)],
+    vectors: &'a [(S, i64, f64)],
+) -> (FusedScores<'a>, Vec<&'a str>) {
+    text.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
     let mut scores = HashMap::new();
-    let fts_hits: Vec<_> = fts_hits.into_iter().collect();
-    let vec_hits: Vec<_> = vec_hits.into_iter().collect();
-    for (sid, rank) in tied_ranks(&fts_hits).chain(tied_ranks(&vec_hits)) {
-        *scores.entry(sid).or_default() += 1.0 / (60.0 + rank);
+    for ((id, _), weight) in weighted_hits(text, |hit| hit.1) {
+        scores.entry(id.as_ref()).or_insert((0.0, None)).0 += weight;
     }
-    let mut result: Vec<(&str, f64)> = scores.into_iter().collect();
-    result.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    result
+    let mut vector_only = Vec::new();
+    for ((id, chunk, _), weight) in weighted_hits(vectors, |hit| hit.2) {
+        let id = id.as_ref();
+        let (score, nearest) = scores.entry(id).or_insert_with(|| {
+            vector_only.push(id);
+            (0.0, None)
+        });
+        *score += weight;
+        *nearest = Some(*chunk);
+    }
+    (scores, vector_only)
 }
 
-fn tied_ranks<'a>(hits: &[(&'a str, f64)]) -> impl Iterator<Item = (&'a str, f64)> {
+fn weighted_hits<T>(hits: &[T], rank: impl Fn(&T) -> f64) -> impl Iterator<Item = (&T, f64)> {
     debug_assert!(
-        hits.windows(2).all(|pair| pair[0].1 <= pair[1].1),
+        hits.windows(2).all(|pair| rank(&pair[0]) <= rank(&pair[1])),
         "hits must be listed best first"
     );
     let mut start = 0;
-    hits.chunk_by(|a, b| a.1 == b.1).flat_map(move |tie| {
-        let rank = start as f64 + (tie.len() - 1) as f64 / 2.0;
-        start += tie.len();
-        tie.iter().map(move |&(sid, _)| (sid, rank))
-    })
+    hits.chunk_by(move |a, b| rank(a) == rank(b))
+        .flat_map(move |tie| {
+            let mean = start as f64 + (tie.len() - 1) as f64 / 2.0;
+            start += tie.len();
+            let weight = 1.0 / (60.0 + mean);
+            tie.iter().map(move |hit| (hit, weight))
+        })
 }
 
 #[cfg(test)]

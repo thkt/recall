@@ -1,4 +1,5 @@
-use crate::error::RecallError;
+use itertools::Itertools;
+use rusqlite::Connection;
 use std::{borrow::Cow, iter};
 
 mod operator;
@@ -6,11 +7,13 @@ use operator::prepare_operator_query;
 
 pub const MIN_TRIGRAM_TERM_CHARS: usize = 3;
 
-use rusqlite::Connection;
+fn has_trigram(text: &str) -> bool {
+    text.chars().nth(MIN_TRIGRAM_TERM_CHARS - 1).is_some()
+}
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Piece<'a> {
-    Phrase(&'a str),
+    Literal(&'a str),
     Word(&'a str),
 }
 
@@ -24,9 +27,9 @@ fn scan_pieces(
         rest = trimmed;
         let c = rest.chars().next()?;
         let piece = if let Some(after_quote) = rest.strip_prefix('"') {
-            let end = after_quote.find('"').unwrap_or(after_quote.len());
-            rest = after_quote.get(end + 1..).unwrap_or("");
-            Piece::Phrase(&after_quote[..end])
+            let (literal, tail) = after_quote.split_once('"').unwrap_or((after_quote, ""));
+            rest = tail;
+            Piece::Literal(literal)
         } else {
             let end = if stands_alone(c) {
                 c.len_utf8()
@@ -42,16 +45,6 @@ fn scan_pieces(
     })
 }
 
-fn count_in_words(token: &[Piece<'_>], paren: char) -> usize {
-    token
-        .iter()
-        .map(|piece| match piece {
-            Piece::Word(word) => word.matches(paren).count(),
-            Piece::Phrase(_) => 0,
-        })
-        .sum()
-}
-
 const FTS5_OPERATORS: &[&str] = &["AND", "OR", "NOT"];
 
 fn is_fts5_operator(token: &str) -> bool {
@@ -60,32 +53,16 @@ fn is_fts5_operator(token: &str) -> bool {
         .any(|op| token.eq_ignore_ascii_case(op))
 }
 
-enum MatchSegment<'a> {
-    Fixed(&'a str),
-    Alternatives(Vec<String>),
+impl<'a> Piece<'a> {
+    fn trigram_anchor(self) -> Option<&'a str> {
+        let (Self::Literal(text) | Self::Word(text)) = self;
+        has_trigram(text).then_some(text)
+    }
 }
 
 const MAX_TRIGRAM_COMBINATIONS: usize = 100;
 
-fn bounded_combinations(previous: usize, fetched: usize) -> Option<usize> {
-    let count = previous.saturating_mul(fetched.max(1));
-    (count <= MAX_TRIGRAM_COMBINATIONS).then_some(count)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum SanitizeError {
-    #[error("search query is empty")]
-    EmptyInput,
-    #[error("search query contains no searchable terms")]
-    NoSearchableTerms,
-    #[error("fts vocab lookup failed: {0}")]
-    VocabLookupFailed(String),
-}
-
-fn plain_terms(query: &str) -> Result<Vec<Piece<'_>>, SanitizeError> {
-    if query.trim().is_empty() {
-        return Err(SanitizeError::EmptyInput);
-    }
+fn plain_terms(query: &str) -> Vec<Piece<'_>> {
     let mut scanned = scan_pieces(query, |_| false).peekable();
     let mut group = Vec::new();
     let mut terms = Vec::new();
@@ -101,11 +78,17 @@ fn plain_terms(query: &str) -> Result<Vec<Piece<'_>>, SanitizeError> {
         let near = matches!(first, Piece::Word(word) if word.get(..5).is_some_and(|prefix| {
             prefix.eq_ignore_ascii_case("NEAR(") || prefix.eq_ignore_ascii_case("NEAR/")
         }));
-        if near {
-            near_depth += count_in_words(&group, '(');
-        }
         if near || near_depth > 0 {
-            near_depth = near_depth.saturating_sub(count_in_words(&group, ')'));
+            let mut closing = 0;
+            for piece in &group {
+                if let Piece::Word(word) = piece {
+                    if near {
+                        near_depth += word.matches('(').count();
+                    }
+                    closing += word.matches(')').count();
+                }
+            }
+            near_depth = near_depth.saturating_sub(closing);
             continue;
         }
         if let [Piece::Word(word)] = group.as_slice() {
@@ -113,7 +96,7 @@ fn plain_terms(query: &str) -> Result<Vec<Piece<'_>>, SanitizeError> {
                 .trim_start_matches(['^', '+', '-'])
                 .trim_matches(['(', ')']);
             group[0] = if text.contains([':', '-']) {
-                Piece::Phrase(text)
+                Piece::Literal(text)
             } else {
                 Piece::Word(text)
             };
@@ -137,11 +120,7 @@ fn plain_terms(query: &str) -> Result<Vec<Piece<'_>>, SanitizeError> {
             after_operand = true;
         }
     }
-    if terms.is_empty() {
-        Err(SanitizeError::NoSearchableTerms)
-    } else {
-        Ok(terms)
-    }
+    terms
 }
 
 pub fn fts_quote(s: &str) -> String {
@@ -205,46 +184,42 @@ pub(crate) fn keyword_query<'q>(
     conn: &Connection,
     query: &'q str,
 ) -> anyhow::Result<Option<KeywordQuery<'q>>> {
-    if let Some(operator) =
-        prepare_operator_query(query).map_err(|e| RecallError::QuerySyntax(e.to_string()))?
-    {
+    if let Some(operator) = prepare_operator_query(query)? {
         if operator.embed_text.is_empty() {
             tracing::debug!(target: "recall::search", %query, "operator query holds no term");
             return Ok(None);
         }
         return Ok(Some(operator));
     }
-    match prepare_match_query(conn, query) {
-        Ok(fts) => Ok(Some(KeywordQuery {
-            match_query: fts,
-            not_operands: Vec::new(),
-            embed_text: query.into(),
-        })),
-        Err(SanitizeError::EmptyInput | SanitizeError::NoSearchableTerms) => {
-            tracing::debug!(target: "recall::search", %query, "query produced no searchable terms");
-            Ok(None)
-        }
-        Err(e @ SanitizeError::VocabLookupFailed(_)) => Err(e.into()),
-    }
+    plain_query(conn, query)
 }
 
-fn prepare_match_query(conn: &Connection, query: &str) -> Result<Option<String>, SanitizeError> {
+#[derive(Debug, thiserror::Error)]
+#[error("fts vocab lookup failed: {0}")]
+pub(crate) struct VocabLookupError(pub(crate) rusqlite::Error);
+
+fn plain_query<'q>(conn: &Connection, query: &'q str) -> anyhow::Result<Option<KeywordQuery<'q>>> {
     let segmented = (!query.is_ascii()).then(|| segment_script_boundaries(query));
     let input = segmented
         .as_deref()
-        .filter(|text| {
-            text.split_whitespace()
-                .any(|term| term.chars().count() >= MIN_TRIGRAM_TERM_CHARS)
-        })
+        .filter(|text| text.split_whitespace().any(has_trigram))
         .unwrap_or(query);
-    expand_short_terms(conn, &plain_terms(input)?)
+    let pieces = plain_terms(input);
+    if pieces.is_empty() {
+        tracing::debug!(target: "recall::search", %query, "query produced no searchable terms");
+        return Ok(None);
+    }
+    Ok(Some(KeywordQuery {
+        match_query: expand_short_terms(conn, &pieces).map_err(VocabLookupError)?,
+        embed_text: query.into(),
+        ..Default::default()
+    }))
 }
 
-fn join_group(mut parts: Vec<String>, separator: &str) -> Option<String> {
-    match parts.len() {
-        0 => None,
-        1 => parts.pop(),
-        _ => Some(format!("({})", parts.join(separator))),
+fn join_group(parts: impl Iterator<Item = String>, separator: &str) -> Option<String> {
+    match parts.at_most_one() {
+        Ok(single) => single,
+        Err(multiple) => Some(format!("({})", multiple.format(separator))),
     }
 }
 
@@ -253,30 +228,19 @@ const VOCAB_LOOKUP_SQL: &str = "SELECT term FROM messages_vocab \
      WHERE term >= ?1 AND term < ?2 \
      ORDER BY cnt DESC, term LIMIT 25";
 
-fn expand_short_terms(
-    conn: &Connection,
-    pieces: &[Piece<'_>],
-) -> Result<Option<String>, SanitizeError> {
-    let mut stmt = conn
-        .prepare_cached(VOCAB_LOOKUP_SQL)
-        .map_err(|e| SanitizeError::VocabLookupFailed(e.to_string()))?;
+fn expand_short_terms(conn: &Connection, pieces: &[Piece<'_>]) -> rusqlite::Result<Option<String>> {
+    let mut stmt = conn.prepare_cached(VOCAB_LOOKUP_SQL)?;
 
-    let has_trigram_anchor = pieces.iter().any(|piece| match piece {
-        Piece::Word(text) | Piece::Phrase(text) => text.chars().count() >= MIN_TRIGRAM_TERM_CHARS,
-    });
+    let anchors = || pieces.iter().filter_map(|piece| piece.trigram_anchor());
+    let has_trigram_anchor = anchors().next().is_some();
     let mut parts = Vec::new();
-    let mut combinations = Some(1);
+    let mut remaining = MAX_TRIGRAM_COMBINATIONS;
     for &piece in pieces {
-        let token = match piece {
-            Piece::Phrase(text) | Piece::Word(text)
-                if text.chars().count() >= MIN_TRIGRAM_TERM_CHARS =>
-            {
-                parts.push(MatchSegment::Fixed(text));
-                continue;
-            }
-            Piece::Phrase(_) => continue,
-            Piece::Word(word) => word,
-        };
+        if let Some(text) = piece.trigram_anchor() {
+            parts.push(fts_quote(text));
+            continue;
+        }
+        let Piece::Word(token) = piece else { continue };
         if is_fts5_operator(token)
             || (has_trigram_anchor
                 && token
@@ -288,29 +252,23 @@ fn expand_short_terms(
         let prefix = token.to_ascii_lowercase();
         let bound = format!("{prefix}{}", char::MAX);
         let terms = stmt
-            .query_map([&prefix, &bound], |row| row.get::<_, String>(0))
-            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-            .map_err(|e| SanitizeError::VocabLookupFailed(e.to_string()))?;
-        combinations = combinations.and_then(|n| bounded_combinations(n, terms.len()));
-        if combinations.is_some() && !terms.is_empty() {
-            parts.push(MatchSegment::Alternatives(terms));
-        }
-    }
-    let parts: Vec<_> = parts
-        .into_iter()
-        .filter_map(|part| match part {
-            MatchSegment::Fixed(text) => Some(fts_quote(text)),
-            MatchSegment::Alternatives(terms) if combinations.is_some() => join_group(
+            .query_map([&prefix, &bound], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        remaining /= terms.len().max(1);
+        if remaining > 0 {
+            parts.extend(join_group(
                 terms
                     .into_iter()
-                    .filter(|term| term.chars().count() >= MIN_TRIGRAM_TERM_CHARS)
-                    .map(|term| fts_quote(&term))
-                    .collect(),
+                    .filter(|s| has_trigram(s))
+                    .map(|s| fts_quote(&s)),
                 " OR ",
-            ),
-            MatchSegment::Alternatives(_) => None,
-        })
-        .collect();
+            ));
+        }
+    }
+    if remaining == 0 {
+        parts.clear();
+        parts.extend(anchors().map(fts_quote));
+    }
     Ok((!parts.is_empty()).then(|| parts.join(" AND ")))
 }
 

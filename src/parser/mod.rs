@@ -1,41 +1,40 @@
 mod claude;
 mod codex;
 
-pub use claude::parse_claude_session;
-pub use codex::parse_codex_session;
-
-use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::{fmt, mem};
 
 use anyhow::{Context, Result};
+use itertools::{Either, Itertools as _};
 use serde_json::Value;
 
 use crate::date;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, clap::ValueEnum)]
-pub enum Source {
-    Claude,
-    Codex,
+macro_rules! stored_enum {
+    ($(#[$attr:meta])* $name:ident { $($variant:ident => $label:literal),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+        $(#[$attr])*
+        pub enum $name { $(#[serde(rename = $label)] $variant),+ }
+
+        impl $name {
+            pub fn as_str(&self) -> &'static str {
+                match self { $(Self::$variant => $label),+ }
+            }
+
+            pub fn from_db(text: &str) -> Option<Self> {
+                match text { $($label => Some(Self::$variant),)+ _ => None }
+            }
+        }
+    };
 }
 
-impl Source {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Source::Claude => "claude",
-            Source::Codex => "codex",
-        }
-    }
-
-    pub fn from_db(s: &str) -> Option<Source> {
-        match s {
-            "claude" => Some(Source::Claude),
-            "codex" => Some(Source::Codex),
-            _ => None,
-        }
-    }
+stored_enum! {
+    #[derive(PartialOrd, Ord, Hash, clap::ValueEnum)]
+    Source { Claude => "claude", Codex => "codex" }
 }
+stored_enum! { Role { User => "user", Assistant => "assistant" } }
 
 impl fmt::Display for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -43,36 +42,15 @@ impl fmt::Display for Source {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    User,
-    Assistant,
-}
-
-impl Role {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Role::User => "user",
-            Role::Assistant => "assistant",
-        }
-    }
-
-    pub fn from_db(s: &str) -> Option<Role> {
-        match s {
-            "user" => Some(Role::User),
-            "assistant" => Some(Role::Assistant),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct SessionData {
     pub session_id: String,
-    pub source: Source,
+    #[serde(skip_serializing)]
     pub file_path: String,
     pub project: String,
     pub slug: String,
+    pub source: Source,
     pub timestamp: Option<i64>,
 }
 
@@ -110,7 +88,7 @@ pub struct ParseResult {
     pub origin: SessionOrigin,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct LineDiagnostics {
     pub invalid_json_lines: i64,
     pub invalid_utf8_lines: i64,
@@ -137,70 +115,76 @@ pub(crate) fn is_compressed_log(path: &Path) -> bool {
     })
 }
 
-fn session_log_reader(file: File, path: &Path) -> Result<Box<dyn Read>> {
-    if !is_compressed_log(path) {
-        return Ok(Box::new(file));
-    }
-    let decoder = zstd::stream::read::Decoder::new(file).context("Failed to start zstd decoder")?;
-    Ok(Box::new(decoder))
-}
-
-pub(crate) fn parse_session_including_empty(
+pub(crate) fn parse_log(
     path: &Path,
     source: Source,
+    classification_file: Option<File>,
 ) -> Result<Option<ParseResult>> {
-    match source {
-        Source::Claude => parse_claude_session(path),
-        Source::Codex => parse_codex_session(path),
-    }
-}
-
-pub(crate) struct ClassificationRead {
-    pub session_id: String,
-    pub origin: SessionOrigin,
-    pub diagnostics: LineDiagnostics,
-}
-
-pub(crate) fn parse_classification(
-    file: File,
-    path: &Path,
-    source: Source,
-) -> Result<Option<ClassificationRead>> {
-    let Some(session_id) = session_id_from_path(path) else {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return Ok(None);
     };
-    let reader = session_log_reader(file, path)?;
-    let (session_id, origin, diagnostics) = match source {
-        Source::Claude => {
-            let mut log = claude::ClaudeOrigin::new(path, &session_id);
-            let diagnostics = scan_jsonl_reader(reader, |entry| {
-                log.observe(entry);
-            })?;
-            let origin = log.origin;
-            (session_id, origin, diagnostics)
-        }
-        Source::Codex => {
-            let mut log = codex::CodexLog::new(session_id);
-            let diagnostics = scan_jsonl_reader(reader, |entry| {
-                log.observe(entry);
-            })?;
-            (log.session_id, log.origin, diagnostics)
-        }
+    let compressed = name.strip_suffix(COMPRESSED_LOG_SUFFIX);
+    let Some(id) = compressed
+        .or_else(|| path.file_stem()?.to_str())
+        .filter(|stem| !stem.is_empty())
+    else {
+        return Ok(None);
     };
-    Ok(Some(ClassificationRead {
-        session_id,
-        origin,
-        diagnostics,
-    }))
+    let indexing = classification_file.is_none();
+    let file = match classification_file {
+        Some(file) => file,
+        None => File::open(path).context("Failed to open session file")?,
+    };
+    let reader = if compressed.is_some() {
+        Either::Left(
+            zstd::stream::read::Decoder::new(file).context("Failed to start zstd decoder")?,
+        )
+    } else {
+        Either::Right(file)
+    };
+    let mut session = ParseResult {
+        metadata: SessionData {
+            session_id: id.to_owned(),
+            source,
+            file_path: if indexing {
+                path.to_string_lossy().into_owned()
+            } else {
+                String::new()
+            },
+            project: String::new(),
+            slug: String::new(),
+            timestamp: None,
+        },
+        messages: Vec::new(),
+        scanned_files: Vec::new(),
+        diagnostics: LineDiagnostics::default(),
+        origin: SessionOrigin::default(),
+    };
+    session.diagnostics = match source {
+        Source::Claude => scan_jsonl_reader(reader, claude::observe(path, &mut session, indexing)),
+        Source::Codex => {
+            if indexing {
+                session.metadata.slug = codex::filename_slug(&session.metadata.file_path, id);
+            }
+            scan_jsonl_reader(reader, codex::observe(&mut session, indexing))
+        }
+    }?;
+    let meta = &mut session.metadata;
+    if indexing && meta.slug.is_empty() {
+        let width = match source {
+            Source::Claude => 12,
+            Source::Codex => 8,
+        };
+        meta.slug = meta.session_id.chars().take(width).collect();
+    }
+    Ok(Some(session))
 }
-
-const PATH_TOOL_NAMES: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
 
 const MAX_SCANNED_PATH_LEN: usize = 4096;
 
 fn tool_path(block: &Value) -> Option<&str> {
     let name = block["name"].as_str()?;
-    if !PATH_TOOL_NAMES.contains(&name) {
+    if !matches!(name, "Edit" | "Write" | "MultiEdit" | "NotebookEdit") {
         return None;
     }
     let input = &block["input"];
@@ -232,53 +216,45 @@ fn strip_noise_tags(mut result: String) -> String {
     result
 }
 
-fn extract_text(content: &Value, mut files: Option<&mut Vec<String>>) -> String {
-    let raw = match content {
-        Value::String(s) => s.clone(),
-        Value::Array(blocks) => {
-            let mut text = String::new();
-            for block in blocks {
-                match block["type"].as_str() {
-                    Some("text" | "input_text" | "output_text")
-                        if let Some(part) = block["text"].as_str() =>
-                    {
-                        if !text.is_empty() {
-                            text.push('\n');
+impl ParseResult {
+    fn observe_turn(&mut self, role: Role, entry: &mut Value, indexing: bool) {
+        self.origin.has_records = true;
+        if !indexing {
+            return;
+        }
+        let codex = self.metadata.source == Source::Codex;
+        let key = if codex { "payload" } else { "message" };
+        let raw = match entry.get_mut(key).and_then(|m| m.get_mut("content")) {
+            Some(Value::String(s)) => mem::take(s),
+            Some(Value::Array(blocks)) => blocks
+                .iter()
+                .filter_map(|block| match block["type"].as_str() {
+                    Some("text" | "input_text" | "output_text") => block["text"].as_str(),
+                    Some("tool_use") if !codex => {
+                        if let Some(path) = tool_path(block)
+                            && !self.scanned_files.iter().any(|p| p == path)
+                        {
+                            self.scanned_files.push(path.to_owned());
                         }
-                        text.push_str(part);
+                        None
                     }
-                    Some("tool_use")
-                        if let Some(files) = files.as_deref_mut()
-                            && let Some(path) = tool_path(block)
-                            && !files.iter().any(|p| p == path) =>
-                    {
-                        files.push(path.to_owned());
-                    }
-                    _ => {}
-                }
-            }
-            text
+                    _ => None,
+                })
+                .skip_while(|part| part.is_empty())
+                .join("\n"),
+            _ => return,
+        };
+        let text = strip_noise_tags(raw);
+        if !text.is_empty() && !(codex && codex::SKIP_MARKERS.iter().any(|p| text.starts_with(p))) {
+            self.messages.push(Message { role, text });
         }
-        _ => return String::new(),
-    };
-    strip_noise_tags(raw)
+    }
 }
 
-pub(super) fn parse_jsonl_entries(
-    path: &Path,
-    mut process: impl FnMut(&Value) -> Option<Message>,
-) -> Result<(Vec<Message>, LineDiagnostics)> {
-    let file = File::open(path).context("Failed to open session file")?;
-    let mut messages = Vec::new();
-    let diagnostics = scan_jsonl_reader(session_log_reader(file, path)?, |entry| {
-        if let Some(message) = process(entry) {
-            messages.push(message);
-        }
-    })?;
-    Ok((messages, diagnostics))
-}
-
-fn scan_jsonl_reader(log: impl Read, mut process: impl FnMut(&Value)) -> Result<LineDiagnostics> {
+fn scan_jsonl_reader(
+    log: impl Read,
+    mut process: impl FnMut(&mut Value),
+) -> Result<LineDiagnostics> {
     use std::io::{BufRead, BufReader};
     use std::str;
 
@@ -286,62 +262,41 @@ fn scan_jsonl_reader(log: impl Read, mut process: impl FnMut(&Value)) -> Result<
     let mut diagnostics = LineDiagnostics::default();
     let mut bytes = Vec::new();
 
-    loop {
-        bytes.clear();
-        if reader
-            .read_until(b'\n', &mut bytes)
-            .context("Failed to read session file")?
-            == 0
-        {
-            break;
-        }
+    while reader
+        .read_until(b'\n', &mut bytes)
+        .context("Failed to read session file")?
+        != 0
+    {
         let terminated = bytes.last() == Some(&b'\n');
-        match str::from_utf8(&bytes) {
+        match str::from_utf8(&bytes).map(str::trim) {
             Err(e) if !terminated && e.error_len().is_none() => {
                 diagnostics.incomplete_tail_lines += 1;
             }
             Err(_) => diagnostics.invalid_utf8_lines += 1,
-            Ok(raw) => {
-                let line = raw.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                match serde_json::from_str(line) {
-                    Ok(entry) => process(&entry),
-                    Err(e) if !terminated && e.is_eof() => diagnostics.incomplete_tail_lines += 1,
-                    Err(_) => diagnostics.invalid_json_lines += 1,
-                }
-            }
+            Ok("") => {}
+            Ok(line) => match serde_json::from_str(line) {
+                Ok(mut entry) => process(&mut entry),
+                Err(e) if !terminated && e.is_eof() => diagnostics.incomplete_tail_lines += 1,
+                Err(_) => diagnostics.invalid_json_lines += 1,
+            },
         }
+        bytes.clear();
     }
 
     Ok(diagnostics)
 }
 
-pub(super) fn session_id_from_path(path: &Path) -> Option<String> {
-    let name = path.file_name()?.to_str()?;
-    let stem = match name.strip_suffix(COMPRESSED_LOG_SUFFIX) {
-        Some(stem) => stem,
-        None => path.file_stem()?.to_str()?,
-    };
-    if stem.is_empty() {
-        return None;
-    }
-    Some(stem.to_owned())
-}
-
 fn read_first_string(field: &mut String, record: &Value, key: &str) {
     if field.is_empty()
-        && let Some(text) = record.get(key).and_then(Value::as_str)
+        && let Some(text) = record[key].as_str()
     {
         text.clone_into(field);
     }
 }
 
 fn update_earliest(earliest: &mut Option<i64>, entry: &Value) {
-    if let Some(ts) = entry
-        .get("timestamp")
-        .and_then(Value::as_str)
+    if let Some(ts) = entry["timestamp"]
+        .as_str()
         .and_then(date::parse_iso_timestamp)
     {
         *earliest = Some(earliest.map_or(ts, |prev| prev.min(ts)));

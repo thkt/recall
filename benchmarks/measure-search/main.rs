@@ -1,4 +1,3 @@
-//! Run with `cargo run --example measure-search -- BINARY QUERIES [OPTIONS]`.
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -57,15 +56,13 @@ fn measure(
     files: &[PathBuf],
     mut search: impl FnMut(&str) -> Result<(f64, bool, bool)>,
 ) -> Result<Summary> {
-    search(queries[0])?; // One untimed warm-up per mode.
+    search(queries[0])?;
     let mut seconds = Vec::new();
     let (mut failed, mut degraded) = (0, 0);
     let mut remaining = 0.0_f64;
     for &query in queries {
         for _ in 0..runs {
-            if !files.is_empty() {
-                remaining = remaining.max(page_cache::drop_files(files)?);
-            }
+            remaining = remaining.max(page_cache::drop_files(files)?);
             let (elapsed, did_fail, was_degraded) = search(query)?;
             seconds.push(elapsed);
             failed += usize::from(did_fail);
@@ -74,7 +71,6 @@ fn measure(
     }
     seconds.sort_unstable_by(f64::total_cmp);
     let n = seconds.len();
-    // Match Python round(0.95 * n), including ties to even.
     #[allow(clippy::cast_possible_truncation)]
     let rank = (0.95 * n as f64).round_ties_even() as usize;
     Ok(Summary {
@@ -101,7 +97,27 @@ impl Args {
         cmd
     }
 
-    fn run(&self, mut stdout: impl Write) -> Result<ExitCode> {
+    fn search(&self, model: Option<&Path>, query: &str) -> Result<(f64, bool, bool)> {
+        let mut command = self.command(model);
+        command.args(["search", query, "--json"]);
+        let start = Instant::now();
+        let output = command.output()?;
+        let elapsed = start.elapsed().as_secs_f64();
+        if !output.status.success() {
+            return Ok((elapsed, true, false));
+        }
+        let response: Value = serde_json::from_slice(&output.stdout)?;
+        let object = response
+            .as_object()
+            .context("search response must be a JSON object")?;
+        Ok((
+            elapsed,
+            false,
+            object.get("degraded") == Some(&Value::Bool(true)),
+        ))
+    }
+
+    fn run(&self, mut stdout: impl Write) -> Result<bool> {
         ensure!(
             self.limit_seconds.is_finite(),
             "--limit-seconds must be finite"
@@ -145,41 +161,17 @@ impl Args {
         let mut modes = json!({});
         let mut within_limit = true;
         let cold = self.drop_from_memory.as_slice();
-        let keyword = Some(empty.path());
-        let scenarios = [
-            ("hybrid", None, &[][..]),
-            ("keyword_only", keyword, &[][..]),
-            ("hybrid_after_drop", None, cold),
-            ("keyword_only_after_drop", keyword, cold),
-        ];
-        let enabled = if cold.is_empty() {
-            &scenarios[..2]
-        } else {
-            &scenarios[..]
-        };
-        for &(name, model, files) in enabled {
-            let summary = measure(&queries, self.runs, self.limit_seconds, files, |query| {
-                let mut cmd = self.command(model);
-                cmd.args(["search", query, "--json"]);
-                let start = Instant::now();
-                let output = cmd.output()?;
-                let elapsed = start.elapsed().as_secs_f64();
-                let failed = !output.status.success();
-                let degraded = if failed {
-                    false
-                } else {
-                    let response: Value = serde_json::from_slice(&output.stdout)?;
-                    response
-                        .as_object()
-                        .context("search response must be a JSON object")?
-                        .get("degraded")
-                        .and_then(Value::as_bool)
-                        == Some(true)
-                };
-                Ok((elapsed, failed, degraded))
-            })?;
-            within_limit &= summary.passes(self.limit_seconds);
-            modes[name] = serde_json::to_value(summary)?;
+        for (suffix, files) in [("", &[][..]), ("_after_drop", cold)] {
+            if !suffix.is_empty() && files.is_empty() {
+                continue;
+            }
+            for (name, model) in [("hybrid", None), ("keyword_only", Some(empty.path()))] {
+                let summary = measure(&queries, self.runs, self.limit_seconds, files, |query| {
+                    self.search(model, query)
+                })?;
+                within_limit &= summary.passes(self.limit_seconds);
+                modes[format!("{name}{suffix}")] = serde_json::to_value(summary)?;
+            }
         }
         let report = json!({
             "index": index,
@@ -190,17 +182,14 @@ impl Args {
         });
         serde_json::to_writer_pretty(&mut stdout, &report)?;
         writeln!(stdout)?;
-        Ok(if within_limit {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        })
+        Ok(within_limit)
     }
 }
 
 fn main() -> ExitCode {
     match Args::parse().run(io::stdout().lock()) {
-        Ok(code) => code,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
         Err(error) => {
             eprintln!("{error:#}");
             ExitCode::FAILURE
