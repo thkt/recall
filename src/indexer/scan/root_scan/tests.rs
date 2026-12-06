@@ -34,27 +34,19 @@ fn only_an_unseen_path_outside_every_missing_root_of_a_read_scan_is_confirmed_mi
     use LogPresence::{ConfirmedMissing, Seen, Unverified};
     let under = Path::new("/gone/s.jsonl");
     let outside = Path::new("/kept/s.jsonl");
-    for (state, seen_under, unseen_under, seen_outside, unseen_outside) in [
-        (
-            RootScan::Missing(paths(&["/gone"])),
-            Seen,
-            Unverified,
-            Seen,
-            Unverified,
-        ),
+    for (state, unseen_under, unseen_outside) in [
+        (RootScan::Missing(paths(&["/gone"])), Unverified, Unverified),
         (
             RootScan::ReadExcept(paths(&["/gone"])),
-            Seen,
             Unverified,
-            Seen,
             ConfirmedMissing,
         ),
-        (RootScan::Incomplete, Seen, Unverified, Seen, Unverified),
+        (RootScan::Incomplete, Unverified, Unverified),
     ] {
         let label = format!("{state:?}");
-        assert_eq!(state.presence(true, under), seen_under, "{label}");
+        assert_eq!(state.presence(true, under), Seen, "{label}");
         assert_eq!(state.presence(false, under), unseen_under, "{label}");
-        assert_eq!(state.presence(true, outside), seen_outside, "{label}");
+        assert_eq!(state.presence(true, outside), Seen, "{label}");
         assert_eq!(state.presence(false, outside), unseen_outside, "{label}");
     }
 }
