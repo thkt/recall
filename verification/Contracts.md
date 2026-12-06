@@ -18,7 +18,27 @@ stateDiagram-v2
 
 **Reuse.** For identical bodies, reuse embedded copies first, then the lowest ID within each priority. Reordering questions can therefore produce different IDs after incremental indexing and rebuilding. [Lean](ChunkReuse.lean) · [Reuse tests](../src/indexer/tests/reuse.rs)
 
-**Source coverage.** A source starts in `Missing`. A complete root moves it to `ReadExcept`, retaining all missing paths. A scan failure makes it `Incomplete` for the rest of the scan, but later roots still contribute logs. Only `ReadExcept` can confirm an unseen path is missing, and only outside its missing roots. A compressed Codex log shadowed by its plain twin counts as seen but is not read. Any explicit live Codex override, even an empty one, suppresses the default archive, and an empty override is an incomplete root. [Lean equivalence](RootCoverage.lean) · [Rust scan](../src/indexer/scan.rs) · [Archive tests](../src/indexer/tests/archive.rs) · [Override tests](../src/indexer/tests.rs)
+```mermaid
+stateDiagram-v2
+    [*] --> Missing
+    Missing --> Missing: root absent or not a directory, path recorded
+    Missing --> ReadExcept: directory read completely
+    Missing --> Incomplete: relative path, metadata error, or directory read partly
+    ReadExcept --> ReadExcept: directory read completely
+    ReadExcept --> ReadExcept: root absent or not a directory, path recorded
+    ReadExcept --> Incomplete: relative path, metadata error, or directory read partly
+    Incomplete --> Incomplete: any root
+```
+
+**Source coverage.** Each source walks its roots in order: Claude has one, and Codex has the live root then the archive. Every root still contributes the logs it reads, even after the source becomes `Incomplete`. A partial read means a directory or entry error, or the depth limit of 10. A stored path is classified as follows.
+
+| State after the scan | Path seen in this scan | Path under a recorded missing root | Other path |
+| --- | --- | --- | --- |
+| `Missing` | Seen | Unverified | Unverified |
+| `ReadExcept` | Seen | Unverified | Confirmed missing |
+| `Incomplete` | Seen | Unverified | Unverified |
+
+Only a confirmed-missing path lets reconciliation remove its session. A compressed Codex log shadowed by its plain twin counts as seen but is not read. Any explicit live Codex override, even an empty one, suppresses the default archive, and an empty override is an incomplete root. [Lean equivalence](RootCoverage.lean) · [Rust scan](../src/indexer/scan.rs) · [Archive tests](../src/indexer/tests/archive.rs) · [Override tests](../src/indexer/tests.rs)
 
 **Progress and commit.** The five file outcomes plus remaining inputs account for all discoveries. Overlapping roots can count one file twice. Without a model, a file is deferred when its session has an embedded chunk. While reading files, such a scan replaces only sessions without one, so asking per file gives the answer a set read before the scan would give. Afterwards, a session whose log is confirmed missing is removed unless one of its files was deferred. Two deferred files with one session ID count twice in `files_deferred` and once in `preserved_embedded`. Updated files can roll back before commit. Conversely, rejecting the post-commit FTS automerge reset to 4 produces exit 74 with new sessions persisted and automerge still at 0; no test covers this. [Accounting proof](RootCoverage.lean) · [Deferral proof](DeferredSessions.lean) · [Indexer](../src/indexer.rs) · [SQLite tests](../src/indexer/tests.rs)
 
@@ -107,7 +127,18 @@ Read commands open the index read-only and read `sqlite_master`. If that read fa
 
 Even a read-only command in a writable directory can create sidecars. An absolute path follows an empty URI authority, so `//var/…` opens like `/var/…`. With a foreign identity and stale snapshot, search reports identity first, status reports the snapshot first, and show reports only the snapshot. [Read-only tests](../src/db/readonly/tests.rs) · [CLI tests](../tests/cli_integration.rs)
 
-- **Doctor and status.** Status counts distinct non-NULL vector owners, including missing chunks. A chunk or vector is an orphan exactly when no row carries its owner key: a NULL session ID hides no orphan chunk, and a NULL vector owner is always an orphan. Repair is idempotent for fixed chunk IDs. The report is healthy exactly when it carries no note, so a failed repair or a stale snapshot reports degraded. With `--fix`, orphan repair requires a current schema and a passing identity check. Model recovery requires a non-passing model check and is allowed even if the index or its identity is unreadable. An identity mismatch blocks both repairs; a missing index skips diagnosis entirely. [Lean](DoctorOrphans.lean) · [Doctor tests](../src/commands/doctor/tests.rs) · [Status tests](../src/commands/status/tests.rs)
+- **Doctor and status.** Status counts distinct non-NULL vector owners, including missing chunks. A chunk or vector is an orphan exactly when no row carries its owner key: a NULL session ID hides no orphan chunk, and a NULL vector owner is always an orphan. Repair is idempotent for fixed chunk IDs. The report is healthy exactly when it carries no note, so a failed repair or a stale snapshot reports degraded. [Lean](DoctorOrphans.lean) · [Doctor tests](../src/commands/doctor/tests.rs) · [Status tests](../src/commands/status/tests.rs)
+
+  With `--fix`, the repairs depend on the index as follows. Model recovery also requires the model check to be anything but a pass, including "not installed"; it downloads the model and checks it again.
+
+  | Index file | Opens read-only | Schema | Identity | Orphan repair | Model recovery |
+  | --- | --- | --- | --- | --- | --- |
+  | Absent | — | — | — | No; nothing is checked, not even the model | No |
+  | Present | No | — | — | No | Yes |
+  | Present | Yes | Current | Matches or unbound | Yes | Yes |
+  | Present | Yes | Current | Unreadable | No | Yes |
+  | Present | Yes | Not current or unreadable | Matches, unbound or unreadable | No | Yes |
+  | Present | Yes | Any | Mismatch | No | No |
 - **Terminal text.** Filtering is idempotent in the Lean model. Newlines survive and terminate unfinished escapes. Diagnostic path labels stop at 240 scalars and can collide. An unterminated OSC in a session ID can swallow the inspect suffix in JSON while text retains it. A positive sum of stored invalid-line counts produces one warning quoting both original counts, even when the sum exceeds i64::MAX. [Lean](Ansi.lean) · [Index reporter tests](../src/commands/index/tests.rs) · [Search output tests](../src/commands/search/tests.rs)
 - **Search notices.** A missing model suggests download. Excluded automated matches alone leave `degraded` false. A blank current-session ID makes `--only-current` a usage error; nonblank IDs match literally. Keyword search can complete while model loading is pending. The benchmark accepts a mode when all timed children succeed and unrounded p95 meets its limit. [Command tests](../src/commands/search/tests.rs) · [Timing tests](../benchmarks/measure-search/tests.rs)
 - **Exits.** Even in JSON mode, help writes text to stdout (0) and unknown flags write text to stderr (64). Invalid Boolean syntax exits 65. Vocabulary lookup errors retain the SQLite diagnostic (74). Model download or probe failures exit 75; unavailable backend exits 70. Only transient errors are retryable. [Error policy tests](../src/error/tests.rs) · [CLI tests](../tests/cli_integration.rs)
