@@ -13,7 +13,9 @@ use crate::error::RecallError;
 use crate::model::{self, DegradedReason, IndexIdentityError};
 use crate::runtime::info;
 
+mod gate;
 mod report;
+use gate::{Identity, IndexAccess, Plan};
 use report::{CheckStatus, DoctorCheck, render_doctor_report};
 
 pub(crate) const FIX_ORPHAN_EMBEDDINGS: &str = "recall doctor --fix";
@@ -101,16 +103,25 @@ pub(crate) fn run_doctor(
     }
 
     let mut orphan_repair = None;
-    let (mut checks, stale_note, allow_model_recovery) = match ReadIndex::open(path) {
+    let (mut checks, stale_note, plan) = match ReadIndex::open(path) {
         Ok(index) => {
             let conn = &index.conn;
             let identity = model::check_index(conn, &model::selected().identity());
-            let repair_orphans = fix && identity.is_ok();
-            let allow_model_recovery =
-                fix && !matches!(identity, Err(IndexIdentityError::Mismatch));
-            let mut checks = match db::schema_state(conn) {
+            let schema = db::schema_state(conn);
+            let plan = Plan::for_index(
+                fix,
+                IndexAccess::Opened {
+                    schema_current: matches!(schema, Ok(db::SchemaState::Current)),
+                    identity: match identity {
+                        Ok(()) => Identity::MatchesOrUnbound,
+                        Err(IndexIdentityError::Unreadable(_)) => Identity::Unreadable,
+                        Err(IndexIdentityError::Mismatch) => Identity::Mismatch,
+                    },
+                },
+            );
+            let mut checks = match schema {
                 Ok(db::SchemaState::Current) => {
-                    orphan_repair = repair_orphans.then(|| {
+                    orphan_repair = plan.repair_orphans.then(|| {
                         db::open_existing_db(path).and_then(|writer| fix_orphan_embeddings(&writer))
                     });
                     db_checks(conn)
@@ -141,13 +152,18 @@ pub(crate) fn run_doctor(
                 }
             };
             checks.push(("model_identity", identity));
-            (checks, index.stale_note, allow_model_recovery)
+            (checks, index.stale_note, plan)
         }
-        Err(e) => (open_failure_checks(e), None, fix),
+        Err(e) => (
+            open_failure_checks(e),
+            None,
+            Plan::for_index(fix, IndexAccess::Unopenable),
+        ),
     };
     let mut model_check = check_model(host);
-    let model_recovery =
-        (allow_model_recovery && !matches!(model_check, CheckStatus::Pass)).then(|| {
+    let model_recovery = plan
+        .recovers_model(matches!(model_check, CheckStatus::Pass))
+        .then(|| {
             recover_model()?;
             model_check = check_model(host);
             match model_check {

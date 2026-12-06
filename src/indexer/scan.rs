@@ -79,25 +79,17 @@ pub enum SkippedReason {
     IncompleteEnumeration,
 }
 
-pub(super) enum RootScan {
-    ReadExcept(Vec<PathBuf>),
-    Missing(Vec<PathBuf>),
-    Incomplete,
-}
-
-#[derive(PartialEq, Eq)]
-pub(super) enum LogPresence {
-    Seen,
-    ConfirmedMissing,
-    Unverified,
-}
+mod root_scan;
+pub(super) use root_scan::LogPresence;
+use root_scan::RootObservation;
+pub(super) use root_scan::RootScan;
 
 pub(super) type LogInput = (Arc<Path>, Source);
 
 pub(super) struct ScanCoverage {
     pub(super) inputs: Vec<LogInput>,
     pub(super) seen: HashSet<Arc<Path>>,
-    roots: BTreeMap<Source, RootScan>,
+    roots: BTreeMap<Source, RootScan<PathBuf>>,
 }
 
 pub(super) fn shadowed(path: &Path, seen: &HashSet<Arc<Path>>) -> bool {
@@ -105,7 +97,10 @@ pub(super) fn shadowed(path: &Path, seen: &HashSet<Arc<Path>>) -> bool {
 }
 
 impl ScanCoverage {
-    pub(super) fn new(mut inputs: Vec<LogInput>, roots: BTreeMap<Source, RootScan>) -> Self {
+    pub(super) fn new(
+        mut inputs: Vec<LogInput>,
+        roots: BTreeMap<Source, RootScan<PathBuf>>,
+    ) -> Self {
         let seen: HashSet<_> = inputs.iter().map(|(path, _)| path.clone()).collect();
         inputs.retain(|(path, _)| !shadowed(path, &seen));
         Self {
@@ -140,16 +135,11 @@ impl ScanCoverage {
     }
 
     pub(super) fn presence(&self, source: Source, path: &Path) -> LogPresence {
-        if self.seen.contains(path) {
-            return LogPresence::Seen;
-        }
+        let seen = self.seen.contains(path);
         match self.roots.get(&source) {
-            Some(RootScan::ReadExcept(missing))
-                if !missing.iter().any(|root| path.starts_with(root)) =>
-            {
-                LogPresence::ConfirmedMissing
-            }
-            _ => LogPresence::Unverified,
+            Some(scan) => scan.presence(seen, |root| path.starts_with(root)),
+            None if seen => LogPresence::Seen,
+            None => LogPresence::Unverified,
         }
     }
 }
@@ -175,44 +165,42 @@ fn scan_roots<'a>(
     source: Source,
     roots: impl IntoIterator<Item = &'a Path>,
     logs: &mut Vec<LogInput>,
-) -> RootScan {
-    use RootScan::{Incomplete, Missing, ReadExcept};
-    let mut state = Missing(Vec::new());
-    for root in roots {
-        if !root.is_absolute() {
-            warn!(
-                path = %root.display(),
-                "session root is not an absolute path; not reading it and keeping every {source} session",
-                source = source.as_str(),
-            );
-            state = Incomplete;
-            continue;
-        }
-        match fs::metadata(root) {
-            Ok(meta) if meta.is_dir() => {
-                let complete = collect_jsonl_files(root, logs, source, 0, &|dir| fs::read_dir(dir));
-                state = match (complete, state) {
-                    (true, Missing(paths) | ReadExcept(paths)) => ReadExcept(paths),
-                    _ => Incomplete,
-                };
-            }
-            Err(e)
-                if !matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                warn!(path = %root.display(), error = %e, "cannot inspect root");
-                state = Incomplete;
-            }
-            _ => {
-                if let Missing(paths) | ReadExcept(paths) = &mut state {
-                    paths.push(root.to_path_buf());
-                }
-            }
-        }
+) -> RootScan<PathBuf> {
+    roots
+        .into_iter()
+        .fold(RootScan::Missing(Vec::new()), |state, root| {
+            state.advance(root.to_path_buf(), observe_root(source, root, logs))
+        })
+}
+
+fn observe_root(source: Source, root: &Path, logs: &mut Vec<LogInput>) -> RootObservation {
+    if !root.is_absolute() {
+        warn!(
+            path = %root.display(),
+            "session root is not an absolute path; not reading it and keeping every {source} session",
+            source = source.as_str(),
+        );
+        return RootObservation::InspectionFailure;
     }
-    state
+    match fs::metadata(root) {
+        Ok(meta) if meta.is_dir() => {
+            if collect_jsonl_files(root, logs, source, 0, &|dir| fs::read_dir(dir)) {
+                RootObservation::Complete
+            } else {
+                RootObservation::UnreadableDirectory
+            }
+        }
+        Err(e)
+            if !matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            warn!(path = %root.display(), error = %e, "cannot inspect root");
+            RootObservation::InspectionFailure
+        }
+        _ => RootObservation::Missing,
+    }
 }
 
 const MAX_DIR_DEPTH: usize = 10;
