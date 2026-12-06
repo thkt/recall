@@ -54,9 +54,17 @@ jobs:
         run: cargo fmt -- --check
 
       - name: Install ast-grep
+        env:
+          AST_GREP_VERSION: 0.51.3
+          AST_GREP_SHA256: 7954eab1e2803d1485f263377be7f359db6d3915312b5d773cd575eb009330b1
         run: |
-          npm install --global --prefix "$RUNNER_TEMP/ast-grep" @ast-grep/cli@0.51.3
-          echo "$RUNNER_TEMP/ast-grep/bin" >> "$GITHUB_PATH"
+          dir="$RUNNER_TEMP/ast-grep"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/ast-grep.zip" "https://github.com/ast-grep/ast-grep/releases/download/${AST_GREP_VERSION}/app-aarch64-apple-darwin.zip"
+          echo "${AST_GREP_SHA256}  $dir/ast-grep.zip" | shasum -a 256 -c -
+          unzip -q "$dir/ast-grep.zip" ast-grep -d "$dir/bin"
+          test "$("$dir/bin/ast-grep" --version)" = "ast-grep ${AST_GREP_VERSION}"
+          echo "$dir/bin" >> "$GITHUB_PATH"
 
       - name: Test ast-grep rules
         run: ast-grep test --skip-snapshot-tests
