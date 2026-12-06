@@ -1,34 +1,28 @@
 use super::*;
 
 #[test]
-fn excerpt_prefers_a_unique_range_then_a_unique_legacy_match_then_a_snippet() {
+fn excerpt_prefers_a_unique_range_then_a_snippet_and_ignores_chunks_without_a_range() {
     let (_dir, conn) = setup_test_db();
     let message = "authentication middleware configuration";
-    let legacy = "authentication middleware configuration — legacy answer";
     let snippet = "**authentication** **middlew**...";
     let mut expected = Vec::new();
-    for (sid, ranges, legacy_matches, excerpt) in [
-        ("empty", 0, 0, snippet),
-        ("legacy", 0, 1, legacy),
-        ("legacy-overlap", 0, 2, snippet),
-        ("range-overlap", 2, 0, snippet),
-        ("range-overlap-legacy", 2, 1, legacy),
-        ("ranged", 1, 1, "ranged answer"),
-        ("unreadable-legacy", 0, 1, snippet),
-        ("unreadable-range", 1, 1, legacy),
+    for (sid, ranges, excerpt) in [
+        ("empty", 0, snippet),
+        ("range-overlap", 2, snippet),
+        ("ranged", 1, "ranged answer"),
+        ("unranged", 0, snippet),
+        ("unreadable-range", 1, snippet),
     ] {
         let row = insert_user_session(&conn, sid, NOW_MS, message);
         let id = 10 * row;
         for i in 0..ranges {
             insert_chunk_over(&conn, id + i, sid, "ranged answer", row, row);
         }
-        for i in 0..legacy_matches {
-            insert_chunk(&conn, id + ranges + i, sid, legacy);
+        if sid != "empty" {
+            let unranged = format!("{message} — unranged answer");
+            insert_chunk(&conn, id + ranges, sid, &unranged);
         }
-        if legacy_matches > 0 {
-            insert_chunk(&conn, id + ranges + legacy_matches, sid, "unrelated chunk");
-        }
-        if sid.starts_with("unreadable-") {
+        if sid == "unreadable-range" {
             conn.run(
                 "UPDATE qa_chunks SET content = CAST(content || X'FF' AS BLOB) WHERE id = ?",
                 [id],
@@ -39,25 +33,22 @@ fn excerpt_prefers_a_unique_range_then_a_unique_legacy_match_then_a_snippet() {
     let (results, warnings) =
         capture_warnings(|| search(&conn, "authentication middleware", &at_now()).unwrap());
     assert_eq!(sorted(found(&results)), expected);
-    assert_eq!(
-        warnings.matches("snippet extraction failed").count(),
-        2,
+    let failures: Vec<_> = warnings
+        .lines()
+        .filter(|line| line.contains("snippet extraction failed"))
+        .collect();
+    assert_eq!(failures.len(), 1, "{warnings}");
+    assert!(
+        failures[0].contains("unreadable-range")
+            && failures[0].contains("at index: 0, name: MAX(c.content)"),
         "{warnings}"
     );
-    for id in ["unreadable-range", "unreadable-legacy"] {
-        assert!(
-            warnings
-                .lines()
-                .any(|line| line.contains(id) && line.contains("at index: 0, name: MAX(c.content)")),
-            "{warnings}"
-        );
-    }
 }
 
 #[test]
 fn chunks_follow_the_best_text_hit_but_snippets_use_the_first_even_with_vector_hits() {
     let (_dir, conn) = setup_test_db();
-    let sessions = ["ranged-a", "ranged-b", "legacy", "snippet"];
+    let sessions = ["ranged-a", "ranged-b", "unranged", "snippet"];
     for sid in sessions {
         insert_session(&conn, sid, "claude", "/proj", NOW_MS);
     }
@@ -70,7 +61,7 @@ fn chunks_follow_the_best_text_hit_but_snippets_use_the_first_even_with_vector_h
             let row = conn.seed_message(sid, "user", text);
             let body = format!("{text} — {sid}");
             match sid {
-                "legacy" => insert_chunk(&conn, row, sid, &body),
+                "unranged" => insert_chunk(&conn, row, sid, &body),
                 "snippet" => {}
                 _ => insert_chunk_over(&conn, row, sid, &body, row, row),
             }
@@ -86,11 +77,11 @@ fn chunks_follow_the_best_text_hit_but_snippets_use_the_first_even_with_vector_h
         assert_eq!(
             sorted(found(&results)),
             [
-                ("legacy", "authentication alpha — legacy", None),
                 ("other", "**authentication** other s...", None),
                 ("ranged-a", "authentication alpha — ranged-a", Some(5)),
                 ("ranged-b", "authentication alpha — ranged-b", Some(6)),
                 ("snippet", "**authentication** earlies...", None),
+                ("unranged", "**authentication** earlies...", None),
             ]
         );
     }

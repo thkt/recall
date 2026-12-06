@@ -60,32 +60,25 @@ pub(super) enum MessageSessions {
     RowidRanges(RangeOwners),
 }
 
-pub(super) struct RangeOwners {
-    ranges: Vec<(String, i64, i64)>,
-    leaders: Vec<(usize, i64)>,
-}
+pub(super) struct RangeOwners(Vec<(String, i64, i64)>);
 
 impl RangeOwners {
-    fn from_ranges(mut ranges: Vec<(String, i64, i64)>) -> Self {
+    fn disjoint(mut ranges: Vec<(String, i64, i64)>) -> Option<Self> {
         ranges.retain(|&(_, lo, hi)| lo <= hi);
         ranges.sort_unstable_by_key(|range| range.1);
-        let mut leaders = Vec::with_capacity(ranges.len());
-        let (mut farthest, mut best, mut second) = (0, i64::MIN, i64::MIN);
-        for (i, &(_, _, end)) in ranges.iter().enumerate() {
-            second = second.max(best.min(end));
-            if end > best {
-                (farthest, best) = (i, end);
-            }
-            leaders.push((farthest, second));
-        }
-        Self { ranges, leaders }
+        ranges
+            .windows(2)
+            .all(|pair| pair[0].2 < pair[1].1)
+            .then_some(Self(ranges))
     }
 
-    fn sole_owner(&self, rowid: i64) -> Option<&str> {
-        let count = self.ranges.partition_point(|range| range.1 <= rowid);
-        let (owner, second) = *self.leaders[..count].last()?;
-        let (id, _, end) = &self.ranges[owner];
-        (*end >= rowid && (count == 1 || second < rowid)).then_some(id)
+    fn owner(&self, rowid: i64) -> Option<&str> {
+        let last_start = self
+            .0
+            .partition_point(|range| range.1 <= rowid)
+            .checked_sub(1)?;
+        let (id, _, hi) = &self.0[last_start];
+        (rowid <= *hi).then_some(id)
     }
 }
 
@@ -100,9 +93,9 @@ impl MessageSessions {
             [],
             |row| Ok(row.try_into().ok()),
         )?;
-        Ok(ranges.map_or(Self::StoredPerRow, |ranges| {
-            Self::RowidRanges(RangeOwners::from_ranges(ranges))
-        }))
+        Ok(ranges
+            .and_then(RangeOwners::disjoint)
+            .map_or(Self::StoredPerRow, Self::RowidRanges))
     }
 
     pub(super) fn matches(&self, conn: &Connection, query: &str) -> TextHits {
@@ -141,7 +134,7 @@ impl MessageSessions {
                 let mut fallback_rows;
                 let stored = match &mut lookup {
                     None => row.get_ref(2)?.as_str_or_null(),
-                    Some((owners, _)) if let Some(id) = owners.sole_owner(rowid) => Ok(Some(id)),
+                    Some((owners, _)) if let Some(id) = owners.owner(rowid) => Ok(Some(id)),
                     Some((_, lookup)) => {
                         fallback_rows = lookup.query([rowid])?;
                         match fallback_rows.next()? {

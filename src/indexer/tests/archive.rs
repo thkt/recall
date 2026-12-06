@@ -90,18 +90,9 @@ fn codex_rollouts_keep_their_identity_and_vectors_through_compression_and_reloca
                 assert_eq!(conn.strings(VECTOR_CONTENTS), vectors);
             };
             check_moved(&conn);
-            let twin = compressed.with_extension("");
-            conn.batch("UPDATE sessions SET files_scanned = NULL");
-            fs::write(&twin, "").unwrap();
-            for shadowed in [true, false] {
-                if !shadowed {
-                    fs::remove_file(&twin).unwrap();
-                }
-                let scan = opts.scan(&mut conn, true);
-                settle(&mut conn, scan.seen_paths, &Observer::default()).unwrap();
-                conn.assert_count("sessions WHERE files_scanned IS NULL", i64::from(shadowed));
-                check_moved(&conn);
-            }
+            fs::write(compressed.with_extension(""), "").unwrap();
+            opts.scan(&mut conn, true);
+            check_moved(&conn);
         }
     }
 }

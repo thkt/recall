@@ -13,9 +13,8 @@ use rusqlite::{Connection, types::Value::Blob};
 use crate::db::embeddings;
 use crate::output::render_text_notes;
 use crate::test_support::{
-    LOG_THAT_EDITS_A_FILE, ORPHAN_ID, SessionLogs, append_log, failing_model, mock_loader,
-    printed_envelope, printed_json_without_stage_timings, seed_orphan_vector,
-    single_file_embedding_report, stored_session_rows,
+    ORPHAN_ID, SessionLogs, append_log, failing_model, mock_loader, printed_envelope,
+    printed_json_without_stage_timings, seed_orphan_vector, single_file_embedding_report,
 };
 use crate::{parser, search};
 
@@ -70,52 +69,6 @@ fn index_and_rebuild_keep_current_text_searchable_with_or_without_embeddings() {
             assert_eq!((index.hits("quokka"), index.hits("betaword")), hits);
         }
     }
-}
-
-#[test]
-fn legacy_file_backfill_records_touched_files_and_parse_loss_without_changing_messages_chunks_or_embeddings()
- {
-    let index = SessionLogs::new("claude", "s1.jsonl");
-    for (name, tail) in [("a", "\ninvalid JSON\n"), ("b", "")] {
-        let body = LOG_THAT_EDITS_A_FILE.replace("edited.rs", &format!("marker_{name}.rs"));
-        fs::write(
-            index.claude.join(format!("{name}.jsonl")),
-            format!("{body}{tail}"),
-        )
-        .unwrap();
-    }
-    let partial = index.claude.join("a.jsonl");
-    index.run(false, mock_loader);
-    let conn = index.db();
-    conn.batch("UPDATE sessions SET files_scanned = NULL; DELETE FROM session_files; DELETE FROM parse_diagnostics;");
-    let saved = stored_session_rows(&conn, None);
-    conn.assert_strings(
-        "SELECT json_array((SELECT group_concat(rowid ORDER BY rowid) FROM messages),
-                           (SELECT group_concat(id ORDER BY id) FROM qa_chunks),
-                           (SELECT group_concat(chunk_id ORDER BY chunk_id) FROM vec_chunks))",
-        &[r#"["1,2,3,4","1,2","1,2"]"#],
-    );
-    let outcome = index.run(false, mock_loader);
-
-    let path = partial.display();
-    let counts = &[
-        ("files_unchanged", 2),
-        ("pending_body_bytes_peak", 0),
-        ("pending_metadata_bytes", 0),
-        ("pending_page_chunks_peak", 0),
-        ("pending_pages", 0),
-        ("sessions_stored", 2),
-    ];
-    let note = counts::invalid_lines_note(path, 1, 0);
-    let mut expected = index_report(counts, &[&note]);
-    expected["data"]["parse_diagnostics"] =
-        json!([counts::claude_diagnostic(&partial, [1, 0, 0], false)]);
-    assert_eq!(printed_json_without_stage_timings(&outcome), expected);
-    assert_eq!(stored_session_rows(&conn, None)[1..4], saved[1..4]);
-    conn.assert_strings(
-        "SELECT session_id || ' ' || path FROM session_files ORDER BY path",
-        &["a /proj/marker_a.rs", "b /proj/marker_b.rs"],
-    );
 }
 
 impl SessionLogs {

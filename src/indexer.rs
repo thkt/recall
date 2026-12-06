@@ -1,12 +1,10 @@
-use crate::db::{collect_present, execute_rows, read_column, read_rows, read_scalar};
-mod backfill;
+use crate::db::{chunk_pending, execute_rows, read_rows, read_scalar};
 mod chunk_state;
 mod chunker;
 mod chunks;
 mod diagnostics;
 mod scan;
 
-use backfill::{backfill_rowid_ranges, backfill_session_files};
 #[cfg(test)]
 pub(crate) use chunks::index_chunks;
 #[cfg(test)]
@@ -24,12 +22,11 @@ use scan::{LogPresence, ScanCoverage, collect_sources};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
-use tracing::{debug, info};
+use tracing::info;
 
 use crate::classify::{is_automated, session_label};
 use crate::db::{ChunkRemoval, EMPTY_MESSAGE_RANGE};
@@ -51,7 +48,6 @@ pub struct IndexStats {
     pub elapsed_secs: f64,
     pub skipped_roots: Vec<SkippedRoot>,
     pub preserved_embedded: usize,
-    pub(crate) seen_paths: HashSet<Arc<Path>>,
 }
 
 #[derive(Default)]
@@ -75,14 +71,19 @@ struct IndexContext<'a> {
     tx: &'a Transaction<'a>,
     existing: &'a HashMap<String, SessionEntry>,
     force: bool,
-    protected: Option<HashSet<String>>,
+    embed_capable: bool,
 }
 
 impl IndexContext<'_> {
-    fn preserves(&self, session: &str) -> bool {
-        self.protected
-            .as_ref()
-            .is_some_and(|ids| ids.contains(session))
+    fn preserves(&self, session: &str) -> Result<bool> {
+        Ok(!self.embed_capable
+            && self
+                .tx
+                .prepare_cached(concat!(
+                    "SELECT 1 FROM qa_chunks WHERE session_id = ?1 AND NOT ",
+                    chunk_pending!()
+                ))?
+                .exists([session])?)
     }
 }
 
@@ -195,7 +196,7 @@ fn upsert_session(
     ));
 
     ctx.tx.execute(
-        "INSERT OR REPLACE INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime, session_type, files_scanned, file_size, chunks_indexed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT OR REPLACE INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime, session_type, file_size, chunks_indexed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         rusqlite::params![
             session_id,
             meta.source.as_str(),
@@ -205,7 +206,6 @@ fn upsert_session(
             meta.timestamp,
             stamp.and_then(FileStamp::mtime_secs),
             session_type,
-            1,
             stamp.and_then(|s| i64::try_from(s.size).ok()),
             chunk_state::PARSED_WITH_CHUNKS_PENDING,
         ],
@@ -231,14 +231,7 @@ fn upsert_session(
         )?
         .execute(rusqlite::params![lo, hi, session_id])?;
     if reuse {
-        reconcile_chunks(
-            ctx.tx,
-            session_id,
-            &messages,
-            meta.timestamp,
-            ctx.protected.is_some(),
-            stats,
-        )?;
+        reconcile_chunks(ctx.tx, session_id, &messages, meta.timestamp, stats)?;
     }
     insert_session_files(ctx.tx, session_id, &parsed.scanned_files)
 }
@@ -272,7 +265,7 @@ fn index_file_with_parser(
         {
             return Ok(IndexOutcome::Unchanged);
         }
-        if ctx.preserves(&entry.session_id) {
+        if ctx.preserves(&entry.session_id)? {
             return Ok(IndexOutcome::Preserved(entry.session_id.clone()));
         }
     }
@@ -303,7 +296,7 @@ fn index_file_with_parser(
         parsed.metadata.session_id.clone_from(&entry.session_id);
     }
 
-    if ctx.preserves(&parsed.metadata.session_id) {
+    if ctx.preserves(&parsed.metadata.session_id)? {
         return Ok(IndexOutcome::Preserved(parsed.metadata.session_id));
     }
 
@@ -388,11 +381,6 @@ pub(crate) fn index_from_dirs_observed(
 
     let preparation = observer.stage("index_prepare");
     let existing = load_existing_sessions(&tx)?;
-    let protected = if embed_capable {
-        None
-    } else {
-        Some(embedded_session_ids(&tx)?)
-    };
     preparation.finish("complete");
 
     tx.execute(
@@ -404,7 +392,7 @@ pub(crate) fn index_from_dirs_observed(
         tx: &tx,
         existing: &existing,
         force: opts.force,
-        protected,
+        embed_capable,
     };
     let (reuse, preserved) = index_all(&ctx, sources, observer)?;
     let skipped_roots = reconcile_unseen_sessions(&tx, &existing, &scan, &preserved)?;
@@ -444,50 +432,16 @@ pub(crate) fn index_from_dirs_observed(
             .try_into()?,
         elapsed_secs: start.elapsed().as_secs_f64(),
         skipped_roots,
-        preserved_embedded: observer.recorded_count("files_deferred"),
-        seen_paths: scan.seen,
+        preserved_embedded: preserved.len(),
     })
 }
 
 pub(crate) fn settle(
     conn: &mut Connection,
-    seen: HashSet<Arc<Path>>,
     observer: &Observer,
 ) -> Result<(usize, Vec<FileParseDiagnostics>)> {
     let chunk_stats = index_chunks_observed(conn, observer)?;
-
-    let mut backfill = observer.stage("legacy_backfill");
-    let backfilled = backfill_rowid_ranges(conn)?;
-    if backfilled > 0 {
-        debug!(
-            sessions = backfilled,
-            "linked legacy chunks to rowid ranges"
-        );
-    }
-    let scanned_backfilled = backfill_session_files(
-        conn,
-        move |path| seen.contains(path) && !scan::shadowed(path, &seen),
-        |done, total| backfill.progress(done, total),
-    )?;
-    let parse_diagnostics = load_parse_diagnostics(conn)?;
-    if scanned_backfilled > 0 {
-        debug!(
-            sessions = scanned_backfilled,
-            "recorded scanned files for legacy sessions"
-        );
-    }
-    backfill.finish("committed");
-
-    Ok((chunk_stats.chunks_created, parse_diagnostics))
-}
-
-fn embedded_session_ids(conn: &Connection) -> Result<HashSet<String>> {
-    let embedded: HashSet<i64> = read_column(conn, "SELECT DISTINCT chunk_id FROM vec_chunks", [])?;
-    let mut stmt = conn.prepare("SELECT id, session_id FROM qa_chunks")?;
-    collect_present(stmt.query_map([], |row| {
-        let id: i64 = row.get(0)?;
-        embedded.contains(&id).then(|| row.get(1)).transpose()
-    })?)
+    Ok((chunk_stats.chunks_created, load_parse_diagnostics(conn)?))
 }
 
 fn reconcile_unseen_sessions(

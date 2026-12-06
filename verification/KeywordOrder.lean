@@ -64,17 +64,6 @@ theorem missing_timestamp_bound (score factor upper : Rat) (lo : 1 ≤ factor) (
     have := monotone _ _ bound
     omega
 
-example : (-1 : Int) * 10 > (-1 : Int) * 12 := by decide
-
-theorem warning_persists (oldCut newCut : Option Int) (bound : Int)
-    (lower : newCut.all (fun n => oldCut.any (n ≤ ·)))
-    (warned : warn oldCut bound) : warn newCut bound := by
-  cases newCut with
-  | none => rfl
-  | some n =>
-    cases oldCut <;> simp_all [warn]
-    omega
-
 end SkippedScores
 
 namespace FileListing
@@ -138,31 +127,3 @@ theorem fused_single_sort {α : Type} (raw adjusted final : α → α → Bool)
   rw [same_sort_on_ordered_pairs adjusted final _ ((List.pairwise_mergeSort rawTrans rawTotal hits).imp
     (fun h => onOrdered _ _ h))]
   exact keyword_prefix_ignores_initial_order raw final finalTrans finalTotal unique hits limit
-
-namespace RankedPrefix
-
-def insertBy (before : α → α → Bool) (x : α) : List α → List α
-  | [] => [x]
-  | y :: ys => if before x y then x :: y :: ys else y :: insertBy before x ys
-
-theorem insert_after_truncation (before : α → α → Bool) (x : α)
-    (k : Nat) (xs : List α) :
-    (insertBy before x (xs.take k)).take k = (insertBy before x xs).take k := by
-  induction k generalizing xs with
-  | zero => simp
-  | succ k ih =>
-    cases xs with
-    | nil => simp
-    | cons y ys =>
-      cases h : before x y <;> simp [insertBy, h, ih]
-      change ((y :: ys).take (k + 1)).take k = (y :: ys).take k
-      rw [List.take_take, Nat.min_eq_left (by omega)]
-
-theorem bounded_fold (before : α → α → Bool) (k : Nat) (rows prior : List α) :
-    rows.foldl (fun top x => (insertBy before x top).take k) (prior.take k) =
-      (rows.foldl (fun all x => insertBy before x all) prior).take k := by
-  induction rows generalizing prior with
-  | nil => rfl
-  | cons x xs ih => simpa only [List.foldl_cons, insert_after_truncation] using ih (insertBy before x prior)
-
-end RankedPrefix

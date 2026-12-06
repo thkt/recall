@@ -2,7 +2,8 @@ use crate::test_support::TestSql as _;
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::db::{read_column, setup_test_db};
+use crate::db::setup_test_db;
+use crate::test_support::read_column;
 
 #[test]
 fn fts_quote_wraps_the_term_and_doubles_literal_quotes() {

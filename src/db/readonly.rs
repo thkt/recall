@@ -78,7 +78,8 @@ fn immutable_uri(path: &Path) -> String {
         .remove(b'~')
         .remove(b'/');
     let encoded = percent_encode(path.as_os_str().as_encoded_bytes(), PATH);
-    format!("file:{encoded}?immutable=1")
+    let empty_authority = if path.is_absolute() { "//" } else { "" };
+    format!("file:{empty_authority}{encoded}?immutable=1")
 }
 
 fn wal_path(path: &Path) -> PathBuf {
@@ -92,16 +93,13 @@ impl OpenTier {
         if self != Self::Immutable || fs::metadata(wal_path(path)).ok()?.len() == 0 {
             return None;
         }
-        let remedy = if dir_is_unwritable(path) {
-            "the directory is read-only, so copy the DB together with its \
-             `-wal` (and `-shm`, if present) sidecar files elsewhere and run \
+        Some(
+            "read-only open cannot see uncheckpointed changes in the write-ahead log; \
+             the directory is read-only, so copy the DB together with its `-wal` (and \
+             `-shm`, if present) sidecar files elsewhere and run \
              `recall index --db-path <copy>` to checkpoint them there."
-        } else {
-            "run `recall index` to checkpoint them."
-        };
-        Some(format!(
-            "read-only open cannot see uncheckpointed changes in the write-ahead log; {remedy}"
-        ))
+                .to_owned(),
+        )
     }
 }
 

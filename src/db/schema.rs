@@ -38,12 +38,7 @@ impl Refusal {
 
 pub fn schema_state(conn: &Connection) -> Result<SchemaState> {
     let mut state = SchemaState::Current;
-    const SESSION_MARKERS: &[&str] = &[
-        "session_type",
-        "files_scanned",
-        "file_size",
-        "chunks_indexed",
-    ];
+    const SESSION_MARKERS: &[&str] = &["session_type", "file_size", "chunks_indexed"];
     for (name, required) in [
         ("sessions", SESSION_MARKERS),
         ("messages", &[FTS_TOKENIZER]),

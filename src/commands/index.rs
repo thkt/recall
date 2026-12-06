@@ -158,7 +158,7 @@ pub(crate) fn index_and_report_observed(
     observer.set_counts([("sessions_stored", stats.total_sessions)]);
     let skipped_roots = report_indexed_sessions(&stats);
 
-    let (created, diagnostics) = indexer::settle(&mut conn, stats.seen_paths, &observer)?;
+    let (created, diagnostics) = indexer::settle(&mut conn, &observer)?;
     let diagnostics = report_parse_diagnostics(&diagnostics);
     if created > 0 {
         eprintln!("Created {created} chunks");

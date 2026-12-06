@@ -44,7 +44,11 @@ fn a_missing_path_becomes_an_empty_then_current_index_and_reopen_removes_obsolet
     );
     let indexes =
         "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name";
-    let expected = ["idx_qa_chunks_session", "idx_sessions_timestamp"];
+    let expected = [
+        "idx_qa_chunks_pending",
+        "idx_qa_chunks_session",
+        "idx_sessions_timestamp",
+    ];
     assert_eq!(conn.strings(indexes), expected);
     assert_eq!(schema_state(&conn).unwrap(), SchemaState::Current);
     assert!(
@@ -137,6 +141,10 @@ fn old_indexes_recover_message_owners_and_keep_their_rows_and_chunks_on_reopen()
             "SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
             &["qa_chunks_insert_generation"],
         );
+        conn.assert_strings(
+            "SELECT sql FROM sqlite_master WHERE name = 'idx_qa_chunks_pending'",
+            &["CREATE INDEX idx_qa_chunks_pending ON qa_chunks(id) WHERE vec_rowid_lo IS NULL"],
+        );
         let conn = reopen_migrated_index(conn, tmp.path());
         conn.assert_strings(
             "SELECT text FROM messages WHERE messages MATCH 'first'",
@@ -223,7 +231,6 @@ fn schema_markers_distinguish_unsupported_incomplete_and_current_indexes() {
             SchemaState::Refused(Refusal::Unsupported),
             &[
                 "ALTER TABLE sessions DROP COLUMN session_type",
-                "ALTER TABLE sessions DROP COLUMN files_scanned",
                 "ALTER TABLE sessions DROP COLUMN file_size",
                 "ALTER TABLE sessions DROP COLUMN chunks_indexed",
                 "DROP TABLE messages; CREATE VIRTUAL TABLE messages USING fts5(session_id UNINDEXED, role, text, tokenize='unicode61')",
@@ -249,7 +256,10 @@ fn schema_markers_distinguish_unsupported_incomplete_and_current_indexes() {
         (SchemaState::Empty, &["DROP TABLE sessions"]),
         (
             SchemaState::Current,
-            &["ALTER TABLE qa_chunks RENAME COLUMN generation TO old_generation"],
+            &[
+                "ALTER TABLE qa_chunks RENAME COLUMN generation TO old_generation",
+                "ALTER TABLE sessions DROP COLUMN files_scanned",
+            ],
         ),
     ] {
         for change in changes {
@@ -394,9 +404,11 @@ fn upgrading_int8_ranges_keeps_contiguous_and_orphan_vectors_and_requeues_gapped
     assert_eq!(kept.len(), 7);
     check_nearest(&conn);
     conn.batch(
-        "ALTER TABLE qa_chunks DROP COLUMN vec_rowid_lo;
+        "DROP INDEX idx_qa_chunks_pending;
+         ALTER TABLE qa_chunks DROP COLUMN vec_rowid_lo;
          ALTER TABLE qa_chunks DROP COLUMN vec_rowid_hi;",
     );
+    conn.drop_message_ranges();
     conn.batch(
         "CREATE TEMP TABLE vec_chunks AS SELECT rowid,
              CASE WHEN rowid=91 THEN x'ff' ELSE chunk_id END AS chunk_id FROM main.vec_chunks;

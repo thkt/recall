@@ -2,35 +2,44 @@ use super::*;
 
 use Role::{Assistant, User};
 
-#[track_caller]
-fn assert_chunks<S: AsRef<str>>(
-    messages: &[(i64, Role, &str)],
-    format: ChunkFormat,
-    expected: impl IntoIterator<Item = (S, i64, i64)>,
-) {
-    let messages = messages
-        .iter()
+type Chunk = (String, i64, i64);
+
+fn messages(rows: &[(i64, Role, &str)]) -> Vec<(i64, Message)> {
+    rows.iter()
         .map(|&(id, role, text)| {
             let text = text.to_owned();
             (id, Message { role, text })
         })
-        .collect_vec();
-    let mut expected = expected.into_iter();
-    let mut seen = 0;
-    let count = visit_chunks(&messages, format, |text, lo, hi| {
-        let (body, start, end) = expected.next().expect("unexpected extra chunk");
-        assert_eq!((text, lo, hi), (body.as_ref(), start, end));
-        seen += 1;
+        .collect()
+}
+
+#[track_caller]
+fn assert_chunks<S: AsRef<str>>(
+    rows: &[(i64, Role, &str)],
+    expected: impl IntoIterator<Item = (S, i64, i64)>,
+) {
+    let mut chunks = Vec::<Chunk>::new();
+    let count = visit_chunks(&messages(rows), |text, lo, hi| {
+        chunks.push((text.to_owned(), lo, hi));
         Ok(())
     })
     .unwrap();
-    assert_eq!(count, seen);
-    assert!(expected.next().is_none(), "missing chunk");
+    assert_eq!(count, chunks.len());
+    let expected = expected
+        .into_iter()
+        .map(|(body, lo, hi)| (body.as_ref().to_owned(), lo, hi))
+        .collect_vec();
+    assert!(
+        chunks == expected,
+        "{} chunks, expected {}",
+        chunks.len(),
+        expected.len()
+    );
 }
 
 #[test]
 fn each_nonempty_question_owns_the_following_answers_including_their_empty_rows() {
-    assert_chunks::<&str>(&[], ChunkFormat::Fragmented, []);
+    assert_chunks::<&str>(&[], []);
     let messages = [
         (1, Assistant, "orphan"),
         (3, User, "first"),
@@ -48,7 +57,6 @@ fn each_nonempty_question_owns_the_following_answers_including_their_empty_rows(
     ];
     assert_chunks(
         &messages,
-        ChunkFormat::Fragmented,
         [
             ("first\na\nb", 3, 13),
             ("alone", 19, 19),
@@ -64,10 +72,21 @@ fn assert_turn(question: &str, answers: &[&str], expected: impl IntoIterator<Ite
         rows.push((id, Assistant, answer));
     }
     let hi = rows.last().unwrap().0;
-    assert_chunks(
-        &rows,
-        ChunkFormat::Original,
-        expected.into_iter().map(|body| (body, 10, hi)),
+    let mut bodies = Vec::<Chunk>::new();
+    visit_qa_bodies(&messages(&rows), |text, lo, hi| {
+        bodies.push((text.to_owned(), lo, hi));
+        Ok(())
+    })
+    .unwrap();
+    let expected = expected
+        .into_iter()
+        .map(|body| (body, 10, hi))
+        .collect_vec();
+    assert!(
+        bodies == expected,
+        "{} bodies, expected {}",
+        bodies.len(),
+        expected.len()
     );
 }
 
@@ -130,11 +149,7 @@ fn only_qa_bodies_over_4096_bytes_are_split() {
             .chunks(16_000)
             .flat_map(|qa| qa.chunks(4096))
             .map(|bytes| (str::from_utf8(bytes).unwrap(), 1, 1));
-        assert_chunks(
-            &[(1, User, text.as_str())],
-            ChunkFormat::Fragmented,
-            expected,
-        );
+        assert_chunks(&[(1, User, text.as_str())], expected);
     }
 }
 
@@ -149,7 +164,6 @@ fn fragments_keep_the_complete_qa_body_and_source_range() {
     ];
     assert_chunks(
         &[(7, User, question), (11, Assistant, &answer)],
-        ChunkFormat::Fragmented,
         expected.map(|body| (body, 7, 11)),
     );
 }

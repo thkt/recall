@@ -61,33 +61,3 @@ theorem retry_after_partial_creation (sessions : Definition) (others : List Defi
   grind
 
 end SchemaMarkers
-
-namespace ReadOnlySnapshot
-
-inductive Probe | openFailed | readable | cannotOpen | readOnly | otherError
-  deriving DecidableEq
-inductive Tier | live | immutable
-  deriving DecidableEq
-inductive Remedy | copyFiles | checkpoint
-  deriving DecidableEq
-
-def opened (probe : Probe) (dirUnwritable immutableOpens : Bool) : Option Tier :=
-  match probe with
-  | .readable => some .live
-  | .cannotOpen | .readOnly => if dirUnwritable && immutableOpens then some .immutable else none
-  | _ => none
-
-def remedy (tier : Option Tier) (walBytes : Nat) (dirNowUnwritable : Bool) : Option Remedy :=
-  if tier == some .immutable && walBytes > 0 then
-    some (if dirNowUnwritable then .copyFiles else .checkpoint)
-  else none
-
-theorem needs_checkpoint (probe : Probe) (atOpen immutableOpens atReport : Bool) (bytes : Nat) :
-    (remedy (opened probe atOpen immutableOpens) bytes atReport).isSome = true ↔
-      (probe = .cannotOpen ∨ probe = .readOnly) ∧ atOpen ∧ immutableOpens ∧ bytes > 0 := by
-  cases probe <;> cases atOpen <;> cases immutableOpens <;> cases atReport <;>
-    cases bytes <;> simp [opened, remedy]
-
-example : remedy (opened .readOnly true true) 1 false = some .checkpoint := rfl
-
-end ReadOnlySnapshot

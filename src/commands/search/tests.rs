@@ -205,7 +205,7 @@ fn search_whose_vector_query_fails_prints_a_text_only_note_to_a_text_reader_with
 
     assert_text_hit(
         &out,
-        "healthy chunk",
+        "**healthy** chunk",
         &["semantic search unavailable: vector query failed at runtime; results are text-only"],
     );
 }

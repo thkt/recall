@@ -41,46 +41,46 @@ pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (y, m, d)
 }
 
+fn digits(field: &str) -> Option<i64> {
+    field
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| field.parse().ok())
+        .flatten()
+}
+
+fn three_fields(text: &str, separator: char) -> Option<(&str, &str, &str)> {
+    let (first, rest) = text.split_once(separator)?;
+    let (second, third) = rest.split_once(separator)?;
+    (!third.contains(separator)).then_some((first, second, third))
+}
+
 pub(crate) fn parse_calendar_date(date: &str) -> Option<i64> {
-    let (year, rest) = date.split_at_checked(4)?;
-    let (month, day) = rest.strip_prefix('-')?.split_at_checked(2)?;
-    let day = day.strip_prefix('-')?;
-    if day.len() != 2 {
+    let (year, month, day) = three_fields(date, '-')?;
+    if (year.len(), month.len(), day.len()) != (4, 2, 2) {
         return None;
     }
-    days_from_civil(year.parse().ok()?, month.parse().ok()?, day.parse().ok()?)
+    days_from_civil(digits(year)?, digits(month)?, digits(day)?)
 }
 
 pub(crate) fn parse_iso_timestamp(s: &str) -> Option<i64> {
-    let s = s.trim();
-    if s.len() < 20 || !s.is_ascii() {
+    let (date, time) = s.trim().split_once('T')?;
+    let days = parse_calendar_date(date)?;
+    let time = time.strip_suffix('Z')?;
+    let (clock, fraction) = time.split_once('.').unwrap_or((time, ""));
+    let (hour, min, sec) = three_fields(clock, ':')?;
+    if [hour, min, sec].iter().any(|field| field.len() != 2) {
         return None;
     }
-    let b = s.as_bytes();
-    if b[13] != b':' || b[16] != b':' {
+    let (hour, min, sec) = (digits(hour)?, digits(min)?, digits(sec)?);
+    if hour >= 24 || min >= 60 || sec >= 60 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let days = parse_calendar_date(&s[..10])?;
-    let hour: i64 = s[11..13].parse().ok()?;
-    let min: i64 = s[14..16].parse().ok()?;
-    let sec: i64 = s[17..19].parse().ok()?;
-    if !(0..24).contains(&hour) || !(0..60).contains(&min) || !(0..60).contains(&sec) {
-        return None;
-    }
-    let millis = match s[19..].strip_suffix('Z')? {
-        "" => 0,
-        suffix => {
-            let digits = suffix.strip_prefix('.')?;
-            if !digits.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            digits
-                .bytes()
-                .zip([100, 10, 1])
-                .map(|(b, place)| i64::from(b - b'0') * place)
-                .sum()
-        }
-    };
+    let millis: i64 = fraction
+        .bytes()
+        .zip([100, 10, 1])
+        .map(|(b, place)| i64::from(b - b'0') * place)
+        .sum();
     Some(days * MS_PER_DAY + hour * 3_600_000 + min * 60_000 + sec * 1000 + millis)
 }
 

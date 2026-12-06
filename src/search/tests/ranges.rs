@@ -148,14 +148,14 @@ fn complete_invalid_and_legacy_ranges_preserve_search_results_and_excluded_count
 }
 
 #[test]
-fn search_uses_the_sole_range_owner_or_the_id_stored_on_the_message() {
+fn search_uses_disjoint_range_owners_or_else_the_id_stored_on_each_message() {
     let (_dir, conn) = setup_test_db();
     let first = insert_user_session(&conn, "holder", NOW_MS, "plain words");
     let stray = insert_user_session(&conn, "writer", NOW_MS, "zebra crossing");
     conn.set_message_range("holder", Some(first), Some(stray));
     for (lo, hi, use_ranges, expected_id) in [
         (Some(1), Some(0), true, "holder"),
-        (Some(stray), Some(stray), true, "writer"),
+        (Some(stray), Some(stray), false, "writer"),
         (Some(stray), None, false, "writer"),
     ] {
         conn.set_message_range("writer", lo, hi);

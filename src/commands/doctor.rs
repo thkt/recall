@@ -13,7 +13,9 @@ use crate::error::RecallError;
 use crate::model::{self, DegradedReason, IndexIdentityError};
 use crate::runtime::info;
 
+mod gate;
 mod report;
+use gate::{Identity, IndexAccess, Plan};
 use report::{CheckStatus, DoctorCheck, render_doctor_report};
 
 pub(crate) const FIX_ORPHAN_EMBEDDINGS: &str = "recall doctor --fix";
@@ -49,7 +51,8 @@ fn db_checks(conn: &Connection) -> Vec<DoctorCheck> {
             "orphan_chunks",
             FIX_ORPHAN_CHUNKS,
             count(
-                "FROM qa_chunks WHERE session_id NOT IN (SELECT session_id FROM sessions)",
+                "FROM qa_chunks c WHERE NOT EXISTS
+                 (SELECT 1 FROM sessions s WHERE s.session_id = c.session_id)",
                 "chunk(s) reference a missing session",
             ),
         ),
@@ -96,20 +99,29 @@ pub(crate) fn run_doctor(
 ) -> Result<CommandOutput> {
     if !path.exists() {
         report_missing_index(path);
-        return render_doctor_report(verbose, path, &[], None, None);
+        return render_doctor_report(verbose, path, &[], None, None, None);
     }
 
     let mut orphan_repair = None;
-    let (mut checks, stale_note, allow_model_recovery) = match ReadIndex::open(path) {
+    let (mut checks, stale_note, plan) = match ReadIndex::open(path) {
         Ok(index) => {
             let conn = &index.conn;
             let identity = model::check_index(conn, &model::selected().identity());
-            let repair_orphans = fix && identity.is_ok();
-            let allow_model_recovery =
-                fix && !matches!(identity, Err(IndexIdentityError::Mismatch));
-            let mut checks = match db::schema_state(conn) {
+            let schema = db::schema_state(conn);
+            let plan = Plan::for_index(
+                fix,
+                IndexAccess::Opened {
+                    schema_current: matches!(schema, Ok(db::SchemaState::Current)),
+                    identity: match identity {
+                        Ok(()) => Identity::MatchesOrUnbound,
+                        Err(IndexIdentityError::Unreadable(_)) => Identity::Unreadable,
+                        Err(IndexIdentityError::Mismatch) => Identity::Mismatch,
+                    },
+                },
+            );
+            let mut checks = match schema {
                 Ok(db::SchemaState::Current) => {
-                    orphan_repair = repair_orphans.then(|| {
+                    orphan_repair = plan.repair_orphans.then(|| {
                         db::open_existing_db(path).and_then(|writer| fix_orphan_embeddings(&writer))
                     });
                     db_checks(conn)
@@ -140,13 +152,18 @@ pub(crate) fn run_doctor(
                 }
             };
             checks.push(("model_identity", identity));
-            (checks, index.stale_note, allow_model_recovery)
+            (checks, index.stale_note, plan)
         }
-        Err(e) => (open_failure_checks(e), None, fix),
+        Err(e) => (
+            open_failure_checks(e),
+            None,
+            Plan::for_index(fix, IndexAccess::Unopenable),
+        ),
     };
     let mut model_check = check_model(host);
-    let model_recovery =
-        (allow_model_recovery && !matches!(model_check, CheckStatus::Pass)).then(|| {
+    let model_recovery = plan
+        .recovers_model(matches!(model_check, CheckStatus::Pass))
+        .then(|| {
             recover_model()?;
             model_check = check_model(host);
             match model_check {
@@ -158,14 +175,14 @@ pub(crate) fn run_doctor(
         });
     checks.push(("model", model_check));
 
-    let output = render_doctor_report(
+    render_doctor_report(
         verbose,
         path,
         &checks,
         orphan_repair.as_ref(),
         model_recovery.as_ref(),
-    )?;
-    Ok(output.with_degraded_note(stale_note))
+        stale_note,
+    )
 }
 
 #[cfg(test)]

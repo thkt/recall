@@ -8,7 +8,7 @@ use crate::test_support::command_index;
 use super::*;
 
 #[test]
-fn windowed_show_uses_session_neighbors_and_marks_the_inclusive_chunk_range() {
+fn windowed_show_marks_the_inclusive_chunk_range_and_an_unranged_chunk_shows_the_whole_session() {
     let prefix = "a".repeat(3990);
     let exact = format!("{prefix}{}", "界".repeat(10));
     let over = format!("{prefix}\x1b[31m{}", "界".repeat(11));
@@ -79,10 +79,9 @@ fn windowed_show_uses_session_neighbors_and_marks_the_inclusive_chunk_range() {
             );
         }
     }
-    let legacy = run_show("a", false, Some(6), 0, &path).unwrap();
-    assert_eq!(legacy.data["content"], clipped);
-    assert!(legacy.markdown.contains(&format!("\n{clipped}\n\n")));
     let full = run_show("a", false, None, DEFAULT_WINDOW, &path).unwrap();
+    let unranged = run_show("a", false, Some(6), 0, &path).unwrap();
+    assert_eq!(unranged.data["messages"], full.data["messages"]);
     let full_text = format!("{exact}界");
     assert_eq!(full.data["messages"][3]["text"], full_text);
     assert!(
@@ -107,7 +106,6 @@ fn show_resolves_session_prefixes_and_renders_control_characters_in_all_views() 
     });
     let conn = open_or_create_db(&path).unwrap();
     let header = "# fix-login\n- session_id: abc-123\n- date: 2024-03-01\n- project: /work/app\n- source: claude\n";
-    let hint = "This chunk predates message-range tracking; run `recall show abc-123` for the full conversation.";
     for (chunk, extra, body, fields) in [
         (
             None,
@@ -130,8 +128,11 @@ fn show_resolves_session_prefixes_and_renders_control_characters_in_all_views() 
         (
             Some(2),
             "- chunk: 2\n",
-            format!("legacy body\n\n{hint}\n"),
-            json!({"chunk": 2, "content": "legacy body", "windowed": false, "next_step": hint}),
+            "## [user]\nrun make\n\n## [assistant]\ndone\n\n".to_owned(),
+            json!({"chunk": 2, "messages": [
+                {"role": "user", "text": "run make"},
+                {"role": "assistant", "text": "done"}
+            ]}),
         ),
     ] {
         let mut expected = json!({"session_id":"abc-123","slug":"fix-login","source":"claude",

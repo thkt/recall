@@ -119,7 +119,7 @@ fn session_time_accepts_only_supported_utc_timestamps_in_both_formats() {
         ("2026-03-01T12:30:45.5Z", 1_772_368_245_500),
         ("2026-03-01T12:30:45.12Z", 1_772_368_245_120),
         ("2026-03-01T12:30:45.12399Z", 1_772_368_245_123),
-        ("2026-+3-01X00:00:00.Z", 1_772_323_200_000),
+        ("2026-03-01T00:00:00.Z", 1_772_323_200_000),
     ]
     .map(|(input, millis)| (json!(input), Some(millis)));
     let invalid = [
@@ -138,6 +138,12 @@ fn session_time_accepts_only_supported_utc_timestamps_in_both_formats() {
         json!("2026-03-01T12:60:00Z"),
         json!("2026-03-01T12:00:60Z"),
         json!("1900-02-29T00:00:00Z"),
+        json!("2026-+3-01T00:00:00Z"),
+        json!("+026-03-01T00:00:00Z"),
+        json!("2026-03-01X00:00:00Z"),
+        json!("2026-03-01T+1:00:00Z"),
+        json!("2026-03-01T1:00:00Z"),
+        json!("2026-03-01T01:00:00:00Z"),
     ];
     for (timestamp, expected) in valid.into_iter().chain(invalid.map(|ts| (ts, None))) {
         for (source, mut entry) in [

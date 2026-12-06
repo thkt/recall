@@ -82,22 +82,18 @@ pub(super) fn observe(session: &mut ParseResult, indexing: bool) -> impl FnMut(&
 }
 
 fn extract_date_from_path(path: &str) -> Option<String> {
-    for (dir, year, month, day) in path.split('/').tuple_windows() {
-        if dir == "sessions"
-            && year.len() == 4
-            && year.bytes().all(|c| c.is_ascii_digit())
-            && month.len() == 2
-            && day.len() == 2
-        {
-            return Some(format!("{year}-{month}-{day}"));
-        }
-    }
-    let name = path.rsplit('/').next()?;
-    let date = name.strip_prefix("rollout-")?.get(..10)?;
-    if date.bytes().filter(u8::is_ascii_digit).count() != 8 {
-        return None;
-    }
-    parse_calendar_date(date).map(|_| date.to_owned())
+    let valid = |date: String| parse_calendar_date(&date).map(|_| date);
+    path.split('/')
+        .tuple_windows()
+        .find_map(|(dir, year, month, day)| {
+            (dir == "sessions")
+                .then(|| valid(format!("{year}-{month}-{day}")))
+                .flatten()
+        })
+        .or_else(|| {
+            let name = path.rsplit('/').next()?;
+            valid(name.strip_prefix("rollout-")?.get(..10)?.to_owned())
+        })
 }
 
 pub(super) fn filename_slug(path: &str, filename: &str) -> String {
