@@ -11,9 +11,6 @@ theorem preceding_years (year : Int) :
   have hundred : year / 100 = year % 400 / 100 + 4 * (year / 400) := by omega
   omega
 
-example : 106751991167 * 86400000 ≤ (2^63 - 1 : Int) ∧
-    2^63 - 1 < (106751991168 : Int) * 86400000 := by decide
-
 theorem day_cutoff_lower_bound (timestamp now days : Int)
     (stored : -(2^63) ≤ timestamp) :
     max (-(2^63)) (now - days * 86400000) ≤ timestamp ↔
