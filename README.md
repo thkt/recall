@@ -51,6 +51,6 @@ cargo build --release --locked
 cargo test --locked
 ```
 
-[Benchmarks](benchmarks/) · [Gemma rollback test](tests/verify-gemma-independent/main.rs) · [Clippy and CI checks](.github/workflows/ci.yml) · [Backend updates](vendor/README.md)
+[Benchmarks](benchmarks/) · [Gemma rollback test](tests/verify-gemma-independent/main.rs) · [Clippy and CI checks](.github/workflows/ci.yml) · [Backend patch comparison](verification/check-backend)
 
 Inspired by [arjunkmrm/recall](https://github.com/arjunkmrm/recall). [MIT license](LICENSE).

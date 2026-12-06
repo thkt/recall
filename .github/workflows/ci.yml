@@ -1,6 +1,12 @@
 name: CI
 
 on:
+  workflow_dispatch:
+    inputs:
+      performance_only_backend:
+        description: Compare token IDs, vocabulary pieces and embedding bits for a performance-only patch
+        type: boolean
+        default: false
   push:
     branches: [main]
   pull_request:
@@ -11,6 +17,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  proofs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y elan
+      - run: make -f verification/Makefile lean
+
   test:
     runs-on: macos-latest
     timeout-minutes: 15
@@ -173,6 +190,12 @@ jobs:
           cargo llvm-cov --locked --no-report --bin recall -- \
             --ignored --exact model::cache::tests::stage_public_gemma_artifacts
 
+      - name: Compare the patched backend with the baseline
+        if: inputs.performance_only_backend
+        env:
+          RECALL_GEMMA_TEST_ARTIFACT_DIR: ${{ runner.temp }}/gemma-public-model
+        run: verification/check-backend
+
       - name: Measure public model inference contracts
         if: steps.model.outputs.needed == 'true'
         env:
@@ -181,6 +204,15 @@ jobs:
         run: |
           cargo llvm-cov --locked --no-report --bin recall -- \
             --ignored public_model_contract --test-threads=1
+
+      - name: Exercise the backend fingerprint with the pinned model
+        if: steps.model.outputs.needed == 'true'
+        env:
+          RECALL_GEMMA_TEST_ARTIFACT_DIR: ${{ runner.temp }}/gemma-public-model
+          RECALL_PATCH_FINGERPRINT: ${{ runner.temp }}/gemma-backend.sha256
+        run: |
+          cargo llvm-cov --locked --no-report --bin recall -- \
+            --ignored --exact native::real_tests::backend_patch_fingerprint
 
       - name: Measure public model CLI and probe contracts
         if: steps.model.outputs.needed == 'true'

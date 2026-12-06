@@ -51,6 +51,6 @@ cargo build --release --locked
 cargo test --locked
 ```
 
-[ベンチマーク](benchmarks/)・[Gemmaの切り戻しテスト](tests/verify-gemma-independent/main.rs)・[ClippyとCIの検査](.github/workflows/ci.yml)・[ネイティブ依存関係の更新](vendor/README.md)
+[ベンチマーク](benchmarks/)・[Gemmaの切り戻しテスト](tests/verify-gemma-independent/main.rs)・[ClippyとCIの検査](.github/workflows/ci.yml)・[バックエンドのパッチ適用前後の比較](verification/check-backend)
 
 [arjunkmrm/recall](https://github.com/arjunkmrm/recall) に着想を得て開発しました。[MITライセンス](LICENSE)で公開しています。

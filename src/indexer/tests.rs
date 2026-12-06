@@ -7,6 +7,7 @@ mod reuse;
 
 use std::ffi::OsString;
 use std::io::ErrorKind;
+use std::process::ExitCode;
 use std::slice;
 use std::time::{Duration, SystemTime};
 
@@ -15,6 +16,7 @@ use crate::classify::reclassify_sessions;
 use crate::db::{embeddings, open_db, read_tuples, setup_test_db};
 use crate::embedder::{MockEmbedder, embed_pending};
 use crate::embedding::EMBEDDING_DIMS;
+use crate::error::error_envelope;
 use crate::index_observer::{recording, stable_lines};
 use crate::test_support::counts::{FILE_OUTCOMES, completed_counts};
 use crate::test_support::{
@@ -1098,6 +1100,34 @@ fn colliding_display_paths_keep_independent_diagnostics_until_each_file_is_resol
         assert_reported_diagnostics(unresolved, &conn, remaining);
     }
     conn.assert_strings("SELECT text FROM messages", &["readable"]);
+}
+
+#[test]
+fn a_failed_automerge_reset_reports_io_failure_after_the_sessions_commit() {
+    let (log, mut conn) = SessionLogs::with_index("claude", "saved.jsonl");
+    write_conversation(&log.file, &["persisted"]);
+    conn.batch(
+        "CREATE TRIGGER reject_reset BEFORE INSERT ON messages_config
+        WHEN NEW.k = 'automerge' AND NEW.v = 4
+        BEGIN SELECT RAISE(ABORT, 'injected reset failure'); END;",
+    );
+    let error = index_from_dirs_observed(&mut conn, &log.opts(false), false, &Observer::default())
+        .err()
+        .unwrap();
+    assert_eq!(error_envelope(&error).exit_code(), ExitCode::from(74));
+    drop(conn);
+    let reopened = log.open_index();
+    reopened.assert_strings(SESSION_IDS, &["saved"]);
+    reopened.assert_strings(MESSAGE_TEXT, &["persisted"]);
+    assert_eq!(
+        read_scalar::<i64>(
+            &reopened,
+            "SELECT v FROM messages_config WHERE k='automerge'",
+            []
+        )
+        .unwrap(),
+        0
+    );
 }
 
 #[test]
