@@ -1,11 +1,11 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Identity {
     MatchesOrUnbound,
     Unreadable,
     Mismatch,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(crate) enum IndexAccess {
     Unopenable,
     Opened {
@@ -14,7 +14,7 @@ pub(crate) enum IndexAccess {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(crate) struct Plan {
     pub(crate) repair_orphans: bool,
     may_recover_model: bool,
@@ -42,3 +42,6 @@ impl Plan {
         self.may_recover_model && !model_passes
     }
 }
+
+#[cfg(test)]
+mod tests;

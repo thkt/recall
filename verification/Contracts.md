@@ -38,9 +38,9 @@ stateDiagram-v2
 | `ReadExcept` | Seen | Unverified | Confirmed missing |
 | `Incomplete` | Seen | Unverified | Unverified |
 
-Only a confirmed-missing path lets reconciliation remove its session. Kani proves for every state with up to two recorded paths that the Rust transition matches `advance` in the Lean model and that classification matches the table. [Kani on Rust](root_scan.rs) A compressed Codex log shadowed by its plain twin counts as seen but is not read. Any explicit live Codex override, even an empty one, suppresses the default archive, and an empty override is an incomplete root. [Lean equivalence](RootCoverage.lean) · [Rust scan](../src/indexer/scan.rs) · [Archive tests](../src/indexer/tests/archive.rs) · [Override tests](../src/indexer/tests.rs)
+Only a confirmed-missing path lets reconciliation remove its session. [Transition and classification tests](../src/indexer/scan/root_scan/tests.rs) A compressed Codex log shadowed by its plain twin counts as seen but is not read. Any explicit live Codex override, even an empty one, suppresses the default archive, and an empty override is an incomplete root. [Rust scan](../src/indexer/scan.rs) · [Archive tests](../src/indexer/tests/archive.rs) · [Override tests](../src/indexer/tests.rs)
 
-**Progress and commit.** The five file outcomes plus remaining inputs account for all discoveries. Overlapping roots can count one file twice. Without a model, a file is deferred when its session has an embedded chunk. While reading files, such a scan replaces only sessions without one, so asking per file gives the answer a set read before the scan would give. Afterwards, a session whose log is confirmed missing is removed unless one of its files was deferred. Two deferred files with one session ID count twice in `files_deferred` and once in `preserved_embedded`. Updated files can roll back before commit. Conversely, rejecting the post-commit FTS automerge reset to 4 produces exit 74 with new sessions persisted and automerge still at 0; no test covers this. [Accounting proof](RootCoverage.lean) · [Deferral proof](DeferredSessions.lean) · [Indexer](../src/indexer.rs) · [SQLite tests](../src/indexer/tests.rs)
+**Progress and commit.** The five file outcomes plus remaining inputs account for all discoveries. Overlapping roots can count one file twice. Without a model, a file is deferred when its session has an embedded chunk. While reading files, such a scan replaces only sessions without one, so asking per file gives the answer a set read before the scan would give. Afterwards, a session whose log is confirmed missing is removed unless one of its files was deferred. Two deferred files with one session ID count twice in `files_deferred` and once in `preserved_embedded`. Updated files can roll back before commit. Conversely, rejecting the post-commit FTS automerge reset to 4 produces exit 74 with new sessions persisted and automerge still at 0; no test covers this. [Deferral proof](DeferredSessions.lean) · [Indexer](../src/indexer.rs) · [SQLite tests](../src/indexer/tests.rs)
 
 **Message ownership.** Delete only owned messages inside the recorded bounds. A missing endpoint on a stored session selects the full rowid domain. With no session row, replacement can clear orphan chunks and links while leaving old messages. When the maximum rowid is occupied, automatic IDs can arrive out of order, so record the minimum and maximum across the new inserts. [Lean](SessionClear.lean) · [Indexer tests](../src/indexer/tests.rs)
 
@@ -129,7 +129,7 @@ Even a read-only command in a writable directory can create sidecars. An absolut
 
 - **Doctor and status.** Status counts distinct non-NULL vector owners, including missing chunks. A chunk or vector is an orphan exactly when no row carries its owner key: a NULL session ID hides no orphan chunk, and a NULL vector owner is always an orphan. Repair is idempotent for fixed chunk IDs. The report is healthy exactly when it carries no note, so a failed repair or a stale snapshot reports degraded. [Lean](DoctorOrphans.lean) · [Doctor tests](../src/commands/doctor/tests.rs) · [Status tests](../src/commands/status/tests.rs)
 
-  With `--fix`, the repairs depend on the index as follows. Kani proves the Rust plan matches every row except the first, which is the early return before any check. [Kani on Rust](doctor_gate.rs) Model recovery also requires the model check to be anything but a pass, including "not installed"; it downloads the model and checks it again.
+  With `--fix`, the repairs depend on the index as follows. A test enumerates every other row against the Rust plan; the first row is the early return before any check. [Table test](../src/commands/doctor/gate/tests.rs) Model recovery also requires the model check to be anything but a pass, including "not installed"; it downloads the model and checks it again.
 
   | Index file | Opens read-only | Schema | Identity | Orphan repair | Model recovery |
   | --- | --- | --- | --- | --- | --- |
@@ -154,8 +154,6 @@ kani --target-dir target/kani-days verification/day_cutoff.rs
 verus --crate-type lib verification/batch_verus.rs
 kani --target-dir target/kani-batch verification/batch.rs
 kani --target-dir target/kani-vector-range verification/vector_range.rs
-kani --target-dir target/kani-root-scan verification/root_scan.rs
-kani --target-dir target/kani-doctor-gate verification/doctor_gate.rs
 cargo test --locked --bin recall chunk_states
 cargo test --locked --bin recall embedded_states
 for proof in verification/*.lean; do
