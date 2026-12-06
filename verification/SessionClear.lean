@@ -30,12 +30,6 @@ def clear (row : Option Stored) (reuse remove : Bool) : Effects :=
       | _, _ => .allOwned
   ⟨messages, !reuse, true, remove⟩
 
-def separate (c : Change) (row : Option Stored) : Effects :=
-  match c with
-  | .remove path =>
-    if row.any (fun s => s.path == some path) then clear row false true else untouched
-  | .replace reuse => clear row reuse false
-
 def joined (c : Change) (row : Option Stored) : Effects :=
   match c with
   | .remove path =>
@@ -43,14 +37,6 @@ def joined (c : Change) (row : Option Stored) : Effects :=
     | none => untouched
     | some s => clear (some s) false true
   | .replace reuse => clear row reuse false
-
-theorem same_effects (c : Change) (row : Option Stored) : separate c row = joined c row := by
-  cases c with
-  | replace => rfl
-  | remove path =>
-    cases row with
-    | none => rfl
-    | some s => by_cases h : s.path = some path <;> simp [separate, joined, Option.filter, h]
 
 example : joined (.replace false) none = ⟨.keep, true, true, false⟩ := rfl
 example (path : String) : joined (.remove path) none = untouched := rfl

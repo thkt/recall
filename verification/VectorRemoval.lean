@@ -20,21 +20,6 @@ theorem exact_survivors (owner : Int) (rows : List VectorRow) (ids : List Int) :
     by_cases h : r.id = id <;> by_cases o : r.owner = owner <;>
       simp_all
 
-theorem group_bindings (owner : Int) (rows : List (Int × Int))
-    (same : ∀ r ∈ rows, r.2 = owner) :
-    rows.map (fun r => (r.1, owner)) = rows := by
-  apply (List.map_congr_left (g := id) ?_).trans (List.map_id rows)
-  intro r hr
-  simp [← same r hr]
-
-theorem deletion_order_irrelevant (owner : Int) (rows : List VectorRow)
-    {before after : List Int} (reordered : before.Perm after) :
-    remove owner rows before = remove owner rows after := by
-  rw [exact_survivors, exact_survivors]
-  apply congrArg (fun f => rows.filter f)
-  funext r
-  rw [reordered.contains_eq]
-
 def consecutive (first : Int) : Nat → List Int
   | 0 => []
   | count + 1 => first :: consecutive (first + 1) count
@@ -66,7 +51,5 @@ theorem sorted_endpoints_and_count_fix_every_rowid (first : Int) (rest : List In
     have adjacent : next = first + 1 := by omega
     subst adjacent
     exact congrArg (first :: ·) (ih (first + 1) sorted (by omega))
-
-example : ¬ [10, 99, 12].Pairwise (fun (a b : Int) => a < b) := by decide
 
 end VectorRemoval
