@@ -196,7 +196,7 @@ fn upsert_session(
     ));
 
     ctx.tx.execute(
-        "INSERT OR REPLACE INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime, session_type, files_scanned, file_size, chunks_indexed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT OR REPLACE INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime, session_type, file_size, chunks_indexed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         rusqlite::params![
             session_id,
             meta.source.as_str(),
@@ -206,7 +206,6 @@ fn upsert_session(
             meta.timestamp,
             stamp.and_then(FileStamp::mtime_secs),
             session_type,
-            1,
             stamp.and_then(|s| i64::try_from(s.size).ok()),
             chunk_state::PARSED_WITH_CHUNKS_PENDING,
         ],

@@ -127,7 +127,6 @@ fn create_schema(conn: &mut Connection) -> Result<()> {
             mtime REAL,
             file_size INTEGER,
             session_type TEXT,
-            files_scanned INTEGER,
             chunks_indexed INTEGER,
             message_rowid_lo INTEGER,
             message_rowid_hi INTEGER

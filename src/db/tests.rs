@@ -231,7 +231,6 @@ fn schema_markers_distinguish_unsupported_incomplete_and_current_indexes() {
             SchemaState::Refused(Refusal::Unsupported),
             &[
                 "ALTER TABLE sessions DROP COLUMN session_type",
-                "ALTER TABLE sessions DROP COLUMN files_scanned",
                 "ALTER TABLE sessions DROP COLUMN file_size",
                 "ALTER TABLE sessions DROP COLUMN chunks_indexed",
                 "DROP TABLE messages; CREATE VIRTUAL TABLE messages USING fts5(session_id UNINDEXED, role, text, tokenize='unicode61')",
@@ -257,7 +256,10 @@ fn schema_markers_distinguish_unsupported_incomplete_and_current_indexes() {
         (SchemaState::Empty, &["DROP TABLE sessions"]),
         (
             SchemaState::Current,
-            &["ALTER TABLE qa_chunks RENAME COLUMN generation TO old_generation"],
+            &[
+                "ALTER TABLE qa_chunks RENAME COLUMN generation TO old_generation",
+                "ALTER TABLE sessions DROP COLUMN files_scanned",
+            ],
         ),
     ] {
         for change in changes {
