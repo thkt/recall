@@ -10,11 +10,6 @@ use rusqlite::{Connection, OptionalExtension};
 use std::ops::RangeInclusive;
 use tracing::warn;
 
-pub(super) enum Content {
-    Messages(Option<RangeInclusive<i64>>),
-    Legacy(String),
-}
-
 pub(super) fn resolve_session(conn: &Connection, session_id: &str) -> Result<SessionData> {
     let mut stmt = conn.prepare(
         "SELECT session_id, source, file_path, project, slug, timestamp \
@@ -48,13 +43,17 @@ pub(super) fn resolve_session(conn: &Connection, session_id: &str) -> Result<Ses
     })?
 }
 
-pub(super) fn content(conn: &Connection, session_id: &str, chunk: Option<i64>) -> Result<Content> {
+pub(super) fn chunk_bounds(
+    conn: &Connection,
+    session_id: &str,
+    chunk: Option<i64>,
+) -> Result<Option<RangeInclusive<i64>>> {
     let Some(chunk_id) = chunk else {
-        return Ok(Content::Messages(None));
+        return Ok(None);
     };
-    let (chunk_session, content, lo, hi): (String, String, Option<i64>, Option<i64>) = conn
+    let (chunk_session, lo, hi): (String, Option<i64>, Option<i64>) = conn
         .query_row(
-            "SELECT session_id, content, src_rowid_lo, src_rowid_hi \
+            "SELECT session_id, src_rowid_lo, src_rowid_hi \
          FROM qa_chunks WHERE id = ?1",
             [chunk_id],
             |row| row.try_into(),
@@ -71,8 +70,5 @@ pub(super) fn content(conn: &Connection, session_id: &str, chunk: Option<i64>) -
         .into());
     }
 
-    Ok(match lo.zip(hi) {
-        Some((lo, hi)) => Content::Messages(Some(lo..=hi)),
-        None => Content::Legacy(content),
-    })
+    Ok(lo.zip(hi).map(|(lo, hi)| lo..=hi))
 }

@@ -2,7 +2,6 @@ use crate::{
     ansi, commands::ReadIndex, date::format_timestamp, envelope::CommandOutput, error::RecallError,
 };
 use anyhow::Result;
-use read::Content;
 use rusqlite::Connection;
 use std::fmt::Write;
 use std::path::Path;
@@ -86,7 +85,7 @@ fn show(
 ) -> Result<CommandOutput> {
     let radius = window.clamp(0, 50) as usize;
     let session = read::resolve_session(conn, prefix)?;
-    let content = read::content(conn, &session.session_id, chunk)?;
+    let bounds = read::chunk_bounds(conn, &session.session_id, chunk)?;
     let session_id = ansi::strip_control_chars(&session.session_id);
     let mut markdown = format!(
         "# {}\n- session_id: {session_id}\n- date: {}\n- project: {}\n- source: {}\n",
@@ -100,7 +99,7 @@ fn show(
         writeln!(markdown, "- chunk: {id}")?;
         data["chunk"] = id.into();
     }
-    if let Content::Messages(Some(_)) = &content {
+    if bounds.is_some() {
         writeln!(markdown, "- window: {radius}")?;
         data["window"] = radius.into();
     }
@@ -112,27 +111,13 @@ fn show(
         )?;
     }
     markdown.push('\n');
-    match content {
-        Content::Legacy(content) => {
-            let hint = format!(
-                "This chunk predates message-range tracking; run `recall show {session_id}` for the full conversation."
-            );
-            let body = message_body(content, true);
-            writeln!(markdown, "{body}\n\n{hint}")?;
-            data["content"] = body.into();
-            data["next_step"] = hint.into();
-            data["windowed"] = false.into();
-        }
-        Content::Messages(bounds) => {
-            data["messages"] = render_messages(
-                conn,
-                &session.session_id,
-                bounds.as_ref(),
-                radius,
-                &mut markdown,
-            )?;
-        }
-    }
+    data["messages"] = render_messages(
+        conn,
+        &session.session_id,
+        bounds.as_ref(),
+        radius,
+        &mut markdown,
+    )?;
     Ok(CommandOutput::ok(markdown, data))
 }
 
