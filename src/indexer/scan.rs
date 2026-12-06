@@ -132,12 +132,7 @@ impl ScanCoverage {
     }
 
     pub(super) fn presence(&self, source: Source, path: &Path) -> LogPresence {
-        let seen = self.seen.contains(path);
-        match self.roots.get(&source) {
-            Some(scan) => scan.presence(seen, path),
-            None if seen => LogPresence::Seen,
-            None => LogPresence::Unverified,
-        }
+        self.roots[&source].presence(self.seen.contains(path), path)
     }
 }
 
