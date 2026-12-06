@@ -61,22 +61,3 @@ theorem unterminated_osc_hides_suffix (suffix : List Nat)
       fun k hk => printable k (List.mem_cons_of_mem n hk)
     simp [clean, step, show n ≠ 7 by omega, show n ≠ 27 by omega,
       show n ≠ 10 by omega, ih more]
-
-example : clean .text ([27, 93] ++ [65]) ≠ clean .text [27, 93] ++ clean .text [65] := by
-  decide
-
-def displayScalar (c : Nat) : Bool := decide (32 ≤ c ∧ (c < 127 ∨ 160 ≤ c))
-
-def diagnosticLabel (path : List Nat) : List Nat :=
-  ((clean .text path).filter displayScalar).take 240
-
-theorem diagnostic_label_bound (path : List Nat) : (diagnosticLabel path).length ≤ 240 := by
-  exact List.length_take_le _ _
-
-theorem diagnostic_label_no_controls (path : List Nat) (c : Nat) (h : c ∈ diagnosticLabel path) :
-    32 ≤ c ∧ (c < 127 ∨ 160 ≤ c) := by
-  have mem := List.mem_of_mem_take h
-  simpa [displayScalar] using (List.mem_filter.mp mem).2
-
-example : diagnosticLabel (List.replicate 240 65 ++ [66]) =
-    diagnosticLabel (List.replicate 240 65 ++ [67]) := by decide

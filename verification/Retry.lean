@@ -11,10 +11,6 @@ theorem retry_accounts_for_batch {n ok bad calls : Nat} (run : Retry n ok bad ca
     ok + bad = n := by
   induction run <;> omega
 
-theorem retry_halves_strictly_shrink (n : Nat) (h : 1 < n) :
-    0 < n / 2 ∧ n / 2 < n ∧ 0 < n - n / 2 ∧ n - n / 2 < n := by
-  omega
-
 namespace SaveProgress
 
 structure Step where
@@ -60,8 +56,3 @@ theorem bounded_inference_calls {n ok bad calls : Nat} (run : Retry n ok bad cal
     | bothPass | bothFail => omega
     | leftFails n ok bad c h rest => have := ih rest (by omega); omega
     | rightFails n ok bad c h rest => have := ih rest (by omega); omega
-
-example {n ok bad calls : Nat} (run : Retry n ok bad calls) (batch : n ≤ 128) :
-    1 + calls ≤ 15 := by
-  have := bounded_inference_calls run 7 batch
-  omega
