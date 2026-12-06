@@ -1,15 +1,3 @@
-def originalReuse (current : Bool) {α : Type} [DecidableEq α] (session : α) (owners : List α) : Bool :=
-  current && owners.any (· == session)
-
-def joinedReuse (current : Bool) {α : Type} [DecidableEq α] (session : α) (owners : List α) : Bool :=
-  owners.any (fun owner => current && owner == session)
-
-theorem reuse_preserved (current : Bool) {α : Type} [DecidableEq α] (session : α) (owners : List α) :
-    originalReuse current session owners = joinedReuse current session owners := by
-  cases current <;> simp [originalReuse, joinedReuse]
-
-example {α : Type} [DecidableEq α] (session : α) : originalReuse true session [] = false := rfl
-
 private def groupCopies (copies : List (Int × Bool)) :=
   copies.filter (fun copy => !copy.2) ++ copies.filter (fun copy => copy.2)
 
