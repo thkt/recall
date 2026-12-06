@@ -10,26 +10,19 @@ theorem reuse_preserved (current : Bool) {α : Type} [DecidableEq α] (session :
 
 example {α : Type} [DecidableEq α] (session : α) : originalReuse true session [] = false := rfl
 
-private def groupCopies (offline : Bool) (copies : List (Int × Bool)) :=
-  let embedded := fun (copy : Int × Bool) => !offline && copy.2
-  copies.filter (fun copy => !(embedded copy)) ++ copies.filter embedded
+private def groupCopies (copies : List (Int × Bool)) :=
+  copies.filter (fun copy => !copy.2) ++ copies.filter (fun copy => copy.2)
 
-theorem offline_grouping_preserves_order (copies : List (Int × Bool)) :
-    groupCopies true copies = copies := by
-  induction copies with
-  | nil => rfl
-  | cons head tail ih => simp [groupCopies, List.filter] at ih ⊢ <;> exact ih
-
-example : groupCopies false [(5, true), (2, false)] = [(2, false), (5, true)] := rfl
+example : groupCopies [(5, true), (2, false)] = [(2, false), (5, true)] := rfl
 
 theorem reuse_priority (copies : List (Int × Bool)) :
-    (groupCopies false copies).reverse =
+    (groupCopies copies).reverse =
       copies.reverse.filter (fun copy => copy.2) ++
       copies.reverse.filter (fun copy => !copy.2) := by
   simp [groupCopies, List.filter_reverse]
 
 theorem reused_vectors_for_demand (copies : List (Int × Bool)) (n : Nat) :
-    ((((groupCopies false copies).reverse.take n).filter (fun c => c.2)).length) =
+    ((((groupCopies copies).reverse.take n).filter (fun c => c.2)).length) =
       min n (copies.filter (fun c => c.2)).length := by
   rw [reuse_priority, List.take_append, List.filter_append]
   have kept (k : Nat) :
