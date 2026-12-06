@@ -93,16 +93,13 @@ impl OpenTier {
         if self != Self::Immutable || fs::metadata(wal_path(path)).ok()?.len() == 0 {
             return None;
         }
-        let remedy = if dir_is_unwritable(path) {
-            "the directory is read-only, so copy the DB together with its \
-             `-wal` (and `-shm`, if present) sidecar files elsewhere and run \
+        Some(
+            "read-only open cannot see uncheckpointed changes in the write-ahead log; \
+             the directory is read-only, so copy the DB together with its `-wal` (and \
+             `-shm`, if present) sidecar files elsewhere and run \
              `recall index --db-path <copy>` to checkpoint them there."
-        } else {
-            "run `recall index` to checkpoint them."
-        };
-        Some(format!(
-            "read-only open cannot see uncheckpointed changes in the write-ahead log; {remedy}"
-        ))
+                .to_owned(),
+        )
     }
 }
 

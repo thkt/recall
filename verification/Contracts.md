@@ -103,22 +103,9 @@ Only cached loads (index, rebuild, search and model serve) can take the first ro
 
 ## Read-only access and CLI output
 
-```mermaid
-flowchart TD
-    open[Open named DB read-only] -->|Open succeeds| probe[Read sqlite_master]
-    open -->|Open fails| err[Return error]
-    probe -->|Readable| live[Use live index]
-    probe -->|CANTOPEN or READONLY| dir{Directory unwritable?}
-    probe -->|Other error| err
-    dir -->|No| err
-    dir -->|Yes| immutable[Reopen checkpoint as immutable]
-    immutable -->|Open fails| err
-    immutable -->|Open succeeds| wal{WAL observed nonempty?}
-    wal -->|No| quiet[Use checkpoint]
-    wal -->|Yes| note[Use checkpoint and report remedy]
-```
+Read commands open the index read-only and read `sqlite_master`. If that read fails with CANTOPEN or READONLY and the directory is unwritable, they reopen the checkpoint as immutable; any other failure is an error. Immutable reads can omit the WAL, so a nonempty WAL adds a note telling the user to copy the index with its sidecars and index the copy.
 
-Immutable reads can omit the WAL; a fresh directory check selects the remedy. Even a read-only command in a writable directory can create sidecars. An absolute path follows an empty URI authority, so `//var/…` opens like `/var/…`. With a foreign identity and stale snapshot, search reports identity first, status reports the snapshot first, and show reports only the snapshot. [Read-only tests](../src/db/readonly/tests.rs) · [CLI tests](../tests/cli_integration.rs)
+Even a read-only command in a writable directory can create sidecars. An absolute path follows an empty URI authority, so `//var/…` opens like `/var/…`. With a foreign identity and stale snapshot, search reports identity first, status reports the snapshot first, and show reports only the snapshot. [Read-only tests](../src/db/readonly/tests.rs) · [CLI tests](../tests/cli_integration.rs)
 
 - **Doctor and status.** Status counts distinct non-NULL vector owners, including missing chunks. A chunk or vector is an orphan exactly when no row carries its owner key: a NULL session ID hides no orphan chunk, and a NULL vector owner is always an orphan. Repair is idempotent for fixed chunk IDs. The report is healthy exactly when it carries no note, so a failed repair or a stale snapshot reports degraded. With `--fix`, orphan repair requires a current schema and a passing identity check. Model recovery requires a non-passing model check and is allowed even if the index or its identity is unreadable. An identity mismatch blocks both repairs; a missing index skips diagnosis entirely. [Lean](DoctorOrphans.lean) · [Doctor tests](../src/commands/doctor/tests.rs) · [Status tests](../src/commands/status/tests.rs)
 - **Terminal text.** Filtering is idempotent in the Lean model. Newlines survive and terminate unfinished escapes. Diagnostic path labels stop at 240 scalars and can collide. An unterminated OSC in a session ID can swallow the inspect suffix in JSON while text retains it. A positive sum of stored invalid-line counts produces one warning quoting both original counts, even when the sum exceeds i64::MAX. [Lean](Ansi.lean) · [Index reporter tests](../src/commands/index/tests.rs) · [Search output tests](../src/commands/search/tests.rs)

@@ -6,9 +6,6 @@ use crate::test_support::{TestSql as _, capture_warnings};
 mod index_directory;
 use index_directory::{READ_ONLY_DIR_NOTE, listing};
 
-const WRITABLE_DIR_NOTE: &str = "read-only open cannot see uncheckpointed changes in the \
-     write-ahead log; run `recall index` to checkpoint them.";
-
 #[test]
 fn only_an_immutable_read_with_nonempty_wal_needs_a_checkpoint_note() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -18,32 +15,33 @@ fn only_an_immutable_read_with_nonempty_wal_needs_a_checkpoint_note() {
         if let Some(contents) = contents {
             fs::write(&wal, contents).unwrap();
         }
-        for (mode, remedy) in [
-            (0o755, WRITABLE_DIR_NOTE),
-            (0o555, READ_ONLY_DIR_NOTE),
-            (0o575, READ_ONLY_DIR_NOTE),
-        ] {
-            let _restore = permissions::temporary_mode(dir.path(), mode);
-            let expected = contents
-                .is_some_and(|body| !body.is_empty())
-                .then_some(remedy);
-            assert_eq!(OpenTier::Direct.stale_wal_note(&db), None);
-            assert_eq!(
-                OpenTier::Immutable.stale_wal_note(&db).as_deref(),
-                expected,
-                "{mode:o} {contents:?}"
-            );
-        }
+        let expected = contents
+            .is_some_and(|body| !body.is_empty())
+            .then_some(READ_ONLY_DIR_NOTE);
+        assert_eq!(OpenTier::Direct.stale_wal_note(&db), None);
+        assert_eq!(
+            OpenTier::Immutable.stale_wal_note(&db).as_deref(),
+            expected,
+            "{contents:?}"
+        );
     }
     assert_eq!(listing(dir.path()), ["recall.db-wal"]);
+}
+
+#[test]
+fn the_write_probe_detects_unwritable_directories_and_keeps_an_existing_probe_file() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("recall.db");
+    for (mode, unwritable) in [(0o755, false), (0o555, true), (0o575, true)] {
+        let _restore = permissions::temporary_mode(dir.path(), mode);
+        assert_eq!(dir_is_unwritable(&db), unwritable, "{mode:o}");
+    }
+    assert!(listing(dir.path()).is_empty());
     let leftover = dir
         .path()
         .join(format!(".recall-write-probe-{}", process::id()));
     fs::write(&leftover, b"stale").unwrap();
-    assert_eq!(
-        OpenTier::Immutable.stale_wal_note(&db).as_deref(),
-        Some(WRITABLE_DIR_NOTE)
-    );
+    assert!(!dir_is_unwritable(&db));
     assert_eq!(fs::read_to_string(leftover).unwrap(), "stale");
 }
 
