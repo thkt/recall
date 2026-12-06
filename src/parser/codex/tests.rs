@@ -29,7 +29,11 @@ fn slug_prefers_the_session_directory_then_the_rollout_date_and_keeps_the_filena
         ("rollout-2026-02-30T00-00-00-x.jsonl", "rollout-"),
         ("rollout-2026-+3-01T00-00-00-x.jsonl", "rollout-"),
         ("other-2026-01-18.jsonl", "other-20"),
-        ("sessions/2026/xx/99/session.jsonl", "2026-xx-99"),
+        ("sessions/2026/xx/99/session.jsonl", "session"),
+        (
+            "sessions/2026/02/30/rollout-2026-01-19T00-00-00-x.jsonl",
+            "2026-01-19",
+        ),
         (
             "alias-a1b2c3d4-a123-wxyz-zzzz-invalid_tail_here.jsonl",
             "a1b2c3d4",

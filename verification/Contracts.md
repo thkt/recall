@@ -34,7 +34,7 @@ stateDiagram-v2
 
 **Text boundaries.** Leading empty text blocks contribute nothing; subsequent blocks add a separator even when empty. Q&A bodies join nonempty answers, retain turn-wide row bounds and repeat the question if the answer fits or four bytes remain after the separator. Index fragments are at most 4,096 bytes. Splitting at consecutive newlines can discard a newline while the stored message retains it. Token windowing comes later, so a long document can have one vector per fragment throughout. [Lean byte bounds](ChunkBudget.lean) · [Boundary tests](../src/indexer/chunker/tests.rs) · [Independent verifier](../tests/verify-gemma-independent/main.rs)
 
-**Dates.** Conversion follows the proleptic Gregorian calendar. Record parsing accepts fixed-width signed fields, ignores byte 10, requires uppercase Z and truncates fractions to milliseconds. For example, `1970-01-01X00:00:00Z` maps to epoch zero. Codex filename dates use stricter digit checks. [Lean](Calendar.lean) · [Calendar tests](../src/date/tests.rs) · [Filename tests](../src/parser/codex/tests.rs)
+**Dates.** Conversion follows the proleptic Gregorian calendar. A record timestamp is `YYYY-MM-DDTHH:MM:SS`, an optional `.` with digits, and `Z`, in ASCII digits after trimming surrounding whitespace; fractions truncate to milliseconds. A Codex slug takes the first `sessions/YYYY/MM/DD` directory that is a valid date, else a valid date after `rollout-` in the filename. [Lean](Calendar.lean) · [Calendar tests](../src/date/tests.rs) · [Filename tests](../src/parser/codex/tests.rs)
 
 ```mermaid
 flowchart TD
