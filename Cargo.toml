@@ -28,7 +28,7 @@ llama-cpp-2 = { path = "vendor/llama-cpp-2", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled"] }
 sqlite-vec = "=0.1.9"
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.150"
+serde_json = "1.0.157"
 sha2 = { version = "0.11.1", default-features = false }
 tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"] }
 tracing = "0.1"
