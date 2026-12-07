@@ -142,3 +142,40 @@ fn frozen_full_index_search_contract_parity() {
     let result = serde_json::json!({"status":"complete","requests":286,"FTS_hybrid_rows_compared":count,"ranked_hits_compared":hits,"all_session_chunk_excerpt_equal":true,"queries_use_frozen_vectors":"native encoder parity tested separately"});
     report(&result, "RECALL_GEMMA_TEST_SEARCH_REPORT");
 }
+
+#[test]
+#[ignore = "compare verified baseline and patched builds with verification/check-backend"]
+fn backend_patch_fingerprint() {
+    use sha2::{Digest, Sha256};
+    let (gemma, _) = verified_model();
+    let mut fingerprint = Sha256::new();
+    let texts = ["", "A database rollback.", "検索🙂 e\u{301}\n"];
+    {
+        let guard = gemma.locked_model().unwrap();
+        let model = guard.borrow_owner();
+        for (token, piece) in model.tokens(true) {
+            fingerprint.update(token.0.to_le_bytes());
+            fingerprint.update(piece.len().to_le_bytes());
+            fingerprint.update(piece);
+        }
+        for text in texts {
+            let tokens = gemma.query_tokens(model, text).unwrap();
+            fingerprint.update(tokens.len().to_le_bytes());
+            for token in tokens {
+                fingerprint.update(token.0.to_le_bytes());
+            }
+        }
+    }
+    for text in texts {
+        let vector = gemma.embed_query(text).unwrap();
+        assert_eq!(vector.len(), EMBEDDING_DIMS);
+        for component in vector {
+            fingerprint.update(component.to_le_bytes());
+        }
+    }
+    fs::write(
+        env::var_os("RECALL_PATCH_FINGERPRINT").unwrap(),
+        fingerprint.finalize(),
+    )
+    .unwrap();
+}

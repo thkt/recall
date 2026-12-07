@@ -90,6 +90,29 @@ fn classify_preview_preserves_the_schema_and_mtime_before_explicit_apply() {
 }
 
 #[test]
+fn preview_flattens_and_limits_the_opener_to_eighty_unicode_characters() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recall.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.batch(SESSIONS_V0_14);
+    conn.batch("CREATE VIRTUAL TABLE messages USING fts5(session_id UNINDEXED, role, text, tokenize='trigram');
+        INSERT INTO sessions (session_id, source, file_path) VALUES ('two' || char(10) || 'lines', 'claude', '/missing');");
+    let suffix = "あ".repeat(78);
+    conn.run(
+        "INSERT INTO messages VALUES ('two' || char(10) || 'lines', 'user', ?1)",
+        [format!("  前\n{suffix}終")],
+    );
+    drop(conn);
+    let preview = run_classify(true, true, &path).unwrap();
+    assert_eq!(
+        preview.markdown,
+        format!(
+            "two\nlines [interactive] 前 {suffix}\ndry-run: 1 session(s) would be classified (0 automated, 1 interactive)"
+        )
+    );
+}
+
+#[test]
 fn preview_refuses_missing_or_unsupported_schema_without_changing_db_or_wal() {
     for (ddl, unsupported) in [
         ("", false),
