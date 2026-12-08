@@ -29,7 +29,10 @@ jobs:
       - run: make -f verification/Makefile lean
 
   test:
-    runs-on: macos-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, ARM64]
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/../target
     timeout-minutes: 15
     permissions:
       contents: read
@@ -41,7 +44,6 @@ jobs:
           submodules: recursive
 
       - name: Install Rust
-        id: toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -49,23 +51,6 @@ jobs:
 
       - name: Give the vendored sources a fixed modification time
         run: find vendor -exec touch -h -t 202001010000 {} +
-
-      - name: Hash the vendored sources
-        id: vendor
-        run: echo "hash=$(git ls-files -s vendor | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Cache the llama.cpp build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            target/debug/build/llama-cpp-sys-2
-            target/debug/build/llama-cpp-2
-          key: llama-test-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.cachekey }}-${{ steps.vendor.outputs.hash }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            llama-test-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.cachekey }}-${{ steps.vendor.outputs.hash }}-
 
       - name: Format check
         run: cargo fmt -- --check
@@ -101,7 +86,10 @@ jobs:
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   coverage:
-    runs-on: macos-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, ARM64]
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/../target
     timeout-minutes: 30
     permissions:
       contents: read
@@ -114,7 +102,6 @@ jobs:
           fetch-depth: 0
 
       - name: Install Rust
-        id: toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -123,23 +110,6 @@ jobs:
       - name: Give the vendored sources a fixed modification time
         run: find vendor -exec touch -h -t 202001010000 {} +
 
-      - name: Hash the vendored sources
-        id: vendor
-        run: echo "hash=$(git ls-files -s vendor | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Cache the llama.cpp build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            target/llvm-cov-target/debug/build/llama-cpp-sys-2
-            target/llvm-cov-target/debug/build/llama-cpp-2
-          key: llama-coverage-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.cachekey }}-${{ steps.vendor.outputs.hash }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            llama-coverage-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.cachekey }}-${{ steps.vendor.outputs.hash }}-
-
       - name: Install coverage tools
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
@@ -147,8 +117,8 @@ jobs:
 
       - name: Install the Python tools
         run: |
-          python3 -m venv /tmp/ci-venv
-          /tmp/ci-venv/bin/pip install --quiet diff-cover
+          python3 -m venv "$RUNNER_TEMP/ci-venv"
+          "$RUNNER_TEMP/ci-venv"/bin/pip install --quiet diff-cover
 
       - name: Measure standard tests
         run: |
@@ -176,7 +146,7 @@ jobs:
             fi
             if [ "$needed" = false ]; then
               cargo llvm-cov report --lcov --output-path lcov.info
-              /tmp/ci-venv/bin/diff-cover lcov.info \
+              "$RUNNER_TEMP/ci-venv"/bin/diff-cover lcov.info \
                 --compare-branch=origin/main --fail-under=95 || needed=true
             fi
           fi
@@ -229,7 +199,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          /tmp/ci-venv/bin/diff-cover lcov.info \
+          "$RUNNER_TEMP/ci-venv"/bin/diff-cover lcov.info \
             --compare-branch=origin/main \
             --fail-under=95
 
