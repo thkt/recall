@@ -29,7 +29,8 @@ jobs:
       - run: make -f verification/Makefile lean
 
   test:
-    runs-on: macos-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 15
     permissions:
       contents: read
@@ -101,7 +102,8 @@ jobs:
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   coverage:
-    runs-on: macos-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 30
     permissions:
       contents: read
@@ -147,8 +149,8 @@ jobs:
 
       - name: Install the Python tools
         run: |
-          python3 -m venv /tmp/ci-venv
-          /tmp/ci-venv/bin/pip install --quiet diff-cover
+          python3 -m venv "$RUNNER_TEMP/ci-venv"
+          "$RUNNER_TEMP/ci-venv"/bin/pip install --quiet diff-cover
 
       - name: Measure standard tests
         run: |
@@ -176,7 +178,7 @@ jobs:
             fi
             if [ "$needed" = false ]; then
               cargo llvm-cov report --lcov --output-path lcov.info
-              /tmp/ci-venv/bin/diff-cover lcov.info \
+              "$RUNNER_TEMP/ci-venv"/bin/diff-cover lcov.info \
                 --compare-branch=origin/main --fail-under=95 || needed=true
             fi
           fi
@@ -229,7 +231,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          /tmp/ci-venv/bin/diff-cover lcov.info \
+          "$RUNNER_TEMP/ci-venv"/bin/diff-cover lcov.info \
             --compare-branch=origin/main \
             --fail-under=95
 
