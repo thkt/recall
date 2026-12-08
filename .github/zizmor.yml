@@ -15,3 +15,9 @@ rules:
       # release.yml: "Create Release" step (softprops/action-gh-release).
       # Retained for the generate_release_notes feature; gh CLI lacks an equivalent.
       - release.yml:90
+  dangerous-triggers:
+    ignore:
+      # rerun-unacquired.yml: workflow_run is the only trigger that fires after a CI run
+      # has finished, which `gh run rerun` requires. The job checks out no code and
+      # passes only run and job IDs to the shell.
+      - rerun-unacquired.yml:4
