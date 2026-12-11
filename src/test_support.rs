@@ -165,6 +165,13 @@ impl<F: Fn(&str) -> Result<Vec<f32>, EmbedError> + Send + Sync> Embed for QueryE
     }
 }
 
+#[test]
+#[should_panic(expected = "this test embedder only supports queries")]
+fn query_embedder_rejects_document_batches() {
+    let embedder = QueryEmbedder(|_: &str| Ok(Vec::new()));
+    let _ = embedder.embed_documents_batch(&["document"]);
+}
+
 pub(crate) fn failing_model() -> Arc<dyn Embed> {
     Arc::new(embedder::MockEmbedder::failing_after(0))
 }
