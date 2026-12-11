@@ -44,10 +44,7 @@ fn save(conn: &mut Connection, ids: &[i64]) -> usize {
     .unwrap();
     identities.retain(|identity| ids.contains(&identity.id));
     let chunks = load_page(conn, &identities).unwrap();
-    let vectors: Vec<_> = chunks
-        .iter()
-        .map(|_| ChunkedEmbedding::try_new(vec![vec![0.0; EMBEDDING_DIMS]; 2]).unwrap())
-        .collect();
+    let vectors: Vec<_> = chunks.iter().map(|_| vec![0.0; EMBEDDING_DIMS]).collect();
     save_embeddings(conn, &chunks, &vectors).unwrap()
 }
 
@@ -60,39 +57,33 @@ fn remove(conn: &mut Connection, removal: ChunkRemoval) {
 fn stored(conn: &Connection) -> [Chunk; 2] {
     let mut owned_vectors = 0;
     let chunks = IDS.map(|id| {
-        let range: Option<(Option<i64>, Option<i64>)> = conn
+        let embedded: Option<i64> = conn
             .query_row(
-                "SELECT vec_rowid_lo, vec_rowid_hi FROM qa_chunks WHERE id = ?1",
+                "SELECT embedded FROM qa_chunks WHERE id = ?1",
                 [id],
-                |row| row.try_into(),
+                |row| row.get(0),
             )
             .optional()
             .unwrap();
-        let vectors: Vec<i64> = read_column(
-            conn,
-            "SELECT rowid FROM vec_chunks WHERE chunk_id = ?1 ORDER BY rowid",
-            [id],
-        )
-        .unwrap();
-        owned_vectors += vectors.len();
-        match range {
-            Some((Some(lo), Some(hi))) => {
-                assert_eq!(vectors, (lo..=hi).collect::<Vec<_>>(), "chunk {id}");
-                assert!(!vectors.is_empty(), "chunk {id}");
+        let vectors: i64 = conn.scalar("SELECT count(*) FROM vec_chunks WHERE rowid = ?1", [id]);
+        owned_vectors += vectors;
+        match embedded {
+            Some(1) => {
+                assert_eq!(vectors, 1, "chunk {id}");
                 Chunk::Embedded
             }
-            Some((None, None)) => {
-                assert!(vectors.is_empty(), "chunk {id}");
+            Some(0) => {
+                assert_eq!(vectors, 0, "chunk {id}");
                 Chunk::Pending
             }
             None => {
-                assert!(vectors.is_empty(), "chunk {id}");
+                assert_eq!(vectors, 0, "chunk {id}");
                 Chunk::Absent
             }
-            Some(partial) => panic!("chunk {id} records half a range: {partial:?}"),
+            Some(other) => panic!("chunk {id} records embedded = {other}"),
         }
     });
-    conn.assert_count("vec_chunks", owned_vectors as i64);
+    conn.assert_count("vec_chunks", owned_vectors);
     let pending: Vec<i64> = IDS
         .into_iter()
         .zip(chunks)
@@ -162,7 +153,7 @@ impl Model for EmbeddedChunks {
                 next[at] = Chunk::Pending;
             }
             Action::EmbedPending => {
-                let result = embed_pending(&mut conn, &MockEmbedder::with_vectors_per_text(2));
+                let result = embed_pending(&mut conn, &MockEmbedder::new());
                 assert_eq!(result.unwrap().embedded, ids_in(Chunk::Pending).len());
                 next = next.map(|chunk| match chunk {
                     Chunk::Pending => Chunk::Embedded,
@@ -171,7 +162,7 @@ impl Model for EmbeddedChunks {
             }
             Action::RollBackSave => {
                 conn.batch(
-                    "CREATE TEMP TRIGGER reject_save BEFORE UPDATE OF vec_rowid_lo ON qa_chunks
+                    "CREATE TEMP TRIGGER reject_save BEFORE UPDATE OF embedded ON qa_chunks
                      BEGIN SELECT RAISE(ABORT, 'rejected save'); END;",
                 );
                 assert!(embed_pending(&mut conn, &MockEmbedder::new()).is_err());
@@ -203,7 +194,7 @@ impl Model for EmbeddedChunks {
 }
 
 #[test]
-fn a_chunk_records_a_vector_range_exactly_while_it_owns_vectors() {
+fn a_chunk_is_marked_embedded_exactly_while_one_vector_has_its_id() {
     let checker = EmbeddedChunks
         .checker()
         .finish_when(stateright::HasDiscoveries::AnyFailures)

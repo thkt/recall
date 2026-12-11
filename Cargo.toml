@@ -19,7 +19,6 @@ test = true
 
 [dependencies]
 anyhow = "1.0.102"
-bytemuck = "1"
 clap = { version = "4.6.1", features = ["derive", "env"] }
 itertools = "0.14"
 percent-encoding = "2.3"
@@ -39,6 +38,7 @@ thiserror = "2"
 zstd = { version = "0.14.3", default-features = false }
 
 [dev-dependencies]
+bytemuck = "1"
 crossbeam-utils = "0.8"
 stateright = "=0.31.0"
 tempfile = "3"

@@ -31,7 +31,7 @@ fn checksum_format_and_the_persisted_identity_of_the_spec_fields_in_their_order_
     }
     assert_eq!(
         ModelSpec::default().identity(),
-        "9c0f62385acd2e15f312fb41a5619d8da289865e3cf47030f03158cc24ac1aa8"
+        "8b6fbf433947ac982b21fa551005208af240574ee48f26bf4f63ad1538180639"
     );
 }
 
@@ -41,7 +41,7 @@ fn process_model_selection_is_idempotent_and_cannot_change_mid_run() {
     select(None).unwrap();
     select(None).unwrap();
     let mut next = original.clone();
-    next.document_prefix.push_str("candidate ");
+    next.revision = "3".repeat(40);
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("candidate.json");
     fs::write(&path, serde_json::to_vec(&next).unwrap()).unwrap();
@@ -144,18 +144,12 @@ fn changing_an_encoder_field_preserves_the_previous_index_and_binds_a_new_one() 
     let (_dir, mut saved) = setup_test_db();
     bind_index(&mut saved, &old).unwrap();
     seed_healthy_index(&saved);
-    let saved_bytes = |c: &Connection| {
-        c.scalar::<Vec<u8>>(
-            "SELECT embedding FROM vec_chunks WHERE chunk_id=1 AND sub_idx=0",
-            [],
-        )
-    };
+    let saved_bytes =
+        |c: &Connection| c.scalar::<Vec<u8>>("SELECT embedding FROM vec_chunks WHERE rowid=1", []);
     let original = saved_bytes(&saved);
-    let changes: [fn(&mut ModelSpec); 5] = [
+    let changes: [fn(&mut ModelSpec); 3] = [
         |s| s.model_sha256 = "0".repeat(64),
         |s| s.tokenizer_sha256 = "1".repeat(64),
-        |s| s.query_prefix.push_str("new "),
-        |s| s.document_prefix.push_str("next "),
         |s| s.revision = "2".repeat(40),
     ];
     for change in changes {

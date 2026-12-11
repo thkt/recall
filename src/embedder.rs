@@ -1,12 +1,9 @@
 use std::collections::HashMap;
 
 use crate::batch::split_batch;
-use crate::db::{
-    RECORD_VECTOR_RANGE, chunk_pending, collect_present, delete_chunk_vectors, is_contiguous_range,
-    read_rows, read_scalar,
-};
-use crate::embedding::{ChunkedEmbedding, Embed};
-use anyhow::{Result, ensure};
+use crate::db::{DELETE_CHUNK_VECTOR, chunk_pending, collect_present, read_rows, read_scalar};
+use crate::embedding::Embed;
+use anyhow::Result;
 use itertools::Itertools;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
@@ -129,19 +126,18 @@ impl BatchEmbedder<'_> {
 fn save_embeddings<'a>(
     conn: &mut Connection,
     batch: &[PendingChunk],
-    embeddings: impl IntoIterator<Item = &'a ChunkedEmbedding>,
+    embeddings: impl IntoIterator<Item = &'a Vec<f32>>,
 ) -> Result<usize> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let current: Vec<_> = {
         let mut check = tx.prepare_cached(
-            "SELECT vec_rowid_lo, vec_rowid_hi FROM qa_chunks \
-                 WHERE id = ?1 AND content = ?2 AND generation = ?3",
+            "SELECT 1 FROM qa_chunks WHERE id = ?1 AND content = ?2 AND generation = ?3",
         )?;
         collect_present(embeddings.into_iter().zip(batch).map(|(embedding, chunk)| {
             let id = chunk.identity.id;
             check
-                .query_row((id, &chunk.content, chunk.identity.generation), |row| {
-                    Ok((embedding, id, row.try_into()?))
+                .query_row((id, &chunk.content, chunk.identity.generation), |_| {
+                    Ok((embedding, id))
                 })
                 .optional()
         }))?
@@ -149,32 +145,18 @@ fn save_embeddings<'a>(
     if current.is_empty() {
         return Ok(0);
     }
-    for (_, id, recorded) in &current {
-        if let (Some(lo), Some(hi)) = *recorded {
-            delete_chunk_vectors(&tx, *id, lo, hi)?;
+    {
+        let mut delete = tx.prepare_cached(DELETE_CHUNK_VECTOR)?;
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO vec_chunks (rowid, embedding) VALUES (?1, vec_int8(?2))",
+        )?;
+        let mut mark = tx.prepare_cached("UPDATE qa_chunks SET embedded = 1 WHERE id = ?1")?;
+        for (vector, id) in &current {
+            delete.execute([id])?;
+            insert.execute((id, quantize_int8(vector.iter().copied())))?;
+            mark.execute([id])?;
         }
     }
-    let mut insert = tx.prepare_cached(
-        "INSERT INTO vec_chunks (embedding, chunk_id, sub_idx) VALUES (vec_int8(?1), ?2, ?3)",
-    )?;
-    let mut record = tx.prepare_cached(RECORD_VECTOR_RANGE)?;
-    for (chunked, id, _) in &current {
-        let (mut lo, mut hi) = (0, 0);
-        for (sub_idx, vector) in chunked.chunks().iter().enumerate() {
-            insert.execute((quantize_int8(vector.iter().copied()), id, sub_idx as i64))?;
-            hi = tx.last_insert_rowid();
-            if sub_idx == 0 {
-                lo = hi;
-            }
-            ensure!(
-                is_contiguous_range(lo, hi, sub_idx + 1),
-                "embedding {sub_idx} of chunk {id} received rowid {hi}, which does not follow the first rowid {lo}"
-            );
-        }
-        record.execute(rusqlite::params![lo, hi, id])?;
-    }
-    drop(insert);
-    drop(record);
     tx.commit()?;
     Ok(current.len())
 }

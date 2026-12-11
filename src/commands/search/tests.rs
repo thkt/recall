@@ -16,7 +16,7 @@ use crate::db;
 use crate::output::render_text_notes;
 use crate::test_support::{
     QueryEmbedder, bare_empty_db, claude, command_index, expected_s1, failing_model, mock_loader,
-    search_command, seed_healthy_index, seed_unrecorded_vector,
+    search_command, seed_healthy_index, seed_text_vector,
 };
 
 use super::*;
@@ -244,7 +244,7 @@ fn text_search_starts_before_model_loading_finishes_and_shows_vector_only_matche
             [id],
         );
         conn.run("INSERT INTO qa_chunks (id, session_id, content, timestamp) VALUES (7, ?1, 'authentication', 1709251200000)", [id]);
-        seed_unrecorded_vector(conn, 7, Some(0), "authentication");
+        seed_text_vector(conn, 7, "authentication");
     });
     let (data, markdown) = claude::search_results(
         "proj",

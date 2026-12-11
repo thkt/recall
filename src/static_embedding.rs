@@ -1,4 +1,4 @@
-use crate::embedding::{ChunkedEmbedding, EMBEDDING_DIMS, Embed, EmbedError};
+use crate::embedding::{EMBEDDING_DIMS, Embed, EmbedError};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -27,8 +27,6 @@ pub struct StaticEmbedding {
     halves: Vec<f32>,
     unknown: u32,
     tokenizer: Tokenizer,
-    query_prefix: String,
-    document_prefix: String,
 }
 
 fn f16_to_f32(bits: u16) -> f32 {
@@ -87,12 +85,7 @@ fn read_rows(path: &Path) -> Result<(Vec<u16>, usize)> {
 }
 
 impl StaticEmbedding {
-    pub fn load(
-        weights: &Path,
-        tokenizer: &Path,
-        query_prefix: &str,
-        document_prefix: &str,
-    ) -> Result<Self> {
+    pub fn load(weights: &Path, tokenizer: &Path) -> Result<Self> {
         let (rows, vocab) = read_rows(weights)?;
         let mut tokenizer = Tokenizer::from_file(tokenizer).map_err(anyhow::Error::from_boxed)?;
         tokenizer.with_padding(None);
@@ -109,15 +102,13 @@ impl StaticEmbedding {
             halves: (0..=u16::MAX).map(f16_to_f32).collect(),
             unknown,
             tokenizer,
-            query_prefix: query_prefix.to_owned(),
-            document_prefix: document_prefix.to_owned(),
         })
     }
 
-    fn token_ids(&self, prefix: &str, text: &str) -> Result<Vec<u32>> {
+    fn token_ids(&self, text: &str) -> Result<Vec<u32>> {
         let encoding = self
             .tokenizer
-            .encode(format!("{prefix}{text}"), false)
+            .encode(text, false)
             .map_err(anyhow::Error::from_boxed)?;
         Ok(encoding.get_ids().to_vec())
     }
@@ -138,7 +129,7 @@ impl StaticEmbedding {
     }
 
     fn embed_one_document(&self, text: &str) -> Result<Vec<f32>> {
-        let ids = self.token_ids(&self.document_prefix, text)?;
+        let ids = self.token_ids(text)?;
         if ids.is_empty() {
             return self.pool(&[self.unknown]);
         }
@@ -148,14 +139,14 @@ impl StaticEmbedding {
 
 impl Embed for StaticEmbedding {
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
-        let ids = self.token_ids(&self.query_prefix, text)?;
+        let ids = self.token_ids(text)?;
         if ids.is_empty() {
             return Err(EmbedError::NoTokens);
         }
         Ok(self.pool(&ids)?)
     }
 
-    fn embed_documents_batch(&self, texts: &[&str]) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
+    fn embed_documents_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
         let threads = thread::available_parallelism().map_or(1, NonZeroUsize::get);
         let per_thread = texts.len().div_ceil(threads).max(1);
         let parts = thread::scope(|scope| {
@@ -178,11 +169,7 @@ impl Embed for StaticEmbedding {
                 })
                 .collect::<Result<Vec<_>>>()
         })?;
-        parts
-            .into_iter()
-            .flatten()
-            .map(|vector| ChunkedEmbedding::try_new(vec![vector]))
-            .collect()
+        Ok(parts.into_iter().flatten().collect())
     }
 }
 

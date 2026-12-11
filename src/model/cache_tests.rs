@@ -147,7 +147,6 @@ fn cache_key_ignores_encoder_identity_but_separates_different_artifacts() {
     );
     let mut other = original.clone();
     other.implementation = "other-implementation".into();
-    other.query_prefix.push_str("different prefix");
     other.revision = "0".repeat(40);
     other.model_url.push_str("?mirror");
     assert_ne!(original.identity(), other.identity());

@@ -14,6 +14,7 @@ pub enum SchemaState {
 pub(crate) enum Refusal {
     Incomplete,
     Unsupported,
+    VectorLayout,
 }
 
 impl Refusal {
@@ -26,6 +27,10 @@ impl Refusal {
             Self::Unsupported => (
                 "this index's schema predates recall 0.14.0 and cannot be opened",
                 "build a new index with `recall index` at another `--db-path`, or upgrade this one by running `recall classify` from recall 0.16.1 on it",
+            ),
+            Self::VectorLayout => (
+                "this index stores its embeddings in an earlier layout",
+                "unset `RECALL_DB` and drop `--db-path` to build a new index with `recall index`, or use this index with the recall version that built it",
             ),
         }
     }
@@ -43,9 +48,15 @@ pub fn schema_state(conn: &Connection) -> Result<SchemaState> {
         ("sessions", SESSION_MARKERS),
         ("messages", &[FTS_TOKENIZER]),
         ("qa_chunks", &["src_rowid_lo", "generation"]),
-        ("vec_chunks", &["sub_idx"]),
+        ("vec_chunks", &[]),
     ] {
         match table_def(conn, name)? {
+            Some(sql)
+                if name == "qa_chunks"
+                    && (sql.contains("vec_rowid_lo") || !sql.contains("embedded")) =>
+            {
+                state = SchemaState::Refused(Refusal::VectorLayout);
+            }
             Some(sql)
                 if required.iter().any(|marker| !sql.contains(marker))
                     || (name == "qa_chunks" && sql.contains("chunk_hash")) =>
@@ -68,7 +79,9 @@ pub fn schema_state(conn: &Connection) -> Result<SchemaState> {
 }
 
 pub(crate) fn require_supported_schema(conn: &Connection) -> Result<()> {
-    if let SchemaState::Refused(reason @ Refusal::Unsupported) = schema_state(conn)? {
+    if let SchemaState::Refused(reason @ (Refusal::Unsupported | Refusal::VectorLayout)) =
+        schema_state(conn)?
+    {
         return Err(reason.error().into());
     }
     Ok(())

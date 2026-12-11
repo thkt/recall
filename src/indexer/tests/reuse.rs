@@ -107,9 +107,8 @@ fn edits_reuse_matching_vectors_only_under_current_rules_and_recompute_message_r
             let (log, mut conn) = embedded_reuse_conversation();
             if discard_first_vector {
                 conn.batch(
-                    "DELETE FROM vec_chunks WHERE chunk_id = (SELECT min(id) FROM qa_chunks);
-                    UPDATE qa_chunks SET vec_rowid_lo = NULL, vec_rowid_hi = NULL
-                    WHERE id = (SELECT min(id) FROM qa_chunks);",
+                    "DELETE FROM vec_chunks WHERE rowid = (SELECT min(id) FROM qa_chunks);
+                    UPDATE qa_chunks SET embedded = 0 WHERE id = (SELECT min(id) FROM qa_chunks);",
                 );
             }
             let before = conn.strings(VECTOR_IDENTITIES);

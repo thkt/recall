@@ -838,6 +838,8 @@ fn with_stale_snapshot(dir: &Path, check: impl FnOnce()) {
 
 const UNSUPPORTED_INDEX: &str = "this index's schema predates recall 0.14.0 and cannot be opened; build a new index with `recall index` at another `--db-path`, or upgrade this one by running `recall classify` from recall 0.16.1 on it";
 
+const VECTOR_RANGES_INDEX: &str = "this index stores its embeddings in an earlier layout; unset `RECALL_DB` and drop `--db-path` to build a new index with `recall index`, or use this index with the recall version that built it";
+
 #[test]
 fn schema_refusals_preserve_the_index_and_report_the_checkpoint_read_by_each_command() {
     const INCOMPLETE: &str = "this index was not fully created; run `recall index` to finish it";
@@ -848,9 +850,12 @@ fn schema_refusals_preserve_the_index_and_report_the_checkpoint_read_by_each_com
             "CREATE TABLE sessions (session_id TEXT PRIMARY KEY)",
         ),
         (
-            UNSUPPORTED_INDEX,
-            "CREATE TABLE vec_chunks (chunk_id INTEGER, embedding BLOB);
-         INSERT INTO vec_chunks VALUES (7, x'00');",
+            VECTOR_RANGES_INDEX,
+            "ALTER TABLE qa_chunks ADD COLUMN vec_rowid_lo INTEGER",
+        ),
+        (
+            VECTOR_RANGES_INDEX,
+            "DROP INDEX idx_qa_chunks_pending; ALTER TABLE qa_chunks DROP COLUMN embedded",
         ),
         (
             UNSUPPORTED_INDEX,
@@ -869,7 +874,7 @@ fn schema_refusals_preserve_the_index_and_report_the_checkpoint_read_by_each_com
     ] {
         let dir = TempDir::new().unwrap();
         let path = dir.path();
-        if reason == INCOMPLETE {
+        if reason != UNSUPPORTED_INDEX {
             index_claude_sessions(path, S1);
         }
         fixture_sql(path, schema);
@@ -890,10 +895,10 @@ fn schema_refusals_preserve_the_index_and_report_the_checkpoint_read_by_each_com
             }
         };
         check_reads("");
-        if reason == UNSUPPORTED_INDEX {
+        if reason != INCOMPLETE {
             let before = index_snapshot(path);
-            let refusal = format!("error: {UNSUPPORTED_INDEX}\n");
-            let (detail, remedy) = UNSUPPORTED_INDEX.split_once("; ").unwrap();
+            let refusal = format!("error: {reason}\n");
+            let (detail, remedy) = reason.split_once("; ").unwrap();
             let (stdout, _) = output_at(recall(path).arg("doctor"), 0);
             assert!(
                 stdout.contains(&format!("  schema [FAIL] {detail} -> {remedy}\n")),

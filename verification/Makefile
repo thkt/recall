@@ -9,7 +9,6 @@ lean:
 kani:
 	kani --target-dir target/kani-days verification/day_cutoff.rs
 	kani --target-dir target/kani-batch verification/batch.rs
-	kani --target-dir target/kani-vector-range verification/vector_range.rs
 
 VERUS ?= verus
 verus:
