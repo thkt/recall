@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::embedding::Embed;
+use crate::embedding::{Embed, EmbedError};
 use crate::fts_query::keyword_query;
 use anyhow::{Context, Result};
 use clap::builder::TypedValueParser as _;
@@ -319,8 +319,12 @@ fn query_vectors(
         .context("Failed to probe vec_chunks for embeddings")
         .and_then(|present| present.then(|| vector_storage(conn)).transpose())
         .inspect_err(|e| warn!(error = %e, "vec_chunks probe failed, using text search only"))?;
-    storage.map(|storage| -> Result<_> {
-        let embedding = model::timed("query embedding", || embedder.embed_query(text))?;
+    storage.and_then(|storage| -> Option<Result<_>> {
+        let embedding = match model::timed("query embedding", || embedder.embed_query(text)) {
+            Ok(embedding) => embedding,
+            Err(EmbedError::NoTokens) => return None,
+            Err(error) => return Some(Err(error.into())),
+        };
         let (embedding_bytes, query_vector) = storage.bind_vector(&embedding);
 
         let sql = format!(
@@ -344,10 +348,10 @@ fn query_vectors(
         );
         sql.push_str(") WHERE n = 1 ORDER BY d, session_id");
 
-        read_rows(conn, &sql, rusqlite::params_from_iter(params), |row| {
+        Some(read_rows(conn, &sql, rusqlite::params_from_iter(params), |row| {
             row.try_into()
         })
-        .map_err(Into::into)
+        .map_err(Into::into))
     }).transpose()
         .inspect_err(|e| warn!(error = %e, "vector search failed, using text search only"))
 }

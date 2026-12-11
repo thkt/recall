@@ -12,11 +12,11 @@ mod fts_query;
 mod index_observer;
 mod indexer;
 mod model;
-mod native;
 mod output;
 mod parser;
 mod runtime;
 mod search;
+mod static_embedding;
 #[cfg(test)]
 mod test_support;
 
@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::commands::report_model_load;
-use crate::model::{ModelHost, download_and_verify_model, handle_probe_if_needed};
+use crate::model::{ModelHost, download_and_verify_model};
 use crate::runtime::init_subscriber;
 use anyhow::Result;
 use clap::error::ErrorKind as ClapErrorKind;
@@ -54,7 +54,7 @@ struct Cli {
     #[arg(long, env = "RECALL_DB", global = true)]
     db_path: Option<PathBuf>,
 
-    /// Pinned Gemma model manifest. Select an older saved manifest to roll back.
+    /// Pinned embedding model manifest; it must match what this binary can encode.
     #[arg(long, env = "RECALL_MODEL_MANIFEST", global = true)]
     model_manifest: Option<PathBuf>,
 
@@ -220,8 +220,6 @@ fn dispatch(
 }
 
 fn main() -> ExitCode {
-    handle_probe_if_needed();
-
     let cli = match parse_cli(env::args_os().collect()) {
         Ok(cli) => cli,
         Err(code) => return code,

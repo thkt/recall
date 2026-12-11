@@ -93,7 +93,7 @@ fn parse_errors_and_help_keep_their_streams_even_in_json_mode() {
     let dir = TempDir::new().unwrap();
     use itertools::Itertools;
     use sha2::{Digest, Sha256};
-    const HELP_SHA256: &str = "c2bee2431eba87550fbb470fcd9c3904e3fac27dc7bef2f5c102fcb6f94fddf2";
+    const HELP_SHA256: &str = "89b17d5b7455eaee799d0b957f08f3e390560e77a539a83d5e444bc8f8cd1682";
     let db = dir.path().join("recall.db");
     for (flags, usage) in [(&[][..], "[OPTIONS] [COMMAND]"), (&["--json"], "--json")] {
         let unknown = format!(
@@ -544,10 +544,10 @@ fn index_reports_empty_new_unchanged_and_rebuilt_sessions_without_a_model() {
 
 fn setup_cached_default_model(root: &Path) -> PathBuf {
     let mut spec = cli::manifest(&mut recall(root));
-    fs::write(root.join("model.gguf"), b"fixture GGUF").unwrap();
+    fs::write(root.join("model.safetensors"), b"fixture weights").unwrap();
     fs::write(root.join("tokenizer.json"), b"{}").unwrap();
     spec["model_sha256"] =
-        "b28d94311aea5e81429ea07fc7a4af5c118665010865bf8bd9114d17a23f0820".into();
+        "b1f2d7508debd778f79180c77933f21cd9017f8be97d08e54c4554e71852bd2e".into();
     spec["tokenizer_sha256"] =
         "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a".into();
     let path = root.join("manifest.json");

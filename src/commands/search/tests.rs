@@ -1,3 +1,4 @@
+use crate::embedding::EmbedError;
 use crate::model::DegradedReason;
 use crate::test_support::TestSql as _;
 use crate::test_support::counts::{
@@ -6,7 +7,7 @@ use crate::test_support::counts::{
 use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
@@ -14,8 +15,8 @@ use crate::commands::open_or_create_db;
 use crate::db;
 use crate::output::render_text_notes;
 use crate::test_support::{
-    bare_empty_db, claude, command_index, expected_s1, failing_model, mock_loader, search_command,
-    seed_healthy_index, seed_unrecorded_vector,
+    QueryEmbedder, bare_empty_db, claude, command_index, expected_s1, failing_model, mock_loader,
+    search_command, seed_healthy_index, seed_unrecorded_vector,
 };
 
 use super::*;
@@ -291,4 +292,23 @@ fn search_whose_model_load_panics_passes_the_original_panic_message_to_the_calle
     let _ = run_search_with(search_command("authentication"), &Some(db_path), || {
         panic!("model load panicked while the text search ran")
     });
+}
+
+#[test]
+fn a_query_without_tokens_searches_text_only_without_degrading_or_a_note() {
+    let (_dir, path) = command_index(|conn| {
+        seed_healthy_index(conn);
+        conn.seed_message("s1", "user", "healthy chunk");
+    });
+    let path = Some(path);
+    let search = |load: fn() -> EmbedderLoad| {
+        run_search_with(search_command("healthy"), &path, load).unwrap()
+    };
+    let text_only = search(|| Err(DegradedReason::NotInstalled));
+    let out = search(|| Ok(Arc::new(QueryEmbedder(|_: &str| Err(EmbedError::NoTokens)))));
+    assert!(!out.degraded);
+    assert!(out.notes.is_empty(), "{:?}", out.notes);
+    assert_eq!(out.data, text_only.data);
+    assert_eq!(out.data["results"].as_array().unwrap().len(), 1);
+    assert!(!search(runtime_failing_loader).notes.is_empty());
 }

@@ -14,8 +14,7 @@ fn cli(root: &Path) -> Command {
 }
 fn public_model_cli(root: &Path) -> Command {
     let mut command = cli(root);
-    let artifacts =
-        env::var_os("RECALL_GEMMA_TEST_ARTIFACT_DIR").expect("explicit public model directory");
+    let artifacts = env::var_os("RECALL_TEST_MODEL_DIR").expect("explicit public model directory");
     command.env("RECALL_MODEL_DIR", artifacts);
     command
 }
@@ -52,13 +51,9 @@ fn manifest_validation_and_cache_failures_are_explicit() {
         ("dimensions", json!(1024)),
         ("revision", json!("main")),
         ("tokenizer_revision", json!("main")),
-        ("max_tokens", json!(0)),
-        ("overlap_tokens", json!(0)),
         ("model_id", json!("")),
         ("pooling", json!("max")),
         ("implementation", json!("other")),
-        ("bindings_revision", json!("0".repeat(40))),
-        ("backend_revision", json!("0".repeat(40))),
         ("model_url", json!("http://example.invalid/model")),
         ("tokenizer_url", json!("http://example.invalid/tokenizer")),
         ("unknown_option", json!(true)),
@@ -85,17 +80,17 @@ fn manifest_validation_and_cache_failures_are_explicit() {
     fixture(root);
     assert_eq!(outcome(cli(root).arg("index")).0, Some(0));
     fs::create_dir(root.join("model")).unwrap();
-    fs::write(root.join("model/model.gguf"), b"not weights").unwrap();
+    fs::write(root.join("model/model.safetensors"), b"not weights").unwrap();
     fs::write(root.join("model/tokenizer.json"), b"not a tokenizer").unwrap();
     let out = cli::json_output(cli(root).args(["search", "quokka"])).0;
     assert_eq!(out["degraded"], true);
     assert!(out["data"]["results"].as_array().unwrap().len() == 1);
     let mut spec = original;
-    spec["model_url"] = json!("https://127.0.0.1:9/model.gguf");
+    spec["model_url"] = json!("https://127.0.0.1:9/model.safetensors");
     fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
     assert_eq!(with_manifest(&["model", "download"]).0, Some(75));
     assert_eq!(
-        fs::read(root.join("model/model.gguf")).unwrap(),
+        fs::read(root.join("model/model.safetensors")).unwrap(),
         b"not weights"
     );
 }
@@ -107,35 +102,14 @@ fn public_model_cli_contract() {
     let root = dir.path();
     fixture(root);
     let (status, _, stderr) = outcome(public_model_cli(root).args(["model", "download"]));
-    let probe = match status {
-        Some(0) => "success",
-        Some(70) if stderr.contains("backend unavailable") => "backend unavailable",
-        Some(75) if stderr.contains("isolated model probe timed out") => "timeout",
-        status => panic!("unexpected public-model download/probe result {status:?}: {stderr}"),
-    };
-    let check_state = |output: &Value| {
-        if output["degraded"]
-            .as_bool()
-            .expect("boolean degraded status")
-        {
-            assert!(
-                output["notes"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|n| n.as_str().unwrap().contains("embedding model unavailable")),
-                "missing model-unavailable note: {output}"
-            );
-        }
-    };
+    assert_eq!(status, Some(0), "{stderr}");
     let indexed = public_json(root, &["index"]);
-    check_state(&indexed);
-    assert_eq!(
-        indexed["data"]["embedded"].as_u64().unwrap() > 0,
-        indexed["degraded"] == false
-    );
+    assert_eq!(indexed["degraded"], false, "{indexed}");
+    assert!(indexed["data"]["embedded"].as_u64().unwrap() > 0);
+    let status = public_json(root, &["status"]);
+    assert_eq!(status["data"]["embedded"], status["data"]["qa_chunks"]);
     let first = public_json(root, &["search", "quokka"]);
-    check_state(&first);
+    assert_eq!(first["degraded"], false, "{first}");
     assert_eq!(first["data"]["results"].as_array().unwrap().len(), 1);
     let spec = cli::manifest(&mut cli(root));
     let path = root.join("archived.json");
@@ -147,18 +121,8 @@ fn public_model_cli_contract() {
             .args(["search", "quokka"]),
     )
     .0;
-    check_state(&again);
+    assert_eq!(again["degraded"], false, "{again}");
     assert_eq!(first["data"], again["data"]);
-    let (status, _, _) = outcome(
-        public_model_cli(root)
-            .env("__RECALL_GEMMA_PROBE", "1")
-            .env("__RECALL_GEMMA_SPEC", "{}"),
-    );
-    assert_eq!(status, Some(1));
-    println!(
-        "public model CLI: download probe={probe}; index degraded={}; search degraded={}; isolated index and archived manifest verified",
-        indexed["degraded"], first["degraded"]
-    );
 }
 
 #[test]
@@ -200,8 +164,8 @@ fn public_model_cli_contract_no_shared_word_ranks_target_first_if_index_is_healt
 }
 
 #[test]
-#[ignore = "requires explicitly staged public artifacts and a GPU"]
-fn resident_model_indexes_an_append_before_semantic_search() {
+#[ignore = "requires explicitly staged pinned public artifacts; runs under CI coverage"]
+fn public_model_cli_contract_resident_model_indexes_an_append_before_semantic_search() {
     use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
 

@@ -18,8 +18,6 @@ pub fn isolated_cli(dir: &Path, db: &str, model: &str) -> Command {
         .env("XDG_DATA_HOME", dir.join("data"))
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .env("HF_HOME", dir.join("hf"))
-        .env_remove("__RECALL_GEMMA_PROBE")
-        .env_remove("__RECALL_GEMMA_SPEC")
         .env_remove("CLAUDE_CODE_SESSION_ID")
         // why-not: CLICOLOR_FORCE, because clap then colours its errors and help even into a pipe
         .env_remove("CLICOLOR_FORCE")

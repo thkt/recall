@@ -76,7 +76,7 @@ fn open_failure_checks(e: impl Display) -> Vec<DoctorCheck> {
 }
 
 fn check_model(host: &model::ModelHost<'_>) -> CheckStatus {
-    let failure = match report_model_load(host.load_probing(), info) {
+    let failure = match report_model_load(host.load_rehashing(), info) {
         Err(reason @ DegradedReason::NotInstalled) => {
             return CheckStatus::Info(format!("{reason}; search runs FTS-only"));
         }

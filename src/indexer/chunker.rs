@@ -46,7 +46,10 @@ pub(super) fn visit_chunks(
 ) -> anyhow::Result<usize> {
     let mut count = 0;
     visit_qa_bodies(messages, |body, lo, hi| {
-        for fragment in ChunkFormat::Fragmented.pieces(body, FRAGMENT_BYTES) {
+        for fragment in ChunkFormat::Fragmented
+            .pieces(body, FRAGMENT_BYTES)
+            .filter(|fragment| !fragment.trim().is_empty())
+        {
             emit(fragment, lo, hi)?;
             count += 1;
         }

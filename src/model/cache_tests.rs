@@ -57,12 +57,12 @@ fn cache_child() {
     let home = PathBuf::from(env::var_os("__MODEL_CACHE_TEST_ROOT").unwrap());
     let spec = spec();
     let cache = cache_dir(&spec);
-    let model_file = cache.join("model.gguf");
+    let model_file = cache.join("model.safetensors");
     let cached = || cached_artifacts(&spec, &cache);
     let assert_bad_weights = || {
         assert_eq!(
             cached().unwrap_err().to_string(),
-            "model.gguf checksum mismatch"
+            "model.safetensors checksum mismatch"
         )
     };
     match mode.as_str() {
@@ -94,7 +94,7 @@ fn cache_child() {
         }
         "reuse" => {
             assert!(cached().unwrap());
-            let weights = home.join(LEGACY).join("model.gguf");
+            let weights = home.join(LEGACY).join("model.safetensors");
             assert_eq!(fs::read(&weights).unwrap(), WEIGHTS);
             same_file(&model_file, &weights);
             fs::rename(&model_file, cache.join("saved-model")).unwrap();
@@ -105,12 +105,12 @@ fn cache_child() {
                 ..spec.clone()
             };
             let next_cache = cache_dir(&next);
-            let staging = next_cache.join(format!(".model.gguf.{}.reuse", process::id()));
+            let staging = next_cache.join(format!(".model.safetensors.{}.reuse", process::id()));
             seed(&staging, b"someone else");
             super::super::tests::assert_staging_collision(
                 download_artifacts(&next, &next_cache),
                 &staging,
-                &next_cache.join("model.gguf"),
+                &next_cache.join("model.safetensors"),
             );
 
             for (spec, root, tokenizer_dir) in [(&spec, cache, "old"), (&next, next_cache, "new")] {
@@ -121,7 +121,7 @@ fn cache_child() {
                     "xdg/embedding-models/{tokenizer_dir}/tokenizer.json"
                 ));
                 assert_eq!(hash_file(&source).unwrap(), spec.tokenizer_sha256);
-                same_file(&root.join("model.gguf"), &weights);
+                same_file(&root.join("model.safetensors"), &weights);
                 same_file(&root.join("tokenizer.json"), &source);
             }
         }
@@ -148,7 +148,7 @@ fn cache_key_ignores_encoder_identity_but_separates_different_artifacts() {
     let mut other = original.clone();
     other.implementation = "other-implementation".into();
     other.query_prefix.push_str("different prefix");
-    other.backend_revision = "0".repeat(40);
+    other.revision = "0".repeat(40);
     other.model_url.push_str("?mirror");
     assert_ne!(original.identity(), other.identity());
     assert_eq!(artifact_identity(&original), artifact_identity(&other));
@@ -201,11 +201,11 @@ fn legacy_recall_cache_is_verified_and_reused_offline_without_copying() {
     let tokenizer = root.join("xdg/embedding-models/old");
     let corrupt = root.join(".cache/recall/models/corrupt");
     seed(
-        root.join("new-hf/embedding-models/valid/model.gguf"),
+        root.join("new-hf/embedding-models/valid/model.safetensors"),
         WEIGHTS,
     );
-    seed(root.join(LEGACY).join("model.gguf"), WEIGHTS);
-    seed(corrupt.join("model.gguf"), b"invalid legacy model");
+    seed(root.join(LEGACY).join("model.safetensors"), WEIGHTS);
+    seed(corrupt.join("model.safetensors"), b"invalid legacy model");
     seed(corrupt.join("tokenizer.json"), b"invalid legacy tokenizer");
     seed(tokenizer.join("tokenizer.json"), TOKENIZER);
     seed(
@@ -224,7 +224,7 @@ fn legacy_recall_cache_is_verified_and_reused_offline_without_copying() {
             .env("XDG_CACHE_HOME", root.join("xdg")));
     }
     assert_eq!(
-        fs::read(corrupt.join("model.gguf")).unwrap(),
+        fs::read(corrupt.join("model.safetensors")).unwrap(),
         b"invalid legacy model"
     );
 }
@@ -272,7 +272,7 @@ fn concurrent_downloads_share_a_lock_and_retry_only_the_damaged_artifact() {
     let root = dir.path();
     let explicit = root.join("explicit-recall");
     let legacy = root.join(LEGACY);
-    seed(legacy.join("model.gguf"), WEIGHTS);
+    seed(legacy.join("model.safetensors"), WEIGHTS);
     seed(legacy.join("tokenizer.json"), TOKENIZER);
     let command = |mode| {
         let mut command = child(root, mode);
@@ -284,7 +284,10 @@ fn concurrent_downloads_share_a_lock_and_retry_only_the_damaged_artifact() {
     };
     let partial = root.join("partial");
     run(command("checksum-error").env("RECALL_MODEL_DIR", &partial));
-    assert_eq!(fs::read(partial.join("model.gguf")).unwrap(), WEIGHTS);
+    assert_eq!(
+        fs::read(partial.join("model.safetensors")).unwrap(),
+        WEIGHTS
+    );
     assert!(!partial.join("tokenizer.json").exists());
     run(&mut command("override"));
     fs::remove_file(explicit.join("tokenizer.json")).unwrap();
@@ -309,7 +312,7 @@ fn concurrent_downloads_share_a_lock_and_retry_only_the_damaged_artifact() {
     for mut child in children {
         assert!(child.wait().unwrap().success());
     }
-    let weights = explicit.join("model.gguf");
+    let weights = explicit.join("model.safetensors");
     let tokenizer = explicit.join("tokenizer.json");
     fs::write(&tokenizer, b"needs repair").unwrap();
     run(&mut command("checksum-error"));
@@ -331,7 +334,7 @@ fn concurrent_downloads_share_a_lock_and_retry_only_the_damaged_artifact() {
 
 #[test]
 #[ignore = "CI staging step; downloads the pinned public pair into an explicit directory"]
-fn stage_public_gemma_artifacts() {
+fn stage_public_model_artifacts() {
     let spec = ModelSpec::default();
     for (_, url, _) in artifacts(&spec) {
         assert!(

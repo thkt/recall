@@ -61,11 +61,7 @@ fn opening_an_index_for_another_model_for_writing_fails_before_changing_its_sche
 
 #[test]
 fn model_load_reports_reason_aware_notes_once() {
-    for reason in [
-        DegradedReason::NotInstalled,
-        DegradedReason::ProbeFailed,
-        DegradedReason::BackendUnavailable,
-    ] {
+    for reason in [DegradedReason::NotInstalled, DegradedReason::ProbeFailed] {
         let expected = if reason == DegradedReason::NotInstalled {
             MISSING_MODEL_NOTE
         } else {
@@ -135,5 +131,40 @@ fn read_commands_use_a_v0_14_index_without_migrating_it() {
         conn.assert_count("vec_chunks", 1);
         let saved: Vec<u8> = conn.scalar("SELECT embedding FROM vec_chunks", []);
         assert_eq!(saved, bytemuck::cast_slice::<_, u8>(&vector));
+    }
+}
+
+#[test]
+fn an_index_whose_vectors_are_not_512_wide_is_never_bound_or_written_even_without_an_identity() {
+    for (table, accepted) in [
+        ("INT8[512]", true),
+        ("INT8[768]", false),
+        ("FLOAT[768]", false),
+        ("FLOAT[5120]", false),
+    ] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("recall.db");
+        db::open_db(&path).unwrap().batch(&format!(
+            "DROP TABLE vec_chunks; CREATE VIRTUAL TABLE vec_chunks USING vec0(embedding {table}, +chunk_id INTEGER, +sub_idx INTEGER);"
+        ));
+        let original = fs::read(&path).unwrap();
+        let opened = open_or_create_db(&path);
+        assert_eq!(opened.is_ok(), accepted, "{table}");
+        let (reader, _) = db::open_db_readonly(&path).unwrap();
+        assert_eq!(
+            model::check_index(&reader, &model::selected().identity()).is_ok(),
+            accepted,
+            "{table}"
+        );
+        if !accepted {
+            assert!(
+                opened
+                    .unwrap_err()
+                    .to_string()
+                    .contains("identity mismatch"),
+                "{table}"
+            );
+            assert!(fs::read(&path).unwrap() == original, "{table}");
+        }
     }
 }

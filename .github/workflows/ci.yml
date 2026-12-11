@@ -2,11 +2,6 @@ name: CI
 
 on:
   workflow_dispatch:
-    inputs:
-      performance_only_backend:
-        description: Compare token IDs, vocabulary pieces and embedding bits for a performance-only patch
-        type: boolean
-        default: false
   push:
     branches: [main]
   pull_request:
@@ -41,16 +36,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          submodules: recursive
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
           components: clippy, rustfmt
-
-      - name: Give the vendored sources a fixed modification time
-        run: find vendor -exec touch -h -t 202001010000 {} +
 
       - name: Format check
         run: cargo fmt -- --check
@@ -98,7 +89,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          submodules: recursive
           fetch-depth: 0
 
       - name: Install Rust
@@ -106,9 +96,6 @@ jobs:
         with:
           toolchain: stable
           components: llvm-tools-preview
-
-      - name: Give the vendored sources a fixed modification time
-        run: find vendor -exec touch -h -t 202001010000 {} +
 
       - name: Install coverage tools
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
@@ -129,7 +116,7 @@ jobs:
         id: model
         env:
           EVENT_NAME: ${{ github.event_name }}
-          MODEL_PATHS: '^(src/(native|model|embedder|embedding)|vendor/|Cargo\.(toml|lock)$|\.github/(workflows/ci\.yml|scripts/only-gemma-test-names-changed\.py)$)'
+          MODEL_PATHS: '^(src/(static_embedding|model|embedder|embedding)|tests/model_cli\.rs$|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)'
         run: |
           needed=false
           if [ "$EVENT_NAME" != pull_request ]; then
@@ -140,9 +127,6 @@ jobs:
             changed=$(git diff --no-renames --name-only "$base" HEAD)
             if grep -Eq "$MODEL_PATHS" <<< "$changed"; then
               needed=true
-            elif grep -Fxq 'tests/gemma_cli.rs' <<< "$changed" &&
-                 ! python3 .github/scripts/only-gemma-test-names-changed.py "$base"; then
-              needed=true
             fi
             if [ "$needed" = false ]; then
               cargo llvm-cov report --lcov --output-path lcov.info
@@ -152,44 +136,28 @@ jobs:
           fi
           echo "needed=$needed" >> "$GITHUB_OUTPUT"
 
-      - name: Stage checksum-pinned public Gemma artifacts
+      - name: Stage checksum-pinned public model artifacts
         if: steps.model.outputs.needed == 'true'
         env:
-          RECALL_MODEL_DIR: ${{ runner.temp }}/gemma-public-model
+          RECALL_MODEL_DIR: ${{ runner.temp }}/bekko-public-model
         run: |
           cargo llvm-cov --locked --no-report --bin recall -- \
-            --ignored --exact model::cache::tests::stage_public_gemma_artifacts
-
-      - name: Compare the patched backend with the baseline
-        if: inputs.performance_only_backend
-        env:
-          RECALL_GEMMA_TEST_ARTIFACT_DIR: ${{ runner.temp }}/gemma-public-model
-        run: verification/check-backend
+            --ignored --exact model::cache::tests::stage_public_model_artifacts
 
       - name: Measure public model inference contracts
         if: steps.model.outputs.needed == 'true'
         env:
-          RECALL_GEMMA_TEST_ARTIFACT_DIR: ${{ runner.temp }}/gemma-public-model
-          RECALL_MODEL_DIR: ${{ runner.temp }}/gemma-public-model
+          RECALL_MODEL_DIR: ${{ runner.temp }}/bekko-public-model
         run: |
           cargo llvm-cov --locked --no-report --bin recall -- \
             --ignored public_model_contract --test-threads=1
 
-      - name: Exercise the backend fingerprint with the pinned model
+      - name: Measure public model CLI contracts
         if: steps.model.outputs.needed == 'true'
         env:
-          RECALL_GEMMA_TEST_ARTIFACT_DIR: ${{ runner.temp }}/gemma-public-model
-          RECALL_PATCH_FINGERPRINT: ${{ runner.temp }}/gemma-backend.sha256
+          RECALL_TEST_MODEL_DIR: ${{ runner.temp }}/bekko-public-model
         run: |
-          cargo llvm-cov --locked --no-report --bin recall -- \
-            --ignored --exact native::real_tests::backend_patch_fingerprint
-
-      - name: Measure public model CLI and probe contracts
-        if: steps.model.outputs.needed == 'true'
-        env:
-          RECALL_GEMMA_TEST_ARTIFACT_DIR: ${{ runner.temp }}/gemma-public-model
-        run: |
-          cargo llvm-cov --locked --no-report --test gemma_cli -- \
+          cargo llvm-cov --locked --no-report --test model_cli -- \
             --ignored public_model_cli_contract --test-threads=1 --nocapture
 
       - name: Generate combined lcov coverage
@@ -213,7 +181,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          submodules: recursive
 
       - name: Install cargo-deny and cargo-audit
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11

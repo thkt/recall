@@ -12,7 +12,7 @@ recall index
 recall "authentication"
 ```
 
-新しい会話を検索するには、`recall index` で索引を更新してください。意味検索も使う場合は、`recall model download`（約590 MB）のあとにもう一度索引を更新します。
+新しい会話を検索するには、`recall index` で索引を更新してください。意味検索も使う場合は、`recall model download`（約410 MB）のあとにもう一度索引を更新します。
 
 ## 検索
 
@@ -39,18 +39,17 @@ recall show abc-123                # セッションIDまたは一意に特定�
 
 使用中のDBや埋め込みの進み具合は `recall status --verbose` で確認できます。問題の診断には `recall doctor`、読み取れるログすべての再処理には `recall rebuild` を使います。
 
-**古い索引を使っている場合**　RuriからGemmaへ切り替えるときは旧バイナリと索引を保管し、`RECALL_DB` の指定を外して `recall index` を実行してください。0.17.2以前に戻す可能性があれば、float32の索引に書き込む前にコピーを取ってください。書き込み時に埋め込みがint8に変換されます。
+**古い索引を使っている場合**　このバージョンはbekko-static-embedding-v1でCPUだけを使って埋め込み、モデルごとに別の場所へ索引を置きます。最初に `recall index` を実行するまで、既定の検索は「database not found」になります。`recall model download` を実行し、`RECALL_DB` が旧索引を指していれば指定を外してから `recall index` を実行すると、ログから索引を作り直します。約31,000会話の場合、解析と全文検索の索引だけで約5分かかりました。埋め込みはCPU 8スレッドでおよそ1〜2分増えますが、全体の時間は測っていません。旧索引は元の場所に残り、書き込まれません。戻すには以前のリリースを入れ直して、これまでどおり実行してください。新旧のバイナリで同じ `RECALL_MODEL_DIR` を共有しないでください。どちらも同じ名前の別の `tokenizer.json` を置きます。
 
 ## 開発
 
 ビルドにはRust（バージョンは [Cargo.toml](Cargo.toml) を参照）、CMake、Xcodeのコマンドラインツールが必要です。
 
 ```sh
-git submodule update --init --recursive
 cargo build --release --locked
 cargo test --locked
 ```
 
-[ベンチマーク](benchmarks/)・[Gemmaの切り戻しテスト](tests/verify-gemma-independent/main.rs)・[ClippyとCIの検査](.github/workflows/ci.yml)・[バックエンドのパッチ適用前後の比較](verification/check-backend)
+[ベンチマーク](benchmarks/)・[ClippyとCIの検査](.github/workflows/ci.yml)
 
 [arjunkmrm/recall](https://github.com/arjunkmrm/recall) に着想を得て開発しました。[MITライセンス](LICENSE)で公開しています。

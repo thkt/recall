@@ -12,7 +12,7 @@ recall index
 recall "authentication"
 ```
 
-Run `recall index` after new conversations. For semantic search, run `recall model download` (about 590 MB), then index again.
+Run `recall index` after new conversations. For semantic search, run `recall model download` (about 410 MB), then index again.
 
 ## Search
 
@@ -39,18 +39,17 @@ Use absolute paths. If you override the Codex sessions directory, set the archiv
 
 Use `recall status --verbose` to see the active database and embedding progress, `recall doctor` to diagnose problems, and `recall rebuild` to reprocess all available logs.
 
-**Upgrading an old index?** When switching from Ruri to Gemma, keep the old binary and index, unset `RECALL_DB` and run `recall index`. To retain the option of rolling back to 0.17.2 or earlier, copy your float32 index before writing to it. Writes convert embeddings to int8.
+**Upgrading an old index?** This version embeds with bekko-static-embedding-v1 on the CPU, and each model keeps its index in its own directory. Until the first `recall index`, the default search reports “database not found”. Run `recall model download`, unset `RECALL_DB` if it points at the old index, and run `recall index`; it rebuilds the index from your logs. For about 31,000 conversations, parsing and text indexing alone took about 5 minutes; embedding adds roughly 1–2 minutes on 8 CPU threads, though the whole run has not been measured. The old index stays where it was and is never written: to go back, reinstall the previous release and run it as before. Do not share one `RECALL_MODEL_DIR` between the old and new binaries, because both keep a different `tokenizer.json` under the same name.
 
 ## Development
 
 Source builds require Rust (see [Cargo.toml](Cargo.toml)), CMake and the Xcode command-line tools.
 
 ```sh
-git submodule update --init --recursive
 cargo build --release --locked
 cargo test --locked
 ```
 
-[Benchmarks](benchmarks/) · [Gemma rollback test](tests/verify-gemma-independent/main.rs) · [Clippy and CI checks](.github/workflows/ci.yml) · [Backend patch comparison](verification/check-backend)
+[Benchmarks](benchmarks/) · [Clippy and CI checks](.github/workflows/ci.yml)
 
 Inspired by [arjunkmrm/recall](https://github.com/arjunkmrm/recall). [MIT license](LICENSE).

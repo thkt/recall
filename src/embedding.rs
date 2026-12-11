@@ -2,12 +2,14 @@ use std::time::Duration;
 
 use clap::builder::TypedValueParser as _;
 
-pub const EMBEDDING_DIMS: usize = 768;
+pub const EMBEDDING_DIMS: usize = 512;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EmbedError {
     #[error("empty embedding sequence")]
     EmptySequence,
+    #[error("text has no tokens")]
+    NoTokens,
     #[error("embedding inference failed: {0}")]
     Inference(#[from] anyhow::Error),
 }
@@ -32,15 +34,13 @@ impl ChunkedEmbedding {
     Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, clap::Args,
 )]
 pub struct EmbedOptions {
-    /// Forward-pass token budget override; smaller values shorten each GPU
-    /// forward so the host stays responsive during large embed runs. Gemma
-    /// packing is capped at 8192 tokens; one attention window remains atomic.
+    /// Forward-pass token budget override for GPU encoders; the bundled
+    /// static encoder runs on the CPU and ignores it.
     #[arg(long, env = "RECALL_TOKEN_BUDGET")]
     pub token_budget: Option<usize>,
 
-    /// Pause (in milliseconds) after each GPU forward pass, yielding the GPU
-    /// to interactive processes; trades throughput for host responsiveness
-    /// during large embed runs.
+    /// Pause (in milliseconds) after each GPU forward pass for GPU encoders;
+    /// the bundled static encoder runs on the CPU and ignores it.
     #[arg(value_name = "FORWARD_PAUSE_MS", long = "forward-pause-ms", env = "RECALL_FORWARD_PAUSE_MS", value_parser = clap::value_parser!(u64).map(Duration::from_millis))]
     pub forward_pause: Option<Duration>,
 }

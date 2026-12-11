@@ -167,3 +167,12 @@ fn fragments_keep_the_complete_qa_body_and_source_range() {
         expected.map(|body| (body, 7, 11)),
     );
 }
+
+#[test]
+fn whitespace_only_chunks_are_never_created() {
+    assert_chunks::<&str>(&[(1, User, "\n"), (2, Assistant, " \n\t")], []);
+    assert_chunks::<&str>(&[(1, User, "\n\n"), (3, User, "  ")], []);
+    let text = format!("{}{}", "a".repeat(4096), "\n".repeat(10));
+    assert_chunks(&[(1, User, text.as_str())], [("a".repeat(4096), 1, 1)]);
+    assert_chunks(&[(1, User, " \u{200d} ")], [(" \u{200d} ", 1, 1)]);
+}
