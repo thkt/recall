@@ -49,8 +49,8 @@ fn index_and_rebuild_keep_current_text_searchable_with_or_without_embeddings() {
             let vectors = embeddings(&index.db());
             let expected = if available {
                 assert_eq!(vectors.len(), 1);
-                assert_ne!(vectors[0].1, ORPHAN_ID);
-                assert!(matches!(vectors[0], (_, _, Some(0), Blob(_))));
+                assert_ne!(vectors[0].0, ORPHAN_ID);
+                assert!(matches!(vectors[0], (_, Blob(_))));
                 single_file_embedding_report(true, 1, 0, 20, &[])
             } else {
                 assert!(vectors.is_empty());

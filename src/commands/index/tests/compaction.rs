@@ -80,8 +80,8 @@ fn incremental_compaction_requires_500_committed_files() {
 fn rebuild_that_fails_to_save_embeddings_does_not_compact() {
     let (index, conn) = SessionLogs::with_free_pages(1);
     conn.batch(
-        "CREATE TRIGGER fail_embedding_save BEFORE UPDATE OF vec_rowid_lo ON qa_chunks
-         WHEN NEW.vec_rowid_lo IS NOT NULL
+        "CREATE TRIGGER fail_embedding_save BEFORE UPDATE OF embedded ON qa_chunks
+         WHEN NEW.embedded = 1
          BEGIN SELECT RAISE(ABORT, 'injected embedding save failure'); END;",
     );
     let (outcome, lines) = index.recorded(true, mock_loader);
@@ -124,7 +124,7 @@ fn rebuild_preserves_the_same_index_and_output_when_vacuum_fails() {
         }
         conn.assert_strings("SELECT text FROM messages", &["compaction probe 0"]);
         let vectors = embeddings(&conn);
-        assert!(matches!(vectors.as_slice(), [(_, _, Some(0), Blob(_))]));
+        assert!(matches!(vectors.as_slice(), [(_, Blob(_))]));
         (printed_json_without_stage_timings(&out), vectors)
     });
     assert_eq!(clean, failed);

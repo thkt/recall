@@ -85,17 +85,15 @@ impl Fixture {
         Self { dir }
     }
 
-    fn load_with(&self, query_prefix: &str) -> Result<StaticEmbedding> {
+    fn try_load(&self) -> Result<StaticEmbedding> {
         StaticEmbedding::load(
             &self.dir.path().join("model.safetensors"),
             &self.dir.path().join("tokenizer.json"),
-            query_prefix,
-            "",
         )
     }
 
     fn load(&self) -> StaticEmbedding {
-        self.load_with("").unwrap()
+        self.try_load().unwrap()
     }
 }
 
@@ -109,10 +107,9 @@ fn unit(components: &[(usize, f32)]) -> Vec<f32> {
 }
 
 fn document(model: &StaticEmbedding, text: &str) -> Vec<f32> {
-    let embedding = model.embed_document(text).unwrap();
-    let chunks = embedding.chunks();
-    assert_eq!(chunks.len(), 1, "{text:?}");
-    chunks[0].clone()
+    let [vector] = <[Vec<f32>; 1]>::try_from(model.embed_documents_batch(&[text]).unwrap())
+        .unwrap_or_else(|vectors| panic!("{text:?}: {} vectors", vectors.len()));
+    vector
 }
 
 #[test]
@@ -171,16 +168,6 @@ fn a_document_without_tokens_is_embedded_as_the_unknown_row_and_a_query_without_
 }
 
 #[test]
-fn the_query_prefix_is_encoded_with_the_query() {
-    let model = Fixture::new(false).load_with("hello ").unwrap();
-    assert_eq!(
-        model.embed_query("world").unwrap(),
-        unit(&[(1, 2.0), (2, 2.0)])
-    );
-    assert_eq!(document(&model, "world"), unit(&[(2, 1.0)]));
-}
-
-#[test]
 fn a_batch_returns_one_vector_per_text_in_order_across_threads() {
     let model = Fixture::new(false).load();
     let texts: Vec<&str> = ["hello", "world", "hello world", ZERO_WIDTH_JOINER]
@@ -191,9 +178,10 @@ fn a_batch_returns_one_vector_per_text_in_order_across_threads() {
     let batch = model.embed_documents_batch(&texts).unwrap();
     assert_eq!(batch.len(), texts.len());
     for (embedding, text) in batch.iter().zip(&texts) {
-        assert_eq!(embedding.chunks(), [document(&model, text)], "{text:?}");
+        assert_eq!(*embedding, document(&model, text), "{text:?}");
     }
     assert!(model.embed_documents_batch(&[]).unwrap().is_empty());
+    model.probe_document().unwrap();
 }
 
 #[test]
@@ -244,7 +232,7 @@ fn malformed_weights_are_rejected_with_the_reason() {
         ((u64::MAX).to_le_bytes().to_vec(), "header is too large"),
     ] {
         fs::write(&path, bytes).unwrap();
-        let error = fixture.load_with("").err().unwrap();
+        let error = fixture.try_load().err().unwrap();
         assert!(error.to_string().contains(reason), "{reason}: {error:#}");
     }
 }
@@ -257,7 +245,7 @@ fn a_tokenizer_without_the_unknown_token_or_with_ids_past_the_weights_is_rejecte
     json["model"]["vocab"] = json!({"[MISSING]": 0, "hello": 1});
     json["model"]["unk_token"] = json!("[MISSING]");
     fs::write(&tokenizer, json.to_string()).unwrap();
-    let error = fixture.load_with("").err().unwrap();
+    let error = fixture.try_load().err().unwrap();
     assert!(error.to_string().contains("no [UNK] token"), "{error:#}");
 
     let mut json = tokenizer_json(false);
@@ -269,7 +257,7 @@ fn a_tokenizer_without_the_unknown_token_or_with_ids_past_the_weights_is_rejecte
         error.to_string().contains("outside the weights"),
         "{error:#}"
     );
-    assert!(model.embed_document("hello outside").is_err());
+    assert!(model.embed_documents_batch(&["hello outside"]).is_err());
 }
 
 #[test]
@@ -290,21 +278,17 @@ fn every_indexed_chunk_is_stored_as_one_nonzero_512_wide_vector() {
     let result = embed_pending_observed(&mut conn, &model, &observer).unwrap();
     assert_eq!((result.embedded, result.failed_count), (texts.len(), 0));
     assert_eq!(pending_count(&conn).unwrap(), 0);
-    let stored: Vec<(i64, i64, Vec<u8>)> = conn
-        .prepare("SELECT chunk_id, sub_idx, embedding FROM vec_chunks ORDER BY chunk_id")
-        .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(
-        stored
-            .iter()
-            .map(|(id, sub, _)| (*id, *sub))
-            .collect::<Vec<_>>(),
-        [(1, 0), (2, 0), (3, 0), (4, 0)]
+    let stored: Vec<(i64, Vec<u8>)> = conn.rows(
+        "SELECT rowid, embedding FROM vec_chunks ORDER BY rowid",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     );
-    for (id, _, bytes) in &stored {
+    assert_eq!(
+        stored.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [1, 2, 3, 4]
+    );
+    conn.assert_count("qa_chunks WHERE embedded = 1", 4);
+    for (id, bytes) in &stored {
         assert_eq!(bytes.len(), EMBEDDING_DIMS, "{id}");
         assert!(bytes.iter().any(|&level| level != 0), "{id}");
     }
@@ -344,8 +328,6 @@ fn public_model_contract_matches_the_reference_int8_embeddings() {
     let model = StaticEmbedding::load(
         &root.join("model.safetensors"),
         &root.join("tokenizer.json"),
-        "",
-        "",
     )
     .unwrap();
     for (text, hex) in REFERENCE_INT8 {

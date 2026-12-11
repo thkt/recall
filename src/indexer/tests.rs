@@ -110,10 +110,10 @@ fn embed_test_chunks(conn: &mut Connection) -> usize {
     embed_pending(conn, &MockEmbedder::new()).unwrap().embedded
 }
 
-const VECTOR_CONTENTS: &str = "SELECT json_array(c.content, v.sub_idx, hex(v.embedding)) FROM qa_chunks c JOIN vec_chunks v ON c.id = v.chunk_id ORDER BY c.content, v.sub_idx, hex(v.embedding)";
-const VECTOR_IDENTITIES: &str = "SELECT json_array(c.id, c.generation, c.content, v.rowid, hex(v.embedding)) FROM qa_chunks c JOIN vec_chunks v ON c.id = v.chunk_id ORDER BY c.id";
+const VECTOR_CONTENTS: &str = "SELECT json_array(c.content, hex(v.embedding)) FROM qa_chunks c JOIN vec_chunks v ON c.id = v.rowid ORDER BY c.content, hex(v.embedding)";
+const VECTOR_IDENTITIES: &str = "SELECT json_array(c.id, c.generation, c.content, c.embedded, hex(v.embedding)) FROM qa_chunks c JOIN vec_chunks v ON c.id = v.rowid ORDER BY c.id";
 const EMBEDDED_CONTENTS: &str =
-    "SELECT c.content FROM qa_chunks c JOIN vec_chunks v ON c.id = v.chunk_id ORDER BY c.id";
+    "SELECT c.content FROM qa_chunks c JOIN vec_chunks v ON c.id = v.rowid ORDER BY c.id";
 const CHUNK_RANGES: &str =
     "SELECT json_array(content, src_rowid_lo, src_rowid_hi) FROM qa_chunks ORDER BY src_rowid_lo";
 const SESSION_IDS: &str = "SELECT session_id FROM sessions ORDER BY session_id";
@@ -529,15 +529,15 @@ fn rebuild_with_every_root_missing_keeps_all_sessions_and_embeddings() {
 }
 
 #[test]
-fn only_a_recorded_vector_range_protects_a_session_while_the_model_is_unavailable() {
+fn only_an_embedded_chunk_protects_a_session_while_the_model_is_unavailable() {
     let (_dir, mut conn) = setup_test_db();
     conn.batch(
         "INSERT INTO qa_chunks (id, session_id, content) VALUES
              (10, 'embedded', ''), (20, 'pending', ''), (30, 'partial', ''), (31, 'partial', '');",
     );
     let vector = vec![1.0; EMBEDDING_DIMS];
-    for (id, sub) in [(10, 0), (10, 1), (30, 0), (99, 0)] {
-        conn.seed_chunk_vector(id, sub, &vector);
+    for id in [10, 30, 99] {
+        conn.seed_chunk_vector(id, &vector);
     }
     let existing = HashMap::new();
     for embed_capable in [false, true] {
@@ -1336,9 +1336,8 @@ fn a_later_index_writer_keeps_its_session_and_vectors_when_an_earlier_scan_finis
 }
 
 #[test]
-fn removing_or_replacing_a_log_deletes_only_vectors_in_its_own_recorded_range() {
-    for (replace_log, foreign_range) in [(false, false), (false, true), (true, false), (true, true)]
-    {
+fn removing_or_replacing_a_log_deletes_only_the_vectors_of_its_own_chunks() {
+    for replace_log in [false, true] {
         let (log, mut conn) = SessionLogs::with_index("claude", "a.jsonl");
         write_conversation(&log.file, &["a question\na answer"]);
         write_conversation(
@@ -1348,31 +1347,23 @@ fn removing_or_replacing_a_log_deletes_only_vectors_in_its_own_recorded_range() 
         assert_eq!(log.opts(false).scan(&mut conn, true).indexed, 2);
         index_chunks(&mut conn).unwrap();
         assert_eq!(
-            embed_pending(&mut conn, &MockEmbedder::with_vectors_per_text(2))
+            embed_pending(&mut conn, &MockEmbedder::new())
                 .unwrap()
                 .embedded,
             3
         );
         let a = conn.scalar::<i64>("SELECT id FROM qa_chunks WHERE session_id = 'a'", []);
-        let other_ranges = "SELECT json_array(id,vec_rowid_lo,vec_rowid_hi) FROM qa_chunks WHERE session_id='b' ORDER BY id";
-        let ranges = conn.strings(other_ranges);
+        let other_chunks =
+            "SELECT json_array(id, embedded) FROM qa_chunks WHERE session_id='b' ORDER BY id";
+        let others = conn.strings(other_chunks);
         let mut survivors = embeddings(&conn);
-        assert_eq!(survivors.len(), 6);
-        assert_eq!(survivors.iter().filter(|row| row.1 == a).count(), 2);
+        assert_eq!(survivors.len(), 3);
+        assert_eq!(survivors.iter().filter(|row| row.0 == a).count(), 1);
         conn.assert_count(
-            "vec_chunks v JOIN qa_chunks c ON c.id=v.chunk_id WHERE c.session_id='b'",
-            4,
+            "vec_chunks v JOIN qa_chunks c ON c.id=v.rowid WHERE c.session_id='b'",
+            2,
         );
-        if !foreign_range {
-            survivors.retain(|(_, owner, _, _)| *owner != a);
-        }
-        if foreign_range {
-            conn.batch(
-                "UPDATE qa_chunks SET (vec_rowid_lo, vec_rowid_hi) =
-             (SELECT min(vec_rowid_lo), max(vec_rowid_hi) FROM qa_chunks WHERE session_id = 'b')
-             WHERE session_id = 'a'",
-            );
-        }
+        survivors.retain(|(rowid, _)| *rowid != a);
         if replace_log {
             write_conversation(&log.file, &["replacement"]);
         } else {
@@ -1389,7 +1380,12 @@ fn removing_or_replacing_a_log_deletes_only_vectors_in_its_own_recorded_range() 
                 &[]
             }
         );
-        assert_eq!(conn.strings(other_ranges), ranges);
+        assert_eq!(conn.strings(other_chunks), others);
+        if replace_log {
+            let replacement =
+                conn.scalar::<i64>("SELECT id FROM qa_chunks WHERE session_id = 'a'", []);
+            survivors.retain(|(rowid, _)| *rowid != replacement);
+        }
         assert_eq!(embeddings(&conn), survivors);
     }
 }

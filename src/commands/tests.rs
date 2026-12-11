@@ -5,11 +5,7 @@ use super::search::run_search_with;
 use super::show::{DEFAULT_WINDOW, run_show};
 use super::status::run_status_with;
 use super::*;
-use crate::embedder;
-use crate::test_support::{
-    counts::{MISSING_MODEL_NOTE, status_report},
-    mock_loader, search_command,
-};
+use crate::test_support::{counts::MISSING_MODEL_NOTE, mock_loader, search_command};
 
 #[test]
 fn new_indexes_are_owner_only_and_reopening_keeps_their_permissions() {
@@ -86,51 +82,45 @@ fn successful_load_returns_the_same_embedder_without_a_note() {
 }
 
 #[test]
-fn read_commands_use_a_v0_14_index_without_migrating_it() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let path = dir.path().join("recall.db");
-    let conn = db::open_v0_14_index(&path);
-    conn.seed_session("s1");
-    let content = "synthetic stored content";
-    conn.seed_chunk(1, content);
-    let row = conn.seed_message("s1", "user", content);
-    conn.run(
-        "UPDATE qa_chunks SET src_rowid_lo = ?1, src_rowid_hi = ?1 WHERE id = 1",
-        [row],
-    );
-    let vector = embedder::MockEmbedder::deterministic_vector(content);
-    conn.insert_vector(1, Some(0), &vector);
-    drop(conn);
-    let db_path = Some(path.clone());
-    for bound in [false, true] {
-        if bound {
-            let mut writer = Connection::open(&path).unwrap();
-            writer.batch("PRAGMA journal_mode=WAL");
-            model::bind_index(&mut writer, model::selected()).unwrap();
-        }
-        let original = fs::read(&path).unwrap();
-        let status = run_status_with(false, &path, || true).unwrap();
-        assert_eq!(
-            (status.data, status.markdown),
-            status_report([1, 1, 1], true)
-        );
-        let show = run_show("s1", false, None, DEFAULT_WINDOW, &path).unwrap();
-        assert!(show.markdown.contains(content));
-        let search = run_search_with(search_command(content), &db_path, mock_loader).unwrap();
-        assert!(!search.degraded);
-        let results = search.data["results"].as_array().unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0]["session_id"], "s1");
-        assert!(search.markdown.contains(content));
+fn every_command_refuses_an_index_with_vector_ranges_before_reading_or_writing_it() {
+    use super::classify::run_classify;
+    use super::index::index_and_report_observed;
+    use crate::index_observer::Observer;
+    use crate::indexer::IndexOptions;
 
-        let (conn, _) = db::open_db_readonly(&path).unwrap();
+    for form in db::VECTOR_RANGE_FORMS {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("recall.db");
+        db::seed_index_with_vector_ranges(&path, form);
+        let original = fs::read(&path).unwrap();
+        let db_path = Some(path.clone());
+        let roots = |force| {
+            IndexOptions::for_roots(&dir.path().join("claude"), &dir.path().join("codex"), force)
+        };
+        let outcomes = [
+            index_and_report_observed(&db_path, &roots(false), mock_loader, Observer::default()),
+            index_and_report_observed(&db_path, &roots(true), mock_loader, Observer::default()),
+            run_search_with(
+                search_command(db::VECTOR_RANGE_CONTENT),
+                &db_path,
+                mock_loader,
+            ),
+            run_status_with(false, &path, || true),
+            run_show("s1", false, None, DEFAULT_WINDOW, &path),
+            run_classify(false, true, &path),
+            run_classify(false, false, &path),
+        ];
+        for outcome in outcomes {
+            assert_eq!(
+                outcome.err().map(|error| error.to_string()),
+                Some(db::Refusal::VectorLayout.error().to_string()),
+                "{form:?}"
+            );
+        }
         assert!(
             fs::read(&path).unwrap() == original,
-            "reads must leave the entire file intact"
+            "{form:?}: a refusal changed the index"
         );
-        conn.assert_count("vec_chunks", 1);
-        let saved: Vec<u8> = conn.scalar("SELECT embedding FROM vec_chunks", []);
-        assert_eq!(saved, bytemuck::cast_slice::<_, u8>(&vector));
     }
 }
 
@@ -145,7 +135,7 @@ fn an_index_whose_vectors_are_not_512_wide_is_never_bound_or_written_even_withou
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("recall.db");
         db::open_db(&path).unwrap().batch(&format!(
-            "DROP TABLE vec_chunks; CREATE VIRTUAL TABLE vec_chunks USING vec0(embedding {table}, +chunk_id INTEGER, +sub_idx INTEGER);"
+            "DROP TABLE vec_chunks; CREATE VIRTUAL TABLE vec_chunks USING vec0(embedding {table});"
         ));
         let original = fs::read(&path).unwrap();
         let opened = open_or_create_db(&path);

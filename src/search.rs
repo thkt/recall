@@ -10,7 +10,8 @@ use itertools::{Either, Itertools};
 use rusqlite::Connection;
 use tracing::warn;
 
-use crate::db::{json_ids, read_rows, read_scalar, table_def, vector_storage};
+use crate::db::{json_ids, read_rows, read_scalar, table_def};
+use crate::embedder::quantize_int8;
 use crate::error::RecallError;
 use crate::model;
 use crate::parser::{SessionData, Source};
@@ -315,28 +316,27 @@ fn query_vectors(
     opts: &SearchOptions,
     now_ms: i64,
 ) -> Result<Option<Vec<VecHit>>> {
-    let storage = read_scalar::<bool>(conn, "SELECT EXISTS (SELECT 1 FROM vec_chunks)", [])
+    let present = read_scalar::<bool>(conn, "SELECT EXISTS (SELECT 1 FROM vec_chunks)", [])
         .context("Failed to probe vec_chunks for embeddings")
-        .and_then(|present| present.then(|| vector_storage(conn)).transpose())
         .inspect_err(|e| warn!(error = %e, "vec_chunks probe failed, using text search only"))?;
-    storage.and_then(|storage| -> Option<Result<_>> {
+    present.then(|| -> Option<Result<_>> {
         let embedding = match model::timed("query embedding", || embedder.embed_query(text)) {
             Ok(embedding) => embedding,
             Err(EmbedError::NoTokens) => return None,
             Err(error) => return Some(Err(error.into())),
         };
-        let (embedding_bytes, query_vector) = storage.bind_vector(&embedding);
+        let embedding_bytes = quantize_int8(embedding);
 
-        let sql = format!(
+        let sql = String::from(
             "SELECT session_id, id, d FROM (SELECT c.session_id, c.id, v.distance AS d, row_number() OVER ( \
          PARTITION BY c.session_id ORDER BY v.distance, c.id) AS n \
          FROM qa_chunks c \
          JOIN ( \
-             SELECT chunk_id, distance FROM vec_chunks \
-             WHERE embedding MATCH {query_vector} \
+             SELECT rowid, distance FROM vec_chunks \
+             WHERE embedding MATCH vec_int8(?) \
              ORDER BY distance \
              LIMIT ? \
-         ) v ON c.id = v.chunk_id \
+         ) v ON c.id = v.rowid \
          WHERE 1 = 1",
         );
         let (mut sql, params) = opts.filtered_query(
@@ -352,7 +352,7 @@ fn query_vectors(
             row.try_into()
         })
         .map_err(Into::into))
-    }).transpose()
+    }).flatten().transpose()
         .inspect_err(|e| warn!(error = %e, "vector search failed, using text search only"))
 }
 

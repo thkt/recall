@@ -1,5 +1,4 @@
-use crate::db::VectorStorage;
-use crate::test_support::{TestSql as _, capture_warnings, seed_unrecorded_vector};
+use crate::test_support::{TestSql as _, capture_warnings, seed_text_vector};
 mod excerpts;
 mod filters;
 mod ranges;
@@ -9,7 +8,7 @@ use std::fs;
 
 use super::*;
 use crate::date::MS_PER_DAY;
-use crate::db::{open_db, open_db_readonly, replace_with_float32_vectors, setup_test_db};
+use crate::db::{open_db, open_db_readonly, setup_test_db};
 use crate::embedder::MockEmbedder;
 use crate::indexer::index_chunks;
 use crate::test_support::SessionLogs;
@@ -63,7 +62,7 @@ fn insert_chunk_over(
          VALUES (?1, ?2, ?3, 0, ?4, ?5)",
         rusqlite::params![chunk_id, sid, text, lo.into(), hi.into()],
     );
-    seed_unrecorded_vector(conn, chunk_id, None, text);
+    seed_text_vector(conn, chunk_id, text);
 }
 
 fn mark_automated(conn: &Connection, sessions: &[&str]) {
@@ -420,7 +419,7 @@ fn unreadable_matches_and_vector_failures_set_independent_search_flags() {
     insert_session(&conn, "weird", "gemini", "/proj", NOW_MS);
     conn.seed_message("weird", "user", "authentication retry logic");
     insert_chunk(&conn, 2, "weird", "authentication retry");
-    conn.batch("DELETE FROM vec_chunks WHERE chunk_id = 1");
+    conn.batch("DELETE FROM vec_chunks WHERE rowid = 1");
     let model = MockEmbedder::new();
     for readable in [false, true] {
         if readable {
@@ -611,38 +610,32 @@ fn skipped_hits_use_their_known_timestamp_or_the_upper_bound_for_unreadable_meta
 }
 
 #[test]
-fn hybrid_search_returns_the_nearest_chunk_on_writable_and_read_only_indexes_of_either_format() {
-    for storage in [VectorStorage::Int8, VectorStorage::Float32] {
-        let (dir, conn) = db_with_messages(&[
-            ("s1", "authentication flow discussion"),
-            ("s2", "unrelated weather topic"),
-        ]);
-        let path = dir.path().join("test.db");
-        if storage == VectorStorage::Float32 {
-            replace_with_float32_vectors(&conn);
-        }
-        insert_chunk(&conn, 1, "s2", "totally unrelated weather forecast");
-        insert_chunk(&conn, 2, "s2", "authentication");
-        let check = |conn: &Connection| {
-            assert_eq!(vector_storage(conn).unwrap(), storage);
-            let outcome = hybrid_search(conn, "authentication");
-            assert_eq!(
-                sorted(found(&outcome.results)),
-                [
-                    ("s1", "**authentication** flow di...", None),
-                    ("s2", "authentication", Some(2)),
-                ]
-            );
-            assert!(!outcome.vec_degraded && !outcome.results_incomplete);
-        };
-        check(&conn);
-        drop(conn);
-        let original = fs::read(&path).unwrap();
-        let (reader, _) = open_db_readonly(&path).unwrap();
-        check(&reader);
-        assert!(
-            fs::read(&path).unwrap() == original,
-            "read-only search changed the database"
+fn hybrid_search_returns_the_nearest_chunk_on_writable_and_read_only_indexes() {
+    let (dir, conn) = db_with_messages(&[
+        ("s1", "authentication flow discussion"),
+        ("s2", "unrelated weather topic"),
+    ]);
+    let path = dir.path().join("test.db");
+    insert_chunk(&conn, 1, "s2", "totally unrelated weather forecast");
+    insert_chunk(&conn, 2, "s2", "authentication");
+    let check = |conn: &Connection| {
+        let outcome = hybrid_search(conn, "authentication");
+        assert_eq!(
+            sorted(found(&outcome.results)),
+            [
+                ("s1", "**authentication** flow di...", None),
+                ("s2", "authentication", Some(2)),
+            ]
         );
-    }
+        assert!(!outcome.vec_degraded && !outcome.results_incomplete);
+    };
+    check(&conn);
+    drop(conn);
+    let original = fs::read(&path).unwrap();
+    let (reader, _) = open_db_readonly(&path).unwrap();
+    check(&reader);
+    assert!(
+        fs::read(&path).unwrap() == original,
+        "read-only search changed the database"
+    );
 }

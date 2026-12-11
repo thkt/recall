@@ -37,7 +37,11 @@ pub(crate) fn run_status_with(
         (
             db::read_scalar::<i64>(conn, "SELECT COUNT(*) FROM sessions", [])?,
             db::read_scalar::<i64>(conn, "SELECT COUNT(*) FROM qa_chunks", [])?,
-            db::read_scalar::<i64>(conn, "SELECT COUNT(DISTINCT chunk_id) FROM vec_chunks", [])?,
+            db::read_scalar::<i64>(
+                conn,
+                "SELECT COUNT(*) FROM qa_chunks WHERE embedded = 1",
+                [],
+            )?,
         )
     };
 

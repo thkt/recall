@@ -24,7 +24,7 @@ use tracing::subscriber::with_default;
 
 use crate::commands::open_or_create_db;
 use crate::commands::search::SearchArgs;
-use crate::embedding::{ChunkedEmbedding, Embed, EmbedError};
+use crate::embedding::{Embed, EmbedError};
 use crate::envelope::CommandOutput;
 use crate::indexer::{FileParseDiagnostics, IndexOptions};
 use crate::model::EmbedderLoad;
@@ -161,7 +161,7 @@ impl<F: Fn(&str) -> Result<Vec<f32>, EmbedError> + Send + Sync> Embed for QueryE
         (self.0)(text)
     }
 
-    fn embed_documents_batch(&self, _: &[&str]) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
+    fn embed_documents_batch(&self, _: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
         unreachable!("this test embedder only supports queries")
     }
 }
@@ -171,8 +171,7 @@ fn query_embedder_rejects_document_batches() {
     let embedder = QueryEmbedder(|_: &str| Ok(vec![1.0]));
     assert_eq!(embedder.embed_query("query").unwrap(), [1.0]);
     let payload = catch_unwind(|| embedder.embed_documents_batch(&["document"]))
-        .err()
-        .expect("document batches must panic");
+        .expect_err("document batches must panic");
     let message = payload
         .downcast_ref::<&str>()
         .expect("literal panic message");
@@ -204,18 +203,18 @@ pub(crate) fn seed_orphan_vector(conn: &Connection) {
 
 pub(crate) fn seed_text_vector(conn: &Connection, chunk: i64, text: &str) {
     let vector = embedder::MockEmbedder::deterministic_vector(text);
-    conn.seed_chunk_vector(chunk, 0, &vector);
+    conn.seed_chunk_vector(chunk, &vector);
 }
 
-pub(crate) fn seed_unrecorded_vector(conn: &Connection, chunk: i64, sub: Option<i64>, text: &str) {
+pub(crate) fn seed_unrecorded_vector(conn: &Connection, chunk: i64, text: &str) {
     let vector = embedder::MockEmbedder::deterministic_vector(text);
-    conn.insert_vector(chunk, sub, &vector);
+    conn.insert_vector(chunk, &vector);
 }
 
 pub(crate) fn seed_healthy_index(conn: &Connection) {
     conn.seed_session("s1");
     conn.seed_chunk(1, "healthy chunk");
-    seed_unrecorded_vector(conn, 1, Some(0), "healthy chunk");
+    seed_text_vector(conn, 1, "healthy chunk");
 }
 
 pub(crate) fn bare_empty_db(dir: &Path) -> PathBuf {
@@ -319,7 +318,7 @@ pub(crate) fn stored_session_rows(
         "SELECT * FROM sessions WHERE ?1 IS NULL OR session_id = ?1 ORDER BY session_id",
         "SELECT rowid, * FROM messages WHERE ?1 IS NULL OR session_id = ?1 ORDER BY rowid",
         "SELECT * FROM qa_chunks WHERE ?1 IS NULL OR session_id = ?1 ORDER BY id",
-        "SELECT rowid, chunk_id, sub_idx, embedding FROM vec_chunks WHERE ?1 IS NULL OR chunk_id IN (SELECT id FROM qa_chunks WHERE session_id = ?1) ORDER BY rowid",
+        "SELECT rowid, embedding FROM vec_chunks WHERE ?1 IS NULL OR rowid IN (SELECT id FROM qa_chunks WHERE session_id = ?1) ORDER BY rowid",
         "SELECT * FROM session_files WHERE ?1 IS NULL OR session_id = ?1 ORDER BY session_id, path",
     ].map(|sql| {
         conn.rows(sql, [session], |row| (0..row.as_ref().column_count()).map(|i| row.get(i)).collect())
@@ -446,24 +445,18 @@ pub(crate) trait TestSql: Borrow<Connection> {
         );
     }
 
-    fn insert_vector(&self, chunk: i64, sub: Option<i64>, vector: &[f32]) {
-        let (bytes, parameter) = db::vector_storage(self.borrow())
-            .unwrap()
-            .bind_vector(vector);
+    fn insert_vector(&self, chunk: i64, vector: &[f32]) {
         self.run(
-            &format!(
-                "INSERT INTO vec_chunks (embedding, chunk_id, sub_idx) VALUES ({parameter}, ?, ?)"
-            ),
-            rusqlite::params![bytes, chunk, sub],
+            "INSERT INTO vec_chunks (rowid, embedding) VALUES (?1, vec_int8(?2))",
+            rusqlite::params![chunk, embedder::quantize_int8(vector.iter().copied())],
         );
     }
 
-    fn seed_chunk_vector(&self, chunk_id: i64, sub_idx: i64, embedding: &[f32]) {
-        self.insert_vector(chunk_id, Some(sub_idx), embedding);
+    fn seed_chunk_vector(&self, chunk_id: i64, embedding: &[f32]) {
+        self.insert_vector(chunk_id, embedding);
         self.run(
-            "UPDATE qa_chunks SET vec_rowid_lo = coalesce(vec_rowid_lo, ?1), vec_rowid_hi = ?1 \
-         WHERE id = ?2",
-            rusqlite::params![self.borrow().last_insert_rowid(), chunk_id],
+            "UPDATE qa_chunks SET embedded = 1 WHERE id = ?1",
+            [chunk_id],
         );
     }
 }

@@ -96,7 +96,7 @@ fn a_fix_preserves_valid_vectors_and_reports_each_repair_it_performs() {
             });
             let (reader, _) = db::open_db_readonly(&path).unwrap();
             let original = embeddings(&reader);
-            assert!(matches!(original.as_slice(), [(_, 1, Some(0), _)]));
+            assert!(matches!(original.as_slice(), [(1, _)]));
             if orphan == 1 {
                 seed_orphan_vector(&db::open_existing_db(&path).unwrap());
             }
@@ -230,7 +230,7 @@ fn null_keys_neither_hide_orphans_nor_survive_the_embedding_repair() {
     let conn = db::open_existing_db(&path).unwrap();
     conn.seed_chunk(1, "stored");
     conn.run(
-        "INSERT INTO vec_chunks (embedding) VALUES (vec_int8(?1))",
+        "INSERT INTO vec_chunks (rowid, embedding) VALUES (2, vec_int8(?1))",
         [vec![0u8; EMBEDDING_DIMS]],
     );
     conn.batch("INSERT INTO sessions(session_id) VALUES (NULL)");
@@ -299,6 +299,10 @@ fn doctor_checks_unusable_schemas_without_modifying_them() {
         })
     };
     let (_partial_dir, partial) = incomplete_index("");
+    let (_ranges_dir, ranges) = command_index(|conn| {
+        seed_healthy_index(conn);
+        conn.batch("ALTER TABLE qa_chunks ADD COLUMN vec_rowid_lo INTEGER");
+    });
     let (_dir, old) = incomplete_index(
         "DROP TABLE messages;
          CREATE VIRTUAL TABLE messages USING fts5(session_id UNINDEXED, role, text, tokenize='unicode61');
@@ -327,6 +331,7 @@ fn doctor_checks_unusable_schemas_without_modifying_them() {
         ),
         (partial, "schema", db::Refusal::Incomplete.guidance()),
         (old, "schema", db::Refusal::Unsupported.guidance()),
+        (ranges, "schema", db::Refusal::VectorLayout.guidance()),
     ] {
         let original = fs::read(&path).unwrap();
         for fix in [false, true] {
@@ -346,6 +351,31 @@ fn doctor_checks_unusable_schemas_without_modifying_them() {
                 assert_report(&out, &expected);
                 assert!(fs::read(&path).unwrap() == original);
             }
+        }
+    }
+}
+
+#[test]
+fn doctor_reports_an_index_with_vector_ranges_as_a_schema_failure_without_modifying_it() {
+    let (detail, remedy) = db::Refusal::VectorLayout.guidance();
+    for form in db::VECTOR_RANGE_FORMS {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recall.db");
+        db::seed_index_with_vector_ranges(&path, form);
+        let original = fs::read(&path).unwrap();
+        for fix in [false, true] {
+            let out = FakeHost::healthy().diagnose(&path, fix, no_recover);
+            let report = printed_envelope(&out);
+            let checks = report["data"]["checks"].as_array().unwrap();
+            assert_eq!(
+                checks[0],
+                failed_check("schema", detail, remedy),
+                "{form:?}"
+            );
+            assert_eq!(checks[1]["name"], "model_identity", "{form:?}");
+            assert_eq!(checks[1]["ok"], form == (512, None), "{form:?}");
+            assert_eq!(report["data"]["repaired"], Value::Null, "{form:?}");
+            assert!(fs::read(&path).unwrap() == original, "{form:?} fix={fix}");
         }
     }
 }

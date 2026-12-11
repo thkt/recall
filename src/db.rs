@@ -3,7 +3,6 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use crate::embedder::quantize_int8;
 use crate::embedding::EMBEDDING_DIMS;
 use crate::runtime::info;
 use anyhow::Result;
@@ -69,9 +68,6 @@ const FTS_TOKENIZER: &str = "trigram";
 mod readonly;
 pub(crate) use readonly::open_db_readonly;
 
-mod vector_range;
-pub(crate) use vector_range::{RECORD_VECTOR_RANGE, is_contiguous_range};
-
 mod schema;
 #[cfg(test)]
 pub(crate) use schema::Refusal;
@@ -107,7 +103,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
 
 macro_rules! chunk_pending {
     () => {
-        "vec_rowid_lo IS NULL"
+        "embedded = 0"
     };
 }
 pub(crate) use chunk_pending;
@@ -161,8 +157,7 @@ fn create_schema(conn: &mut Connection) -> Result<()> {
             src_rowid_lo INTEGER,
             src_rowid_hi INTEGER,
             generation INTEGER NOT NULL DEFAULT 0,
-            vec_rowid_lo INTEGER,
-            vec_rowid_hi INTEGER
+            embedded INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_qa_chunks_session ON qa_chunks(session_id);"
     ))?;
@@ -173,91 +168,18 @@ fn create_schema(conn: &mut Connection) -> Result<()> {
 
     conn.execute_batch(MESSAGES_VOCAB_SQL)?;
 
-    migrate_rowid_ranges(conn)?;
+    migrate_message_ranges(conn)?;
     conn.execute_batch(concat!(
         "CREATE INDEX IF NOT EXISTS idx_qa_chunks_pending ON qa_chunks(id) WHERE ",
         chunk_pending!()
     ))?;
-    migrate_vectors_to_int8_if_needed(conn)
+    Ok(())
 }
-
-const INT8_VECTOR_COLUMN: &str = "embedding INT8[";
 
 fn vec_chunks_table_sql() -> String {
     format!(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0(
-            {INT8_VECTOR_COLUMN}{EMBEDDING_DIMS}],
-            +chunk_id INTEGER,
-            +sub_idx INTEGER
-        );"
+        "CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0(embedding INT8[{EMBEDDING_DIMS}]);"
     )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VectorStorage {
-    Float32,
-    Int8,
-}
-
-impl VectorStorage {
-    pub(crate) fn bind_vector(self, values: &[f32]) -> (Vec<u8>, &'static str) {
-        match self {
-            Self::Float32 => (bytemuck::cast_slice(values).to_vec(), "?"),
-            Self::Int8 => (quantize_int8(values.iter().copied()), "vec_int8(?)"),
-        }
-    }
-}
-
-pub(crate) fn vector_storage(conn: &Connection) -> Result<VectorStorage> {
-    let definition = table_def(conn, "vec_chunks")?.unwrap_or_default();
-    Ok(if definition.contains(INT8_VECTOR_COLUMN) {
-        VectorStorage::Int8
-    } else {
-        VectorStorage::Float32
-    })
-}
-
-type StoredVector = (i64, i64, Option<i64>, Vec<u8>);
-
-fn read_float_vector(row: &Row<'_>) -> Result<StoredVector> {
-    let (rowid, chunk, sub) = row.try_into()?;
-    let value = row.get_ref(3)?;
-    let bytes = value.as_blob().map_err(|_| {
-        rusqlite::Error::InvalidColumnType(3, "embedding".into(), value.data_type())
-    })?;
-    anyhow::ensure!(
-        bytes.len() == EMBEDDING_DIMS * size_of::<f32>(),
-        "a stored embedding holds {} bytes, not {EMBEDDING_DIMS} float32 values",
-        bytes.len()
-    );
-    let (components, _) = bytes.as_chunks::<4>();
-    let quantized = quantize_int8(components.iter().copied().map(f32::from_le_bytes));
-    Ok((rowid, chunk, sub, quantized))
-}
-
-fn migrate_vectors_to_int8_if_needed(conn: &mut Connection) -> Result<()> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if vector_storage(&tx)? == VectorStorage::Int8 {
-        tx.commit()?;
-        return Ok(());
-    }
-    info("recall: storing embeddings as int8 to shrink the vector table; this runs once");
-    let vectors = tx
-        .prepare("SELECT rowid, chunk_id, sub_idx, embedding FROM vec_chunks")?
-        .query_and_then([], read_float_vector)?
-        .collect::<Result<Vec<_>>>()?;
-    tx.execute_batch("DROP TABLE vec_chunks;")?;
-    tx.execute_batch(&vec_chunks_table_sql())?;
-    execute_rows(
-        &mut tx.prepare(
-            "INSERT INTO vec_chunks (rowid, chunk_id, sub_idx, embedding) \
-         VALUES (?1, ?2, ?3, vec_int8(?4))",
-        )?,
-        vectors,
-    )?;
-    tx.commit()?;
-    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-    Ok(())
 }
 
 fn create_generation_tracking(conn: &mut Connection) -> Result<()> {
@@ -290,31 +212,17 @@ pub(crate) fn table_def(conn: &Connection, name: &str) -> Result<Option<String>>
 
 pub(crate) const EMPTY_MESSAGE_RANGE: (i64, i64) = (1, 0);
 
-fn migrate_rowid_ranges(conn: &mut Connection) -> Result<()> {
+fn migrate_message_ranges(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for (table, prefix, owner) in [
-        ("sessions", "message_rowid", "session's messages"),
-        ("qa_chunks", "vec_rowid", "chunk's embeddings"),
-    ] {
-        let lo = format!("{prefix}_lo");
-        if table_def(&tx, table)?.is_some_and(|sql| !sql.contains(&lo)) {
-            info(&format!(
-                "recall: recording where each {owner} are stored; this runs once"
-            ));
-            tx.execute_batch(&format!(
-                "ALTER TABLE {table} ADD COLUMN {lo} INTEGER;
-                 ALTER TABLE {table} ADD COLUMN {prefix}_hi INTEGER;"
-            ))?;
-            if table == "sessions" {
-                tx.execute_batch(
-                    "DELETE FROM messages WHERE NOT EXISTS
-                    (SELECT 1 FROM sessions s WHERE s.session_id = messages.session_id);",
-                )?;
-                record_message_ranges(&tx)?;
-            } else {
-                record_vector_ranges(&tx)?;
-            }
-        }
+    if table_def(&tx, "sessions")?.is_some_and(|sql| !sql.contains("message_rowid_lo")) {
+        info("recall: recording where each session's messages are stored; this runs once");
+        tx.execute_batch(
+            "ALTER TABLE sessions ADD COLUMN message_rowid_lo INTEGER;
+             ALTER TABLE sessions ADD COLUMN message_rowid_hi INTEGER;
+             DELETE FROM messages WHERE NOT EXISTS
+                (SELECT 1 FROM sessions s WHERE s.session_id = messages.session_id);",
+        )?;
+        record_message_ranges(&tx)?;
     }
     tx.commit()?;
     Ok(())
@@ -332,18 +240,7 @@ pub(crate) fn record_message_ranges(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) const DELETE_CHUNK_VECTOR: &str =
-    "DELETE FROM vec_chunks WHERE rowid = ?1 AND chunk_id = ?2";
-
-pub(crate) fn delete_chunk_vectors(
-    conn: &Connection,
-    chunk_id: i64,
-    lo: i64,
-    hi: i64,
-) -> Result<()> {
-    let mut delete = conn.prepare_cached(DELETE_CHUNK_VECTOR)?;
-    execute_rows(&mut delete, (lo..=hi).map(|rowid| (rowid, chunk_id)))
-}
+pub(crate) const DELETE_CHUNK_VECTOR: &str = "DELETE FROM vec_chunks WHERE rowid = ?1";
 
 pub(crate) enum ChunkRemoval<'a> {
     Session(&'a str),
@@ -359,37 +256,21 @@ impl ChunkRemoval<'_> {
             }
         };
         if has_vectors {
-            let mut ranges = tx.prepare_cached(&format!(
-                "SELECT id, vec_rowid_lo, vec_rowid_hi FROM qa_chunks
-                 WHERE {predicate} AND vec_rowid_lo IS NOT NULL ORDER BY id"
-            ))?;
-            let mut rows = ranges.query([key])?;
-            while let Some(row) = rows.next()? {
-                delete_chunk_vectors(tx, row.get(0)?, row.get(1)?, row.get(2)?)?;
-            }
+            let ids: Vec<i64> = read_rows(
+                tx,
+                &format!("SELECT id FROM qa_chunks WHERE {predicate}"),
+                [key],
+                |row| row.get(0),
+            )?;
+            execute_rows(
+                &mut *tx.prepare_cached(DELETE_CHUNK_VECTOR)?,
+                ids.into_iter().map(|id| [id]),
+            )?;
         }
         Ok(tx
             .prepare_cached(&format!("DELETE FROM qa_chunks WHERE {predicate}"))?
             .execute([key])?)
     }
-}
-
-fn record_vector_ranges(tx: &rusqlite::Transaction) -> Result<()> {
-    let mut vectors: Vec<(i64, i64)> = read_tuples(tx, "SELECT rowid, chunk_id FROM vec_chunks")?;
-    vectors.sort_unstable_by_key(|&(rowid, owner)| (owner, rowid));
-    let mut chunk_exists = tx.prepare("SELECT 1 FROM qa_chunks WHERE id = ?1")?;
-    let mut record = tx.prepare(RECORD_VECTOR_RANGE)?;
-    let mut delete = tx.prepare(DELETE_CHUNK_VECTOR)?;
-    for group in vectors.chunk_by(|a, b| a.1 == b.1) {
-        let (lo, chunk_id) = group[0];
-        let hi = group[group.len() - 1].0;
-        if is_contiguous_range(lo, hi, group.len()) {
-            record.execute(rusqlite::params![lo, hi, chunk_id])?;
-        } else if chunk_exists.exists([chunk_id])? {
-            execute_rows(&mut delete, group.iter().copied())?;
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn compact_and_checkpoint(conn: &Connection) -> Result<i64> {
@@ -401,8 +282,7 @@ pub(crate) fn open_existing_db(path: &Path) -> Result<Connection> {
     open_connection(path, OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE)
 }
 
-pub(crate) const ORPHAN_EMBEDDINGS: &str =
-    "FROM vec_chunks WHERE NOT EXISTS (SELECT 1 FROM qa_chunks WHERE id = chunk_id)";
+pub(crate) const ORPHAN_EMBEDDINGS: &str = "FROM vec_chunks WHERE NOT EXISTS (SELECT 1 FROM qa_chunks WHERE qa_chunks.id = vec_chunks.rowid)";
 
 pub(crate) fn fix_orphan_embeddings(conn: &Connection) -> Result<usize> {
     Ok(conn.execute(&format!("DELETE {ORPHAN_EMBEDDINGS}"), [])?)
@@ -410,7 +290,8 @@ pub(crate) fn fix_orphan_embeddings(conn: &Connection) -> Result<usize> {
 
 #[cfg(test)]
 pub(crate) use tests::{
-    SESSIONS_V0_14, embeddings, open_v0_14_index, replace_with_float32_vectors, setup_test_db,
+    SESSIONS_V0_14, VECTOR_RANGE_CONTENT, VECTOR_RANGE_FORMS, embeddings,
+    seed_index_with_vector_ranges, setup_test_db,
 };
 #[cfg(test)]
 mod tests;

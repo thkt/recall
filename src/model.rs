@@ -43,8 +43,6 @@ pub struct ModelSpec {
     pub tokenizer_url: String,
     pub tokenizer_sha256: String,
     pub dimensions: usize,
-    pub query_prefix: String,
-    pub document_prefix: String,
     pub pooling: String,
     pub implementation: String,
 }
@@ -59,8 +57,6 @@ impl Default for ModelSpec {
             tokenizer_url: "https://huggingface.co/hotchpotch/bekko-static-embedding-v1/resolve/c18167b8f244c1bc6de21ce9b710bac8a29c4615/tokenizer.json".into(),
             tokenizer_sha256: "308823060352e35bf9fff6b42ef343f31cc68fa800e284568cc44e9cc0f70a73".into(),
             dimensions: EMBEDDING_DIMS,
-            query_prefix: String::new(),
-            document_prefix: String::new(),
             pooling: POOLING.into(),
             implementation: IMPLEMENTATION.into(),
         }
@@ -181,12 +177,9 @@ fn self_check(model: &dyn Embed) -> Result<()> {
 }
 
 fn load_verified(root: &Path) -> Result<Arc<dyn Embed>> {
-    let spec = selected();
     Ok(Arc::new(StaticEmbedding::load(
         &root.join(ARTIFACT_NAMES[0]),
         &root.join(ARTIFACT_NAMES[1]),
-        &spec.query_prefix,
-        &spec.document_prefix,
     )?))
 }
 
