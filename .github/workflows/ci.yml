@@ -75,7 +75,7 @@ jobs:
         run: ast-grep scan --error src tests benchmarks verification
 
       - name: Install nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-nextest
 
@@ -111,7 +111,7 @@ jobs:
         run: find vendor -exec touch -h -t 202001010000 {} +
 
       - name: Install coverage tools
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-llvm-cov,cargo-nextest
 
@@ -216,7 +216,7 @@ jobs:
           submodules: recursive
 
       - name: Install cargo-deny and cargo-audit
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-deny,cargo-audit
 
