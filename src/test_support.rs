@@ -10,6 +10,7 @@ pub(crate) mod permissions;
 use std::borrow::Borrow;
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::panic::catch_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -166,10 +167,19 @@ impl<F: Fn(&str) -> Result<Vec<f32>, EmbedError> + Send + Sync> Embed for QueryE
 }
 
 #[test]
-#[should_panic(expected = "this test embedder only supports queries")]
 fn query_embedder_rejects_document_batches() {
-    let embedder = QueryEmbedder(|_: &str| Ok(Vec::new()));
-    let _ = embedder.embed_documents_batch(&["document"]);
+    let embedder = QueryEmbedder(|_: &str| Ok(vec![1.0]));
+    assert_eq!(embedder.embed_query("query").unwrap(), [1.0]);
+    let payload = catch_unwind(|| embedder.embed_documents_batch(&["document"]))
+        .err()
+        .expect("document batches must panic");
+    let message = payload
+        .downcast_ref::<&str>()
+        .expect("literal panic message");
+    assert!(
+        message.contains("this test embedder only supports queries"),
+        "{message}"
+    );
 }
 
 pub(crate) fn failing_model() -> Arc<dyn Embed> {
