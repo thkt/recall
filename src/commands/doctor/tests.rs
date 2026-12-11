@@ -62,9 +62,9 @@ fn assert_report(out: &CommandOutput, expected: &Value) {
 }
 
 impl FakeHost {
-    fn broken_probe() -> Self {
+    fn broken_load() -> Self {
         Self {
-            probe_result: || anyhow::bail!("probe failed"),
+            model: || anyhow::bail!("load failed"),
             ..Self::healthy()
         }
     }
@@ -76,10 +76,8 @@ impl FakeHost {
         recover: impl FnOnce() -> Result<(), RecallError>,
     ) -> CommandOutput {
         let root = path.parent().unwrap();
-        self.serve(root, &root.join("probe"), |host| {
-            run_doctor(false, fix, path, host, recover)
-        })
-        .unwrap()
+        self.serve(root, |host| run_doctor(false, fix, path, host, recover))
+            .unwrap()
     }
 }
 
@@ -159,11 +157,11 @@ fn a_failed_repair_reports_degraded_health_and_preserves_vector_bytes_and_note_o
             (FakeHost::healthy(), true, None),
             (FakeHost::not_installed(), false, None),
             (
-                FakeHost::broken_probe(),
+                FakeHost::broken_load(),
                 true,
                 Some("model not loadable: model probe failed"),
             ),
-            (narrow, true, Some("embedding width 767 != expected 768")),
+            (narrow, true, Some("embedding width 511 != expected 512")),
             (
                 failed_query,
                 true,
@@ -177,7 +175,7 @@ fn a_failed_repair_reports_degraded_health_and_preserves_vector_bytes_and_note_o
             assert_report(&host.diagnose(&path, false, no_recover), &before);
             for (fetch, retryable) in [
                 (
-                    Err(RecallError::Internal("GPU backend unavailable".into())),
+                    Err(RecallError::Internal("model verification refused".into())),
                     false,
                 ),
                 (
@@ -196,7 +194,7 @@ fn a_failed_repair_reports_degraded_health_and_preserves_vector_bytes_and_note_o
                     seed_orphan_vector(&db::open_existing_db(&path).unwrap());
                 }
                 let recover = !installed || fault.is_some();
-                let probe_count =
+                let load_count =
                     usize::from(installed) * (1 + usize::from(recover && fetch.is_ok()));
                 if recover {
                     let message = fetch
@@ -213,12 +211,12 @@ fn a_failed_repair_reports_degraded_health_and_preserves_vector_bytes_and_note_o
                     json!({"orphan_embeddings": (!read_only).then_some(1)});
                 expected["data"]["model_recovered"] = json!(recover.then_some(false));
                 expected["data"]["model_recovery_retryable"] = json!(recover.then_some(retryable));
-                let probes = host.probes.load();
+                let loads = host.loads.load();
                 let out = host.diagnose(&path, true, || {
                     assert!(recover, "a healthy model must not be fetched");
                     fetch
                 });
-                assert_eq!(host.probes.load() - probes, probe_count);
+                assert_eq!(host.loads.load() - loads, load_count);
                 assert_eq!(embeddings(&reader), original);
                 assert_report(&out, &expected);
             }
@@ -276,10 +274,10 @@ fn doctor_skips_a_missing_index_and_prints_the_path_of_a_healthy_index_in_verbos
         !db_path.exists(),
         "doctor must not create the database while diagnosing"
     );
-    assert_eq!(host.probes.load(), 0, "a missing index loads no model");
+    assert_eq!(host.loads.load(), 0, "a missing index loads no model");
     seed_healthy_index(&open_or_create_db(&db_path).unwrap());
     let out = host
-        .serve(db_dir.path(), &db_dir.path().join("probe"), |host| {
+        .serve(db_dir.path(), |host| {
             run_doctor(true, false, &db_path, host, no_recover)
         })
         .unwrap();

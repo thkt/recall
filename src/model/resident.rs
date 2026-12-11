@@ -162,7 +162,7 @@ mod tests {
     fn resident_serves_embeddings_over_a_private_socket() {
         if env::var_os("__RECALL_RESIDENT_TEST").is_none() {
             let dir = tempfile::tempdir_in("/tmp").unwrap();
-            fs::write(dir.path().join("model.gguf"), b"test weights").unwrap();
+            fs::write(dir.path().join("model.safetensors"), b"test weights").unwrap();
             fs::write(dir.path().join("tokenizer.json"), b"{}").unwrap();
             let status = test_process(
                 "model::resident::tests::resident_serves_embeddings_over_a_private_socket",
@@ -182,7 +182,7 @@ mod tests {
                 model: || Ok(Arc::new(MockEmbedder::failing_on(["bad input"]))),
                 ..FakeHost::healthy()
             };
-            host.serve(&root, &root.join("records"), serve).unwrap();
+            host.serve(&root, serve).unwrap();
         });
         let client = wait_for(10, || {
             let client = connect();

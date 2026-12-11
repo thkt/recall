@@ -28,7 +28,7 @@ fn reported_errors_preserve_the_exit_code_message_hint_and_retry_policy() {
     let unknown = (104, "UNKNOWN", None);
 
     let msg = "日本語\"";
-    assert!(verify_download(Ok(()), || Ok(true)).is_ok());
+    assert!(verify_download(Ok(()), || Ok(())).is_ok());
     let typed = [
         (Usage(msg.into()), msg, usage),
         (QuerySyntax(msg.into()), msg, syntax),
@@ -47,11 +47,6 @@ fn reported_errors_preserve_the_exit_code_message_hint_and_retry_policy() {
             verify_download(Ok(()), || Err(anyhow::anyhow!("corrupt"))).unwrap_err(),
             "model probe failed: corrupt",
             retry,
-        ),
-        (
-            verify_download(Ok(()), || Ok(false)).unwrap_err(),
-            "backend unavailable",
-            internal,
         ),
     ];
     let other: [(anyhow::Error, &str, _); 4] = [

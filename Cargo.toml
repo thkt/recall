@@ -24,7 +24,6 @@ clap = { version = "4.6.1", features = ["derive", "env"] }
 itertools = "0.14"
 percent-encoding = "2.3"
 libc = "0.2.191"
-llama-cpp-2 = { path = "vendor/llama-cpp-2", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled"] }
 sqlite-vec = "=0.1.9"
 serde = { version = "1.0.228", features = ["derive"] }
@@ -38,13 +37,10 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 thiserror = "2"
 # Codex compresses older session logs to `.jsonl.zst`; zstd-sys builds libzstd from source and links it statically.
 zstd = { version = "0.14.3", default-features = false }
-self_cell = "1"
 
 [dev-dependencies]
 crossbeam-utils = "0.8"
 stateright = "=0.31.0"
-# Reads `APPLIED_PATCHES` to check the linked llama.cpp build carries the patches.
-llama-cpp-sys-2 = { path = "vendor/llama-cpp-sys-2", default-features = false }
 tempfile = "3"
 
 [lints.rust]

@@ -55,7 +55,7 @@ fn a_missing_path_becomes_an_empty_then_current_index_and_reopen_removes_obsolet
         table_def(&conn, "vec_chunks")
             .unwrap()
             .unwrap()
-            .contains("embedding INT8[768]")
+            .contains("embedding INT8[512]")
     );
     assert_eq!(vector_storage(&conn).unwrap(), VectorStorage::Int8);
     let objects = "SELECT type || ' ' || name FROM sqlite_master ORDER BY type, name";
@@ -176,7 +176,7 @@ pub(crate) const SESSIONS_V0_14: &str = "CREATE TABLE sessions (session_id TEXT 
 const CHUNKS_V0_14: &str = "id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, \
      content TEXT NOT NULL, timestamp INTEGER, src_rowid_lo INTEGER, src_rowid_hi INTEGER, \
      generation INTEGER NOT NULL DEFAULT 0";
-const FLOAT_VECTOR_TABLE: &str = "CREATE VIRTUAL TABLE vec_chunks USING vec0(embedding FLOAT[768], +chunk_id INTEGER, +sub_idx INTEGER);";
+const FLOAT_VECTOR_TABLE: &str = "CREATE VIRTUAL TABLE vec_chunks USING vec0(embedding FLOAT[512], +chunk_id INTEGER, +sub_idx INTEGER);";
 const SUPPORT_TABLES_V0_14: &str = "CREATE TABLE parse_diagnostics (
          file_path TEXT PRIMARY KEY, source TEXT NOT NULL,
          invalid_json_lines INTEGER NOT NULL DEFAULT 0,
@@ -564,7 +564,7 @@ fn failed_vector_migration_preserves_the_original_table_and_all_its_rows() {
             Value::Blob(_) if conflict => assert!(error.to_string().contains("_info"), "{error}"),
             Value::Blob(_) => assert_eq!(
                 error.to_string(),
-                "a stored embedding holds 3 bytes, not 768 float32 values"
+                "a stored embedding holds 3 bytes, not 512 float32 values"
             ),
             _ => assert!(
                 matches!(
