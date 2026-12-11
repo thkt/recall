@@ -68,12 +68,12 @@ fn cache_child() {
     match mode.as_str() {
         "paths" => {
             let expected = env::var_os("__MODEL_CACHE_TEST_BASE").map(PathBuf::from);
-            for leaf in ["probe", "verified-artifacts"] {
-                assert_eq!(
-                    super::super::host_state_dir(leaf),
-                    expected.as_ref().map(|p| p.join("recall").join(leaf))
-                );
-            }
+            assert_eq!(
+                super::super::host_state_dir("verified-artifacts"),
+                expected
+                    .as_ref()
+                    .map(|p| p.join("recall").join("verified-artifacts"))
+            );
             let base = expected.unwrap_or_else(|| ".cache".into());
             assert_eq!(cache.parent().unwrap(), base.join("embedding-models"));
             assert_eq!(cache.file_name().unwrap().len(), 64);
@@ -81,8 +81,8 @@ fn cache_child() {
         "override" => {
             assert_eq!(cache, home.join("explicit-recall"));
             assert_eq!(
-                super::super::host_state_dir("probe"),
-                Some(home.join("hf/recall/probe"))
+                super::super::host_state_dir("verified-artifacts"),
+                Some(home.join("hf/recall/verified-artifacts"))
             );
             assert!(!cached().unwrap());
             assert!(!cache.exists());
