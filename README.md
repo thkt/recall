@@ -27,8 +27,6 @@ Uppercase `AND`, `OR` and `NOT` match within a message. To search for a literal 
 
 ## Index
 
-For frequent updates, run `recall model serve` in a separate terminal after downloading the model. Once it prints “Model ready”, run `recall index` as usual. Each update reuses the loaded model and waits for the new embeddings to be saved. Press Ctrl-C in the server terminal to release the model.
-
 | Logs | Default directory | Override |
 | --- | --- | --- |
 | Claude Code | `~/.claude/projects` or `$CLAUDE_CONFIG_DIR/projects` | `RECALL_CLAUDE_DIR` |

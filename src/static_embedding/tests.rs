@@ -109,9 +109,10 @@ fn unit(components: &[(usize, f32)]) -> Vec<f32> {
 }
 
 fn document(model: &StaticEmbedding, text: &str) -> Vec<f32> {
-    let mut chunks = model.embed_document(text).unwrap().into_chunks();
+    let embedding = model.embed_document(text).unwrap();
+    let chunks = embedding.chunks();
     assert_eq!(chunks.len(), 1, "{text:?}");
-    chunks.pop().unwrap()
+    chunks[0].clone()
 }
 
 #[test]
@@ -187,19 +188,12 @@ fn a_batch_returns_one_vector_per_text_in_order_across_threads() {
         .cycle()
         .take(70)
         .collect();
-    let batch = model
-        .embed_documents_batch(&texts, &EmbedOptions::default())
-        .unwrap();
+    let batch = model.embed_documents_batch(&texts).unwrap();
     assert_eq!(batch.len(), texts.len());
     for (embedding, text) in batch.iter().zip(&texts) {
         assert_eq!(embedding.chunks(), [document(&model, text)], "{text:?}");
     }
-    assert!(
-        model
-            .embed_documents_batch(&[], &EmbedOptions::default())
-            .unwrap()
-            .is_empty()
-    );
+    assert!(model.embed_documents_batch(&[]).unwrap().is_empty());
 }
 
 #[test]
@@ -293,8 +287,7 @@ fn every_indexed_chunk_is_stored_as_one_nonzero_512_wide_vector() {
         conn.seed_chunk(id, text);
     }
     let observer = Observer::with_reporter(|_, _| {});
-    let result =
-        embed_pending_observed(&mut conn, &model, &EmbedOptions::default(), &observer).unwrap();
+    let result = embed_pending_observed(&mut conn, &model, &observer).unwrap();
     assert_eq!((result.embedded, result.failed_count), (texts.len(), 0));
     assert_eq!(pending_count(&conn).unwrap(), 0);
     let stored: Vec<(i64, i64, Vec<u8>)> = conn

@@ -1,4 +1,4 @@
-use crate::embedding::{ChunkedEmbedding, EMBEDDING_DIMS, Embed, EmbedError, EmbedOptions};
+use crate::embedding::{ChunkedEmbedding, EMBEDDING_DIMS, Embed, EmbedError};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -155,11 +155,7 @@ impl Embed for StaticEmbedding {
         Ok(self.pool(&ids)?)
     }
 
-    fn embed_documents_batch(
-        &self,
-        texts: &[&str],
-        _: &EmbedOptions,
-    ) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
+    fn embed_documents_batch(&self, texts: &[&str]) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
         let threads = thread::available_parallelism().map_or(1, NonZeroUsize::get);
         let per_thread = texts.len().div_ceil(threads).max(1);
         let parts = thread::scope(|scope| {

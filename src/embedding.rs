@@ -1,7 +1,3 @@
-use std::time::Duration;
-
-use clap::builder::TypedValueParser as _;
-
 pub const EMBEDDING_DIMS: usize = 512;
 
 #[derive(Debug, thiserror::Error)]
@@ -22,27 +18,9 @@ impl ChunkedEmbedding {
         }
         Ok(Self(chunks))
     }
-    pub fn into_chunks(self) -> Vec<Vec<f32>> {
-        self.0
-    }
     pub fn chunks(&self) -> &[Vec<f32>] {
         &self.0
     }
-}
-
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, clap::Args,
-)]
-pub struct EmbedOptions {
-    /// Forward-pass token budget override for GPU encoders; the bundled
-    /// static encoder runs on the CPU and ignores it.
-    #[arg(long, env = "RECALL_TOKEN_BUDGET")]
-    pub token_budget: Option<usize>,
-
-    /// Pause (in milliseconds) after each GPU forward pass for GPU encoders;
-    /// the bundled static encoder runs on the CPU and ignores it.
-    #[arg(value_name = "FORWARD_PAUSE_MS", long = "forward-pause-ms", env = "RECALL_FORWARD_PAUSE_MS", value_parser = clap::value_parser!(u64).map(Duration::from_millis))]
-    pub forward_pause: Option<Duration>,
 }
 
 pub trait Embed: Send + Sync {
@@ -51,15 +29,11 @@ pub trait Embed: Send + Sync {
     }
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbedError>;
     fn embed_document(&self, text: &str) -> Result<ChunkedEmbedding, EmbedError> {
-        self.embed_documents_batch(&[text], &EmbedOptions::default())?
+        self.embed_documents_batch(&[text])?
             .pop()
             .ok_or(EmbedError::EmptySequence)
     }
-    fn embed_documents_batch(
-        &self,
-        texts: &[&str],
-        options: &EmbedOptions,
-    ) -> Result<Vec<ChunkedEmbedding>, EmbedError>;
+    fn embed_documents_batch(&self, texts: &[&str]) -> Result<Vec<ChunkedEmbedding>, EmbedError>;
 }
 
 #[cfg(test)]

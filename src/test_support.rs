@@ -10,6 +10,7 @@ pub(crate) mod permissions;
 use std::borrow::Borrow;
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::panic::catch_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -23,7 +24,7 @@ use tracing::subscriber::with_default;
 
 use crate::commands::open_or_create_db;
 use crate::commands::search::SearchArgs;
-use crate::embedding::{ChunkedEmbedding, Embed, EmbedError, EmbedOptions};
+use crate::embedding::{ChunkedEmbedding, Embed, EmbedError};
 use crate::envelope::CommandOutput;
 use crate::indexer::{FileParseDiagnostics, IndexOptions};
 use crate::model::EmbedderLoad;
@@ -160,13 +161,25 @@ impl<F: Fn(&str) -> Result<Vec<f32>, EmbedError> + Send + Sync> Embed for QueryE
         (self.0)(text)
     }
 
-    fn embed_documents_batch(
-        &self,
-        _: &[&str],
-        _: &EmbedOptions,
-    ) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
+    fn embed_documents_batch(&self, _: &[&str]) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
         unreachable!("this test embedder only supports queries")
     }
+}
+
+#[test]
+fn query_embedder_rejects_document_batches() {
+    let embedder = QueryEmbedder(|_: &str| Ok(vec![1.0]));
+    assert_eq!(embedder.embed_query("query").unwrap(), [1.0]);
+    let payload = catch_unwind(|| embedder.embed_documents_batch(&["document"]))
+        .err()
+        .expect("document batches must panic");
+    let message = payload
+        .downcast_ref::<&str>()
+        .expect("literal panic message");
+    assert!(
+        message.contains("this test embedder only supports queries"),
+        "{message}"
+    );
 }
 
 pub(crate) fn failing_model() -> Arc<dyn Embed> {

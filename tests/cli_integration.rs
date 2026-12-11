@@ -115,6 +115,29 @@ fn parse_errors_and_help_keep_their_streams_even_in_json_mode() {
     }
 }
 
+#[test]
+fn removed_model_server_and_gpu_options_are_rejected_as_usage_errors() {
+    let dir = TempDir::new().unwrap();
+    for (args, error) in [
+        (
+            &["model", "serve"][..],
+            "error: unrecognized subcommand 'serve'\n",
+        ),
+        (
+            &["index", "--token-budget", "2048"],
+            "error: unexpected argument '--token-budget' found\n",
+        ),
+        (
+            &["rebuild", "--forward-pause-ms", "700"],
+            "error: unexpected argument '--forward-pause-ms' found\n",
+        ),
+    ] {
+        let (stdout, stderr) = output_at(recall(dir.path()).args(args), 64);
+        assert!(stdout.is_empty(), "{args:?}: {stdout}");
+        assert!(stderr.starts_with(error), "{args:?}: {stderr}");
+    }
+}
+
 fn assert_preview(cmd: &mut Command, rows: &[(&str, &str, &str)], diagnostic: &str) {
     let classified = rows.len();
     let automated = rows

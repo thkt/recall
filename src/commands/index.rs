@@ -8,14 +8,13 @@ use serde_json::{Value, json};
 use crate::commands::{open_or_create_db, resolve_db_path, search_degraded_note};
 use crate::db::{compact_and_checkpoint, fix_orphan_embeddings};
 use crate::envelope::{CommandOutput, Note};
-use crate::model::{DegradedReason, EmbedderLoad, ModelHost, probe_failure, resident};
+use crate::model::{DegradedReason, EmbedderLoad, ModelHost, probe_failure};
 use crate::runtime::{home_dir, info, warning};
 use crate::{ansi, embedder, index_observer, indexer};
 
 pub(crate) fn index_and_report(
     db_path: &Option<PathBuf>,
     force: bool,
-    options: embedder::EmbedOptions,
     host: &ModelHost<'_>,
 ) -> Result<CommandOutput> {
     let home = home_dir().context("Could not determine home directory")?;
@@ -23,13 +22,7 @@ pub(crate) fn index_and_report(
     index_and_report_observed(
         db_path,
         &opts,
-        || {
-            if !force && let Some(model) = resident::connect() {
-                return Ok(model);
-            }
-            index_embedder(host)
-        },
-        options,
+        || index_embedder(host),
         index_observer::Observer::stderr(),
     )
 }
@@ -132,7 +125,6 @@ pub(crate) fn index_and_report_observed(
     db_path: &Option<PathBuf>,
     opts: &indexer::IndexOptions,
     load_embedder: impl FnOnce() -> EmbedderLoad,
-    embed_options: embedder::EmbedOptions,
     observer: index_observer::Observer,
 ) -> Result<CommandOutput> {
     let pipeline = observer.stage("total");
@@ -173,7 +165,6 @@ pub(crate) fn index_and_report_observed(
         Ok(embedder) => Ok(embedder::embed_pending_observed(
             &mut conn,
             embedder.as_ref(),
-            &embed_options,
             &observer,
         )?),
         Err(reason) => {
