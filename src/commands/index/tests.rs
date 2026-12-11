@@ -1,7 +1,6 @@
 use crate::test_support::TestSql as _;
 use crate::test_support::claude::question as question_record;
 use crate::test_support::diagnostic;
-use clap::Parser as _;
 use std::sync::Arc;
 use std::time::Duration;
 mod compaction;
@@ -49,10 +48,6 @@ fn index_and_rebuild_keep_current_text_searchable_with_or_without_embeddings() {
             });
             let vectors = embeddings(&index.db());
             let expected = if available {
-                assert_eq!(
-                    model.captured_batch_options(),
-                    [embedder::EmbedOptions::default()]
-                );
                 assert_eq!(vectors.len(), 1);
                 assert_ne!(vectors[0].1, ORPHAN_ID);
                 assert!(matches!(vectors[0], (_, _, Some(0), Blob(_))));
@@ -93,13 +88,7 @@ impl SessionLogs {
         model: impl FnOnce() -> EmbedderLoad,
         observer: index_observer::Observer,
     ) -> Result<CommandOutput> {
-        index_and_report_observed(
-            &Some(self.db_path()),
-            &self.opts(force),
-            model,
-            embedder::EmbedOptions::default(),
-            observer,
-        )
+        index_and_report_observed(&Some(self.db_path()), &self.opts(force), model, observer)
     }
 
     fn db(&self) -> Connection {
@@ -189,31 +178,13 @@ fn index_reports_failed_inference_keeps_searchable_text_and_retries_only_the_pen
         log.push_str(&turn(pending));
         fs::write(index.claude.join("s1.jsonl"), log).unwrap();
         let embedder = Arc::new(embedder::MockEmbedder::failing_on([pending]));
-        let cli = crate::Cli::try_parse_from([
-            "recall",
-            "index",
-            "--token-budget",
-            "2048",
-            "--forward-pause-ms",
-            "700",
-        ])
-        .unwrap();
-        let Some(crate::Command::Index(options)) = cli.command else {
-            unreachable!()
-        };
         let failed = index_and_report_observed(
             &Some(index.db_path()),
             &index.opts(false),
             || Ok(embedder.clone()),
-            options,
             index_observer::Observer::default(),
         )
         .unwrap();
-        let flags = embedder::EmbedOptions {
-            token_budget: Some(2048),
-            forward_pause: Some(Duration::from_millis(700)),
-        };
-        assert_eq!(embedder.captured_batch_options(), vec![flags; batches]);
         let saved = saved as u64;
         let bytes = preceding.len() as u64 * saved + pending.len() as u64;
         assert_eq!(

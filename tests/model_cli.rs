@@ -2,9 +2,6 @@ use serde_json::{Value, json};
 use std::{env, fs, path::Path, process::Command};
 use tempfile::TempDir;
 
-#[path = "support/child.rs"]
-mod child;
-
 #[path = "support/cli.rs"]
 mod cli;
 use cli::outcome;
@@ -161,54 +158,4 @@ fn public_model_cli_contract_no_shared_word_ranks_target_first_if_index_is_healt
     println!(
         "public model CLI: index degraded={degraded}; query without a shared word found {ids:?}"
     );
-}
-
-#[test]
-#[ignore = "requires explicitly staged pinned public artifacts; runs under CI coverage"]
-fn public_model_cli_contract_resident_model_indexes_an_append_before_semantic_search() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::Stdio;
-
-    let dir = TempDir::new_in("/tmp").unwrap();
-    let root = dir.path();
-    fixture(root);
-    let initial = public_json(root, &["index"]);
-    assert_eq!(initial["degraded"], false);
-    let mut server = child::spawn(
-        public_model_cli(root)
-            .args(["model", "serve"])
-            .stderr(Stdio::piped()),
-    );
-    let ready = BufReader::new(server.stderr.take().unwrap())
-        .lines()
-        .map(Result::unwrap)
-        .any(|line| line.starts_with("Model ready"));
-    assert!(ready);
-    let mut log = fs::OpenOptions::new()
-        .append(true)
-        .open(root.join("claude/public.jsonl"))
-        .unwrap();
-    writeln!(log, r#"{{"type":"user","message":{{"role":"user","content":"How do I reset a forgotten password?"}}}}"#).unwrap();
-    let (indexed, stderr) = cli::json_output(public_model_cli(root).args(["index", "--verbose"]));
-    assert!(stderr.contains("using resident embedding model"));
-    assert_eq!(indexed["degraded"], false);
-    assert_eq!(indexed["data"]["embedded"], 1);
-    assert_eq!(
-        indexed["data"]["observations"]["counts"]["embeddings_reused_committed"],
-        1
-    );
-    drop(server);
-    for query in ["forgotten password", "locked out after losing credentials"] {
-        let result = public_json(root, &["search", query]);
-        assert_eq!(result["degraded"], false);
-        let first = &result["data"]["results"][0];
-        assert_eq!(first["session_id"], "public");
-        assert!(
-            first["excerpt"]
-                .as_str()
-                .unwrap()
-                .contains("forgotten password")
-        );
-    }
-    assert_eq!(public_json(root, &["index"])["degraded"], false);
 }

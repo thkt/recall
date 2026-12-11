@@ -16,7 +16,7 @@ fn explicit_commands_and_search_shorthand_reach_the_cli_parser() {
     let parse = |args: &[&str]| parse_cli(args.iter().map(OsString::from).collect()).unwrap();
     assert_matches!(
         parse(&["recall", "rebuild"]).command,
-        Some(Command::Rebuild(_))
+        Some(Command::Rebuild)
     );
     for (args, fix) in [
         (&["recall", "doctor"][..], false),

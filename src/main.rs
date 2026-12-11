@@ -66,10 +66,10 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Parse, chunk, and embed new session logs (incremental).
-    Index(embedding::EmbedOptions),
+    Index,
     /// Re-parse and re-embed every present session; a missing or unreadable
     /// source root keeps its existing index.
-    Rebuild(embedding::EmbedOptions),
+    Rebuild,
     /// Manage the embedding model.
     #[command(subcommand)]
     Model(ModelCommand),
@@ -116,8 +116,6 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum ModelCommand {
-    /// Keep the model ready for incremental index commands until interrupted.
-    Serve,
     /// Download the embedding model and verify it loads.
     Download,
     /// Print the selected pinned manifest for archiving, updates, or rollback.
@@ -172,16 +170,8 @@ fn dispatch(
 ) -> Result<CommandOutput> {
     let db_path = || commands::resolve_db_path(&cli.db_path);
     match cli.command {
-        Some(Command::Index(options)) => {
-            commands::index::index_and_report(&cli.db_path, false, options, host)
-        }
-        Some(Command::Rebuild(options)) => {
-            commands::index::index_and_report(&cli.db_path, true, options, host)
-        }
-        Some(Command::Model(ModelCommand::Serve)) => {
-            model::resident::serve(host)?;
-            Ok(CommandOutput::ok(String::new(), serde_json::Value::Null))
-        }
+        Some(Command::Index) => commands::index::index_and_report(&cli.db_path, false, host),
+        Some(Command::Rebuild) => commands::index::index_and_report(&cli.db_path, true, host),
         Some(Command::Model(ModelCommand::Download)) => {
             download()?;
             Ok(CommandOutput::ok(String::new(), serde_json::Value::Null))

@@ -23,7 +23,7 @@ use tracing::subscriber::with_default;
 
 use crate::commands::open_or_create_db;
 use crate::commands::search::SearchArgs;
-use crate::embedding::{ChunkedEmbedding, Embed, EmbedError, EmbedOptions};
+use crate::embedding::{ChunkedEmbedding, Embed, EmbedError};
 use crate::envelope::CommandOutput;
 use crate::indexer::{FileParseDiagnostics, IndexOptions};
 use crate::model::EmbedderLoad;
@@ -160,11 +160,7 @@ impl<F: Fn(&str) -> Result<Vec<f32>, EmbedError> + Send + Sync> Embed for QueryE
         (self.0)(text)
     }
 
-    fn embed_documents_batch(
-        &self,
-        _: &[&str],
-        _: &EmbedOptions,
-    ) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
+    fn embed_documents_batch(&self, _: &[&str]) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
         unreachable!("this test embedder only supports queries")
     }
 }

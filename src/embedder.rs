@@ -12,8 +12,6 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::index_observer::Observer;
 
-pub(crate) use crate::embedding::EmbedOptions;
-
 #[derive(Default, serde::Serialize)]
 pub(crate) struct EmbedResult {
     pub embedded: usize,
@@ -50,7 +48,6 @@ pub(crate) fn quantize_int8(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
 struct BatchEmbedder<'a> {
     conn: &'a mut Connection,
     embedder: &'a dyn Embed,
-    options: &'a EmbedOptions,
     observer: &'a Observer,
     first_save_error: Option<anyhow::Error>,
 }
@@ -72,7 +69,7 @@ impl BatchEmbedder<'_> {
         let inference = self.observer.stage("inference");
         let vectors = self
             .embedder
-            .embed_documents_batch(&texts, self.options)
+            .embed_documents_batch(&texts)
             .ok()
             .filter(|vectors| vectors.len() == texts.len());
         inference.finish(if vectors.is_some() {
@@ -221,7 +218,6 @@ fn load_page<'a>(
 pub(crate) fn embed_pending_observed(
     conn: &mut Connection,
     embedder: &dyn Embed,
-    options: &EmbedOptions,
     observer: &Observer,
 ) -> Result<EmbedResult> {
     let extraction = observer.stage("pending_extraction");
@@ -240,7 +236,6 @@ pub(crate) fn embed_pending_observed(
     let mut run = BatchEmbedder {
         conn,
         embedder,
-        options,
         observer,
         first_save_error: None,
     };

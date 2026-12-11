@@ -25,7 +25,7 @@ fn observe(
     embedder: &dyn Embed,
     observer: &Observer,
 ) -> Result<EmbedResult> {
-    embed_pending_observed(conn, embedder, &EmbedOptions::default(), observer)
+    embed_pending_observed(conn, embedder, observer)
 }
 
 fn recording_commits(
@@ -91,7 +91,6 @@ pub(crate) struct MockEmbedder<F = fn(&mut Vec<ChunkedEmbedding>)> {
     fail_after: Option<usize>,
     max_batch: usize,
     fail_on_texts: Vec<&'static str>,
-    captured_options: Mutex<Vec<EmbedOptions>>,
     vectors_per_text: usize,
 }
 
@@ -107,7 +106,6 @@ impl MockEmbedder {
             fail_after: None,
             max_batch: usize::MAX,
             fail_on_texts: Vec::new(),
-            captured_options: Mutex::new(Vec::new()),
             vectors_per_text: 1,
         }
     }
@@ -135,10 +133,6 @@ impl MockEmbedder {
 
     pub(crate) fn calls(&self) -> usize {
         self.call_count.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn captured_batch_options(&self) -> Vec<EmbedOptions> {
-        self.captured_options.lock().unwrap().clone()
     }
 
     pub(crate) fn deterministic_vector(text: &str) -> Vec<f32> {
@@ -178,12 +172,7 @@ impl<F: Fn(&mut Vec<ChunkedEmbedding>) + Send + Sync> Embed for MockEmbedder<F> 
         ChunkedEmbedding::try_new(chunks)
     }
 
-    fn embed_documents_batch(
-        &self,
-        texts: &[&str],
-        options: &EmbedOptions,
-    ) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
-        self.captured_options.lock().unwrap().push(*options);
+    fn embed_documents_batch(&self, texts: &[&str]) -> Result<Vec<ChunkedEmbedding>, EmbedError> {
         if texts.len() > self.max_batch {
             return Err(anyhow::anyhow!("batch too large").into());
         }
@@ -425,7 +414,6 @@ fn overlapping_index_processes_keep_vectors_for_the_replacement_text() {
             &Some(root.join("race.db")),
             &IndexOptions::for_roots(&root.join("claude"), &root.join("codex"), true),
             || Ok(embedder),
-            EmbedOptions::default(),
             Observer::stderr(),
         )
         .unwrap();

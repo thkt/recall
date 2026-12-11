@@ -13,8 +13,6 @@ pub fn isolated_cli(dir: &Path, db: &str, model: &str) -> Command {
         .env("RECALL_CODEX_DIR", dir.join("codex"))
         .env_remove("RECALL_CODEX_ARCHIVED_DIR")
         .env_remove("CLAUDE_CONFIG_DIR")
-        .env_remove("RECALL_TOKEN_BUDGET")
-        .env_remove("RECALL_FORWARD_PAUSE_MS")
         .env("XDG_DATA_HOME", dir.join("data"))
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .env("HF_HOME", dir.join("hf"))
