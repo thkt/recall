@@ -89,32 +89,33 @@ pub(crate) fn run_search_with(
         return Ok(search_idle_output().with_degraded_note(index.stale_note));
     }
 
-    let identity = query.as_ref().map(|_| model::check_selected_index(conn));
-
-    let (outcome, model_note) = thread::scope(|scope| {
-        let loading = matches!(identity, Some(Ok(()))).then(|| scope.spawn(load_embedder));
-        let load = LazyCell::new(|| {
-            loading.map(|handle| {
-                handle
+    let query = query.as_deref();
+    let text_only = || search::search_awaiting_embedder(conn, query, &options, || None);
+    let mut notes = Vec::new();
+    let outcome = match query.map(|_| model::check_selected_index(conn)) {
+        None => text_only(),
+        Some(Err(error)) => {
+            notes.push(identity_mismatch_note(&error));
+            text_only()
+        }
+        Some(Ok(())) => thread::scope(|scope| {
+            let loading = scope.spawn(load_embedder);
+            let load = LazyCell::new(|| {
+                loading
                     .join()
                     .unwrap_or_else(|payload| panic::resume_unwind(payload))
-            })
-        });
-        let outcome = search::search_awaiting_embedder(conn, query.as_deref(), &options, || {
-            load.as_ref()?.as_deref().ok()
-        });
-        let note = match (identity, &*load) {
-            (Some(Err(error)), _) => Some(identity_mismatch_note(&error)),
-            (_, Some(Err(reason))) => Some(Note::shown(format!(
-                "semantic search unavailable: {}",
-                reason.user_note()
-            ))),
-            _ => None,
-        };
-        (outcome, note)
-    });
-    let outcome = outcome?;
-    let mut notes: Vec<_> = model_note.into_iter().collect();
+            });
+            let outcome =
+                search::search_awaiting_embedder(conn, query, &options, || load.as_deref().ok());
+            if let Err(reason) = &*load {
+                notes.push(Note::shown(format!(
+                    "semantic search unavailable: {}",
+                    reason.user_note()
+                )));
+            }
+            outcome
+        }),
+    }?;
     let results = outcome.results;
 
     if outcome.vec_degraded {
@@ -129,7 +130,7 @@ pub(crate) fn run_search_with(
         ));
     }
 
-    let automated = search::count_excluded_automated(conn, query.as_deref(), &options).unwrap_or(0);
+    let automated = search::count_excluded_automated(conn, query, &options).unwrap_or(0);
     let (markdown, data) = render_results(results)?;
     let mut output = CommandOutput::with_warnings(markdown, data, notes);
     if automated > 0 {
