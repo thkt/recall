@@ -16,7 +16,7 @@ use crate::db;
 use crate::output::render_text_notes;
 use crate::test_support::{
     QueryEmbedder, bare_empty_db, claude, command_index, expected_s1, failing_model, mock_loader,
-    search_command, seed_healthy_index, seed_text_vector,
+    search_command, seed_healthy_index, seed_text_vector, test_process,
 };
 
 use super::*;
@@ -236,6 +236,17 @@ fn a_skipped_session_degrades_search_only_if_it_could_reach_the_cutoff() {
 
 #[test]
 fn text_search_starts_before_model_loading_finishes_and_shows_vector_only_matches() {
+    const CHILD: &str = "__RECALL_PARALLEL_SEARCH_CHILD";
+    if env::var_os(CHILD).is_none() {
+        let test = "commands::search::tests::text_search_starts_before_model_loading_finishes_and_shows_vector_only_matches";
+        let output = test_process(test).env(CHILD, "1").output().unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains(test),
+            "{output:?}"
+        );
+        return;
+    }
+
     let id = "0f9e8d7c-6b5a-4321-fedc-ba9876543210";
     let (_dir, path) = command_index(|conn| {
         conn.run(
