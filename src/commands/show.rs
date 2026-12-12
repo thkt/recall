@@ -34,20 +34,14 @@ fn render_messages(
     window: Option<&Window>,
     markdown: &mut String,
 ) -> Result<serde_json::Value> {
-    let (columns, [rowid, role, text]) = if window.is_some() {
-        ("rowid, role, text", [0, 1, 2])
-    } else {
-        ("role, text, rowid", [2, 0, 1])
-    };
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {columns} FROM messages WHERE session_id = ?1 ORDER BY rowid"
-    ))?;
+    let mut stmt = conn
+        .prepare("SELECT rowid, role, text FROM messages WHERE session_id = ?1 ORDER BY rowid")?;
     let mut rows = stmt.query([session_id])?;
     let mut messages = Vec::new();
     let mut preceding = VecDeque::new();
     let mut remaining = 0;
     while let Some(record) = rows.next()? {
-        let row: (i64, String, String) = (record.get(rowid)?, record.get(role)?, record.get(text)?);
+        let row: (i64, String, String) = record.try_into()?;
         if let Some(Window { bounds, radius }) = window {
             if row.0 < *bounds.start() {
                 preceding.push_back(row);

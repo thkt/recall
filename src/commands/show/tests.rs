@@ -208,12 +208,12 @@ fn show_resolves_session_prefixes_and_renders_control_characters_in_all_views() 
 }
 
 #[test]
-fn unreadable_saved_messages_keep_the_full_and_windowed_column_diagnostics() {
+fn unreadable_saved_messages_report_the_same_column_in_both_views() {
     let (_dir, conn) = db::setup_test_db();
     conn.seed_session("s1");
     conn.batch("INSERT INTO messages (rowid, session_id, role, text) VALUES (1, 's1', 'user', 'q'), (2, 's1', 'assistant', 'outside');
         INSERT INTO qa_chunks (id, session_id, content, src_rowid_lo, src_rowid_hi) VALUES (1, 's1', 'q', 1, 1);");
-    for (bad_row, column, position) in [(2, "role", 0), (2, "text", 1), (0, "text", 1)] {
+    for (bad_row, column, index) in [(2, "role", 1), (2, "text", 2), (0, "text", 2)] {
         conn.run(
             "UPDATE messages SET rowid=?1 WHERE text='outside'",
             [bad_row],
@@ -221,7 +221,7 @@ fn unreadable_saved_messages_keep_the_full_and_windowed_column_diagnostics() {
         conn.batch(&format!(
             "UPDATE messages SET {column} = NULL WHERE rowid={bad_row}"
         ));
-        for (chunk, index) in [(None, position), (Some(1), position + 1)] {
+        for chunk in [None, Some(1)] {
             let error = show(&conn, "s1", chunk, 0, false).unwrap_err();
             assert_eq!(
                 error.to_string(),
