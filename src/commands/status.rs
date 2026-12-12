@@ -57,7 +57,7 @@ pub(crate) fn run_status_with(
         writeln!(markdown, "DB: {}", path.display())?;
     }
 
-    let mismatch = model::check_index(conn, &model::selected().identity()).err();
+    let mismatch = model::check_selected_index(conn).err();
     Ok(
         CommandOutput::ok(markdown, counts(sessions, chunks, embedded))
             .with_degraded_note(index.stale_note)

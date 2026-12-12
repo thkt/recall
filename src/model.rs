@@ -1,4 +1,4 @@
-use crate::db::read_scalar;
+use crate::db::{read_scalar, table_def};
 use crate::error::RecallError;
 use crate::{
     embedding::{EMBEDDING_DIMS, Embed},
@@ -26,7 +26,6 @@ use digest::sha256_hex;
 mod record;
 use artifact_record::resolve_artifacts;
 pub(crate) use artifact_record::{ArtifactCheck, ResolvedArtifacts};
-use record::host_state_dir;
 
 const ARTIFACT_NAMES: [&str; 2] = ["model.safetensors", "tokenizer.json"];
 const POOLING: &str = "sum-l2-including-unk";
@@ -230,7 +229,7 @@ fn resolve_on_host(check: ArtifactCheck) -> Result<ResolvedArtifacts, DegradedRe
         check,
         &root,
         selected(),
-        host_state_dir("verified-artifacts").as_deref(),
+        cache::verified_artifacts_dir().as_deref(),
         |root, spec| timed("artifact sha256", || cache::cached_artifacts(spec, root)),
     )
 }
@@ -253,7 +252,6 @@ fn install_artifact(root: &Path, name: &str, expected: &str, mut reader: impl Re
         file.sync_all()?;
         verify_checksum(&temp, expected, "download")
     })
-    .map(drop)
 }
 
 pub(crate) fn download_and_verify_model() -> Result<(), RecallError> {
@@ -281,13 +279,12 @@ pub enum IndexIdentityError {
     Unreadable(#[from] rusqlite::Error),
 }
 
-pub fn check_index(conn: &Connection, fingerprint: &str) -> Result<(), IndexIdentityError> {
-    let vectors: Option<String> = read_scalar(
-        conn,
-        "SELECT sql FROM sqlite_master WHERE name='vec_chunks' AND type='table'",
-        [],
-    )
-    .optional()?;
+pub(crate) fn check_selected_index(conn: &Connection) -> Result<(), IndexIdentityError> {
+    check_index(conn, &selected().identity())
+}
+
+fn check_index(conn: &Connection, fingerprint: &str) -> Result<(), IndexIdentityError> {
+    let vectors = table_def(conn, "vec_chunks")?;
     if vectors.is_some_and(|sql| !sql.contains(&format!("[{EMBEDDING_DIMS}]"))) {
         return Err(IndexIdentityError::Mismatch);
     }

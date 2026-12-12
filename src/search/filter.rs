@@ -85,11 +85,11 @@ impl SearchOptions {
         }
         let label_filter = match scope {
             Scope::Results if self.include_automated => None,
-            Scope::Results => Some(("s3", "<>")),
-            Scope::ExcludedAutomated => Some(("s4", "=")),
+            Scope::Results => Some("<>"),
+            Scope::ExcludedAutomated => Some("="),
         };
-        if let Some((alias, op)) = label_filter {
-            sql.push_str(&format!(" AND {column} IN (SELECT {alias}.session_id FROM sessions {alias} WHERE COALESCE({alias}.session_type, 'interactive') {op} 'automated')"));
+        if let Some(op) = label_filter {
+            sql.push_str(&format!(" AND {column} IN (SELECT session_id FROM sessions WHERE COALESCE(session_type, 'interactive') {op} 'automated')"));
         }
         debug_assert_eq!(
             params.len(),

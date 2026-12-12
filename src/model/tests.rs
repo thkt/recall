@@ -73,16 +73,6 @@ fn public_model_contract_cache_and_loader() {
         512
     );
 }
-pub(super) fn assert_staging_collision(result: Result<()>, temp: &Path, dest: &Path) {
-    let error = result.unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<io::Error>().unwrap().kind(),
-        io::ErrorKind::AlreadyExists
-    );
-    assert_eq!(fs::read(temp).unwrap(), b"someone else");
-    assert!(!dest.exists());
-    fs::remove_file(temp).unwrap();
-}
 
 #[test]
 fn install_retries_after_checksum_and_stream_errors_without_replacing_the_previous_artifact() {
@@ -103,7 +93,14 @@ fn install_retries_after_checksum_and_stream_errors_without_replacing_the_previo
         .path()
         .join(format!(".model.safetensors.{}.download", process::id()));
     fs::write(&temp, b"someone else").unwrap();
-    assert_staging_collision(install(&mut bytes.as_slice()), &temp, &dest);
+    let error = install(&mut bytes.as_slice()).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&temp).unwrap(), b"someone else");
+    assert!(!dest.exists());
+    fs::remove_file(&temp).unwrap();
 
     fs::write(&dest, b"old").unwrap();
     let mut interrupted = bytes.as_slice().chain(Failed);
