@@ -46,7 +46,16 @@ fn codex_automated(payload: &Value) -> bool {
 }
 
 pub(super) fn observe(session: &mut ParseResult, indexing: bool) -> impl FnMut(&mut Value) + '_ {
-    let mut saw_metadata_id = false;
+    enum IdState {
+        RolloutFilename,
+        RolloutMetadata,
+        Fixed,
+    }
+    let mut state = if session.metadata.session_id.starts_with("rollout-") {
+        IdState::RolloutFilename
+    } else {
+        IdState::Fixed
+    };
     move |entry| {
         let meta = &mut session.metadata;
         let origin = &mut session.origin;
@@ -57,13 +66,20 @@ pub(super) fn observe(session: &mut ParseResult, indexing: bool) -> impl FnMut(&
         match entry["type"].as_str() {
             Some("session_meta") => {
                 if let Some(id) = payload["id"].as_str().filter(|id| !id.is_empty()) {
-                    let provisional = meta.session_id.starts_with("rollout-");
-                    origin.identity_conflict |=
-                        (saw_metadata_id || !provisional) && id != meta.session_id;
-                    if provisional {
-                        id.clone_into(&mut meta.session_id);
+                    match state {
+                        IdState::RolloutFilename => {}
+                        IdState::RolloutMetadata | IdState::Fixed => {
+                            origin.identity_conflict |= id != meta.session_id;
+                        }
                     }
-                    saw_metadata_id = true;
+                    if !matches!(state, IdState::Fixed) {
+                        id.clone_into(&mut meta.session_id);
+                        state = if id.starts_with("rollout-") {
+                            IdState::RolloutMetadata
+                        } else {
+                            IdState::Fixed
+                        };
+                    }
                     origin.has_records = true;
                     origin.automation_observed |= codex_automated(payload);
                 }

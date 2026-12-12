@@ -116,6 +116,18 @@ fn conflicting_metadata_ids_stay_conflicted_even_after_an_id_matches_again() {
             "fixed",
             true,
         ),
+        (
+            "rollout-test",
+            &["", "rollout-a", "rollout-a"],
+            "rollout-a",
+            false,
+        ),
+        (
+            "rollout-test",
+            &["rollout-a", "rollout-b"],
+            "rollout-b",
+            true,
+        ),
         ("fixed", &["other", "fixed"], "fixed", true),
         ("rollout-test", &["fixed", "fixed"], "fixed", false),
     ] {
