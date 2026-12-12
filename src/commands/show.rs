@@ -23,14 +23,18 @@ fn message_body(mut text: String, clip: bool) -> String {
     text
 }
 
+struct Window {
+    bounds: RangeInclusive<i64>,
+    radius: usize,
+}
+
 fn render_messages(
     conn: &Connection,
     session_id: &str,
-    bounds: Option<&RangeInclusive<i64>>,
-    radius: usize,
+    window: Option<&Window>,
     markdown: &mut String,
 ) -> Result<serde_json::Value> {
-    let (columns, [rowid, role, text]) = if bounds.is_some() {
+    let (columns, [rowid, role, text]) = if window.is_some() {
         ("rowid, role, text", [0, 1, 2])
     } else {
         ("role, text, rowid", [2, 0, 1])
@@ -44,16 +48,16 @@ fn render_messages(
     let mut remaining = 0;
     while let Some(record) = rows.next()? {
         let row: (i64, String, String) = (record.get(rowid)?, record.get(role)?, record.get(text)?);
-        if let Some(bounds) = bounds {
+        if let Some(Window { bounds, radius }) = window {
             if row.0 < *bounds.start() {
                 preceding.push_back(row);
-                if preceding.len() > radius {
+                if preceding.len() > *radius {
                     preceding.pop_front();
                 }
                 continue;
             }
             if bounds.contains(&row.0) {
-                remaining = radius;
+                remaining = *radius;
             } else if remaining == 0 {
                 continue;
             } else {
@@ -61,7 +65,7 @@ fn render_messages(
             }
         }
         for (id, role, text) in preceding.drain(..).chain([row]) {
-            let inside = bounds.map(|range| range.contains(&id));
+            let inside = window.map(|w| w.bounds.contains(&id));
             let marker = if inside == Some(true) { " (chunk)" } else { "" };
             let body = message_body(text, inside.is_some());
             writeln!(markdown, "## [{role}]{marker}\n{body}\n")?;
@@ -83,9 +87,11 @@ fn show(
     window: i64,
     verbose: bool,
 ) -> Result<CommandOutput> {
-    let radius = window.clamp(0, 50) as usize;
     let session = read::resolve_session(conn, prefix)?;
-    let bounds = read::chunk_bounds(conn, &session.session_id, chunk)?;
+    let window = read::chunk_bounds(conn, &session.session_id, chunk)?.map(|bounds| Window {
+        bounds,
+        radius: window.clamp(0, 50) as usize,
+    });
     let session_id = ansi::strip_control_chars(&session.session_id);
     let mut markdown = format!(
         "# {}\n- session_id: {session_id}\n- date: {}\n- project: {}\n- source: {}\n",
@@ -99,7 +105,7 @@ fn show(
         writeln!(markdown, "- chunk: {id}")?;
         data["chunk"] = id.into();
     }
-    if bounds.is_some() {
+    if let Some(Window { radius, .. }) = window {
         writeln!(markdown, "- window: {radius}")?;
         data["window"] = radius.into();
     }
@@ -111,13 +117,7 @@ fn show(
         )?;
     }
     markdown.push('\n');
-    data["messages"] = render_messages(
-        conn,
-        &session.session_id,
-        bounds.as_ref(),
-        radius,
-        &mut markdown,
-    )?;
+    data["messages"] = render_messages(conn, &session.session_id, window.as_ref(), &mut markdown)?;
     Ok(CommandOutput::ok(markdown, data))
 }
 
