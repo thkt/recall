@@ -25,9 +25,7 @@ pub(crate) enum LogPresence {
 impl RootScan {
     pub(crate) fn advance(mut self, root: &Path, observation: RootObservation) -> Self {
         match (observation, &mut self) {
-            (RootObservation::Complete, Self::Missing(paths)) => {
-                Self::ReadExcept(mem::take(paths))
-            }
+            (RootObservation::Complete, Self::Missing(paths)) => Self::ReadExcept(mem::take(paths)),
             (RootObservation::Missing, Self::Missing(paths) | Self::ReadExcept(paths)) => {
                 paths.push(root.to_path_buf());
                 self
