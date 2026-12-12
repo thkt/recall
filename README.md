@@ -23,7 +23,11 @@ recall search --file src/main.rs   # Claude sessions that touched this file
 recall show abc-123                # session ID or unique prefix
 ```
 
-Uppercase `AND`, `OR` and `NOT` match within a message. To search for a literal phrase, use `recall search '"IS NOT NULL"'`. For more filters, run `recall search --help`. In scripts, use `--json` and check `degraded` and `notes` even on exit code 0.
+Quote a phrase to look it up literally, for example `recall search '"IS NOT NULL"'`. Use `recall search 'login AND payment'` to require both terms in one message. `login NOT payment` matches a message containing “login” without “payment”, even if another message in that session mentions “payment”.
+
+Quotes and uppercase `AND`, `OR`, or `NOT` search message bodies without loading the model. Plain queries can also return semantically similar sessions when the model is available. Terms of one or two characters require checking message text directly, which can be slow on large indexes. Case folding for short terms applies only to ASCII letters.
+
+For filters, run `recall search --help`. In scripts, use `--json` and check `degraded` and `notes` even on exit code 0.
 
 ## Index
 

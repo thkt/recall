@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use crate::fts_query::KeywordQuery;
+use std::{collections::HashMap, slice};
 
-use anyhow::Result;
 use rusqlite::Connection;
 
-use crate::db::{json_ids, read_rows, table_def};
+use crate::db::json_ids;
 
 pub(super) struct TextHit {
     pub(super) rank: f64,
@@ -53,110 +53,39 @@ impl TextHits {
         self.errors += 1;
         self.first_error.get_or_insert(error);
     }
-}
 
-pub(super) enum MessageSessions {
-    StoredPerRow,
-    RowidRanges(RangeOwners),
-}
-
-pub(super) struct RangeOwners(Vec<(String, i64, i64)>);
-
-impl RangeOwners {
-    fn disjoint(mut ranges: Vec<(String, i64, i64)>) -> Option<Self> {
-        ranges.retain(|&(_, lo, hi)| lo <= hi);
-        ranges.sort_unstable_by_key(|range| range.1);
-        ranges
-            .windows(2)
-            .all(|pair| pair[0].2 < pair[1].1)
-            .then_some(Self(ranges))
-    }
-
-    fn owner(&self, rowid: i64) -> Option<&str> {
-        let last_start = self
-            .0
-            .partition_point(|range| range.1 <= rowid)
-            .checked_sub(1)?;
-        let (id, _, hi) = &self.0[last_start];
-        (rowid <= *hi).then_some(id)
-    }
-}
-
-impl MessageSessions {
-    pub(super) fn load(conn: &Connection) -> Result<Self> {
-        if !table_def(conn, "sessions")?.is_some_and(|sql| sql.contains("message_rowid_lo")) {
-            return Ok(Self::StoredPerRow);
-        }
-        let ranges: Option<Vec<_>> = read_rows(
-            conn,
-            "SELECT session_id, message_rowid_lo, message_rowid_hi FROM sessions",
-            [],
-            |row| Ok(row.try_into().ok()),
-        )?;
-        Ok(ranges
-            .and_then(RangeOwners::disjoint)
-            .map_or(Self::StoredPerRow, Self::RowidRanges))
-    }
-
-    pub(super) fn matches(&self, conn: &Connection, query: &str) -> TextHits {
-        let mut hits = TextHits::default();
-        if let Err(error) = self.read_matches(conn, query, &mut hits) {
+    pub(super) fn matches(conn: &Connection, query: &KeywordQuery) -> Self {
+        let mut hits = Self::default();
+        if let Err(error) = hits.read_matches(conn, query) {
             hits.record_error(error);
         }
         hits
     }
 
-    fn read_matches(
-        &self,
-        conn: &Connection,
-        query: &str,
-        hits: &mut TextHits,
-    ) -> rusqlite::Result<()> {
-        let (sql, mut lookup) = match self {
-            Self::StoredPerRow => (
-                "SELECT rowid, rank, session_id FROM messages WHERE messages MATCH ?1",
-                None,
+    fn read_matches(&mut self, conn: &Connection, query: &KeywordQuery) -> rusqlite::Result<()> {
+        let filter_sql;
+        let (sql, args) = match query {
+            KeywordQuery::Fts(expr) => (
+                "SELECT rowid, rank, session_id FROM messages WHERE text MATCH ?",
+                slice::from_ref(expr),
             ),
-            Self::RowidRanges(owners) => (
-                "SELECT rowid, rank FROM messages WHERE messages MATCH ?1",
-                Some((
-                    owners,
-                    conn.prepare("SELECT session_id FROM messages WHERE rowid = ?1")?,
-                )),
-            ),
+            KeywordQuery::Filter { predicate, params } => {
+                filter_sql =
+                    format!("SELECT rowid, -1.0, session_id FROM messages WHERE {predicate}");
+                (filter_sql.as_str(), params.as_slice())
+            }
         };
         let mut stmt = conn.prepare(sql)?;
-        let mut rows = stmt.query([query])?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
         while let Some(row) = rows.next()? {
-            let result = (|| -> rusqlite::Result<()> {
-                let rowid = row.get(0)?;
-                let rank = row.get(1)?;
-                let mut fallback_rows;
-                let stored = match &mut lookup {
-                    None => row.get_ref(2)?.as_str_or_null(),
-                    Some((owners, _)) if let Some(id) = owners.owner(rowid) => Ok(Some(id)),
-                    Some((_, lookup)) => {
-                        fallback_rows = lookup.query([rowid])?;
-                        match fallback_rows.next()? {
-                            Some(row) => row.get_ref(0)?.as_str_or_null(),
-                            None => Ok(None),
-                        }
-                    }
-                };
-                match stored {
-                    Ok(Some(id)) => hits.record(id, rowid, rank),
-                    Ok(None) => hits.has_null_id = true,
-                    Err(_) => hits.not_text_ids += 1,
-                }
-                Ok(())
-            })();
-            if let Err(error) = result {
-                hits.record_error(error);
+            let rowid = row.get(0)?;
+            let rank = row.get(1)?;
+            match row.get_ref(2)?.as_str_or_null() {
+                Ok(Some(id)) => self.record(id, rowid, rank),
+                Ok(None) => self.has_null_id = true,
+                Err(_) => self.not_text_ids += 1,
             }
         }
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests;

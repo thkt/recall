@@ -66,7 +66,8 @@ flowchart LR
 ```mermaid
 flowchart TD
     Q{Query on populated index} -->|absent| F[File list]
-    Q -->|present| I{Model identity}
+    Q -->|quotation or Boolean operator| T[Text]
+    Q -->|plain terms| I{Model identity}
     I -->|mismatch or unreadable| W[Text with warning]
     I -->|matches or unbound| P[Start text and model work]
     P -->|load or vector failure| W
@@ -91,8 +92,8 @@ A missing path returns before this table. Without fix neither operation runs. [K
 | Area | Proven property and assumptions |
 |---|---|
 | Parsing and classification | [CodexIdentity](CodexIdentity.lean) proves fixed IDs and conflicts persist. [Classification](Classification.lean) proves idempotence with stable inputs and retention when origin is unavailable. Concurrent file and DB changes use [retry tests](../src/classify/reclassification_tests.rs). |
-| Database | [SchemaMarkers](SchemaMarkers.lean) treats incompatibilities as one class. It does not validate trigger presence or distinguish refusal messages. [SessionClear](SessionClear.lean) assumes complete ranges enclose every owned row. [RangeOwners](RangeOwners.lean) requires disjoint sorted ranges. |
-| Query language | [OperatorScope](OperatorScope.lean) covers exclusion paths. [Vocabulary](Vocabulary.lean) proves the expansion budget with positive widths. Tokenization, actual SQL and syntax recovery use [parser tests](../src/fts_query/operator_tests.rs). |
+| Database | [SchemaMarkers](SchemaMarkers.lean) treats incompatibilities as one class. It does not validate trigger presence or distinguish refusal messages. [SessionClear](SessionClear.lean) assumes complete ranges enclose every owned row. Search reads the session ID from the matching message. Ranges restrict deletion during indexing. |
+| Query language | [Parser tests](../src/fts_query/tests.rs) cover precedence and nesting. [Search tests](../src/search/tests/syntax.rs) check short terms, same-message conditions and literal searches with a model available. |
 | Ranking | [KeywordOrder](KeywordOrder.lean) covers ties, prefix ordering and skipped-score bounds with total ordering and monotone rounding. It does not establish floating-point accuracy or SQLite ranking. |
 | Time and display | [Calendar](Calendar.lean) covers the year formula. [Kani](day_cutoff.rs) covers the cutoff for positive days. [ShowWindow](ShowWindow.lean) assumes a valid contiguous hit interval. [Ansi](Ansi.lean) covers the control-character state machine, not arbitrary terminal behavior. |
 

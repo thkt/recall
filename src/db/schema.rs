@@ -70,7 +70,7 @@ pub fn schema_state(conn: &Connection) -> Result<SchemaState> {
             _ => {}
         }
     }
-    for name in ["messages_vocab", "parse_diagnostics", "qa_chunk_generation"] {
+    for name in ["parse_diagnostics", "qa_chunk_generation"] {
         if state == SchemaState::Current && table_def(conn, name)?.is_none() {
             return Ok(SchemaState::Refused(Refusal::Incomplete));
         }

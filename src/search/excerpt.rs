@@ -31,19 +31,20 @@ pub(super) fn fetch_chunks(
         WHERE c.session_id = ?1 AND ?2 BETWEEN c.src_rowid_lo AND c.src_rowid_hi \
         HAVING COUNT(*) = 1",
     )?;
-    let mut snippet = conn.prepare(
+    let mut snippet = conn.prepare(if fts_query.is_some() {
         "SELECT snippet(messages, 2, '**', '**', '...', 20), NULL \
-               FROM messages WHERE messages MATCH ?1 AND rowid = ?2",
-    )?;
+               FROM messages WHERE text MATCH ?1 AND rowid = ?2"
+    } else {
+        "SELECT text, NULL FROM messages WHERE rowid = ?2"
+    })?;
     let mut vector = conn.prepare("SELECT content, ?1 FROM qa_chunks WHERE id = ?1")?;
     Ok(sessions
         .map(|(session, nearest)| {
             let session_id = &session.session_id;
             let text = hits.sessions.get(session_id).and_then(|hit| {
                 let best = params![session_id, hit.best_row];
-                lookup(&mut ranged, best, session_id).or_else(|| {
-                    lookup(&mut snippet, params![fts_query?, hit.first_row], session_id)
-                })
+                lookup(&mut ranged, best, session_id)
+                    .or_else(|| lookup(&mut snippet, params![fts_query, hit.first_row], session_id))
             });
             let (excerpt, chunk_id) = text
                 .or_else(|| lookup(&mut vector, [nearest?], session_id))

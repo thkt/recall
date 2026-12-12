@@ -34,9 +34,8 @@ fn a_missing_path_becomes_an_empty_then_current_index_and_reopen_removes_obsolet
     conn.assert_strings(
         "SELECT json_array(
                  (SELECT COUNT(*) FROM sessions), (SELECT COUNT(*) FROM messages),
-                 (SELECT COUNT(*) FROM qa_chunks), (SELECT COUNT(*) FROM vec_chunks),
-                 (SELECT COUNT(*) FROM messages_vocab))",
-        &["[0,0,0,0,0]"],
+                 (SELECT COUNT(*) FROM qa_chunks), (SELECT COUNT(*) FROM vec_chunks))",
+        &["[0,0,0,0]"],
     );
     let indexes =
         "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name";
@@ -297,7 +296,6 @@ fn schema_markers_distinguish_unsupported_earlier_vector_layout_incomplete_and_c
                 "DROP TABLE messages",
                 "DROP TABLE qa_chunks",
                 "DROP TABLE vec_chunks",
-                "DROP TABLE messages_vocab",
                 "DROP TABLE parse_diagnostics",
                 "DROP TABLE qa_chunk_generation",
             ],

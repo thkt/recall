@@ -108,9 +108,6 @@ macro_rules! chunk_pending {
 }
 pub(crate) use chunk_pending;
 
-const MESSAGES_VOCAB_SQL: &str =
-    "CREATE VIRTUAL TABLE IF NOT EXISTS messages_vocab USING fts5vocab(messages, row);";
-
 fn create_schema(conn: &mut Connection) -> Result<()> {
     conn.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS sessions (
@@ -165,8 +162,6 @@ fn create_schema(conn: &mut Connection) -> Result<()> {
     create_generation_tracking(conn)?;
 
     conn.execute_batch(&vec_chunks_table_sql())?;
-
-    conn.execute_batch(MESSAGES_VOCAB_SQL)?;
 
     migrate_message_ranges(conn)?;
     conn.execute_batch(concat!(

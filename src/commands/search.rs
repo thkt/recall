@@ -89,10 +89,13 @@ pub(crate) fn run_search_with(
         return Ok(search_idle_output().with_degraded_note(index.stale_note));
     }
 
-    let query = query.as_deref();
-    let text_only = || search::search_awaiting_embedder(conn, query, &options, || None);
+    let query = search::Query::parse(query.as_deref())?;
+    let text_only = || search::search_awaiting_embedder(conn, &query, &options, || None);
     let mut notes = Vec::new();
-    let outcome = match query.map(|_| model::check_selected_index(conn)) {
+    let outcome = match query
+        .semantic_text()
+        .map(|_| model::check_selected_index(conn))
+    {
         None => text_only(),
         Some(Err(error)) => {
             notes.push(identity_mismatch_note(&error));
@@ -106,7 +109,7 @@ pub(crate) fn run_search_with(
                     .unwrap_or_else(|payload| panic::resume_unwind(payload))
             });
             let outcome =
-                search::search_awaiting_embedder(conn, query, &options, || load.as_deref().ok());
+                search::search_awaiting_embedder(conn, &query, &options, || load.as_deref().ok());
             if let Err(reason) = &*load {
                 notes.push(Note::shown(format!(
                     "semantic search unavailable: {}",
@@ -130,7 +133,7 @@ pub(crate) fn run_search_with(
         ));
     }
 
-    let automated = search::count_excluded_automated(conn, query, &options).unwrap_or(0);
+    let automated = outcome.excluded_automated;
     let (markdown, data) = render_results(results)?;
     let mut output = CommandOutput::with_warnings(markdown, data, notes);
     if automated > 0 {

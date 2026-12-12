@@ -844,7 +844,7 @@ const VECTOR_RANGES_INDEX: &str = "this index stores its embeddings in an earlie
 fn schema_refusals_preserve_the_index_and_report_the_checkpoint_read_by_each_command() {
     const INCOMPLETE: &str = "this index was not fully created; run `recall index` to finish it";
     for (reason, schema) in [
-        (INCOMPLETE, "DROP TABLE messages_vocab"),
+        (INCOMPLETE, "DROP TABLE parse_diagnostics"),
         (
             UNSUPPORTED_INDEX,
             "CREATE TABLE sessions (session_id TEXT PRIMARY KEY)",
@@ -1234,9 +1234,11 @@ fn recall_search_with_a_not_query_returns_only_the_sessions_without_the_excluded
         ("excluded", &question("authentication and deployment notes")),
         ("unrelated", &question("checklist for release")),
     ]);
-    assert_keyword_search(
+    assert_read(
         recall(dir.path()).args(["search", "authentication NOT deployment"]),
         search_matches(&[("wanted", 3)], "authentication notes"),
+        &[],
+        "",
         None,
     );
 }

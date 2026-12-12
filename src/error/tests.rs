@@ -15,7 +15,7 @@ fn reported_errors_preserve_the_exit_code_message_hint_and_retry_policy() {
         65,
         "DATA_ERROR",
         Some(
-            "Supported query syntax: words, \"quoted phrases\", uppercase AND / OR / NOT between terms, and parentheses for grouping. NOT needs a left term of at least 3 characters.",
+            "Supported query syntax: words, \"quoted phrases\", uppercase AND / OR / NOT between terms, and parentheses for grouping. NOT needs a term on each side.",
         ),
     );
     let retry = (
@@ -49,7 +49,7 @@ fn reported_errors_preserve_the_exit_code_message_hint_and_retry_policy() {
             retry,
         ),
     ];
-    let other: [(anyhow::Error, &str, _); 4] = [
+    let other: [(anyhow::Error, &str, _); 3] = [
         (io::Error::other(msg).into(), msg, io),
         (
             rusqlite::Error::InvalidParameterName(msg.into()).into(),
@@ -57,11 +57,6 @@ fn reported_errors_preserve_the_exit_code_message_hint_and_retry_policy() {
             io,
         ),
         (anyhow::anyhow!(msg), msg, unknown),
-        (
-            VocabLookupError(rusqlite::Error::InvalidQuery).into(),
-            "fts vocab lookup failed: Query is not read-only",
-            io,
-        ),
     ];
     let check = |error: anyhow::Error,
                  message: &str,

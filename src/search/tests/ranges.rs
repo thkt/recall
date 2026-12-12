@@ -2,17 +2,6 @@ use super::*;
 use crate::db;
 use crate::test_support::QueryEmbedder;
 
-pub(super) fn record_message_ranges(conn: &Connection) {
-    db::record_message_ranges(conn).unwrap();
-    assert_range_lookup(conn, true);
-}
-
-#[track_caller]
-fn assert_range_lookup(conn: &Connection, expected: bool) {
-    let lookup = MessageSessions::load(conn).unwrap();
-    assert_eq!(matches!(lookup, MessageSessions::RowidRanges(_)), expected);
-}
-
 fn run(conn: &Connection, query: &str, opts: &SearchOptions, hybrid: bool) -> SearchOutcome {
     let model = MockEmbedder::new();
     search_with_embedder(conn, query, opts, hybrid.then_some(&model as &dyn Embed)).unwrap()
@@ -84,11 +73,7 @@ fn observe_corpus(conn: &Connection) -> [[SearchOutcome; 2]; 9] {
         let query = query.as_deref().unwrap();
         let pair = [false, true].map(|hybrid| run(conn, query, &opts, hybrid));
         assert_eq!(sorted(ids(&pair[0].results)), expected, "{query} {opts:?}");
-        assert_eq!(
-            count_excluded_automated(conn, Some(query), &opts).unwrap(),
-            excluded,
-            "{query} {opts:?}"
-        );
+        assert_eq!(pair[0].excluded_automated, excluded, "{query} {opts:?}");
         pair
     })
 }
@@ -98,7 +83,7 @@ fn complete_invalid_and_legacy_ranges_preserve_search_results_and_excluded_count
     let (dir, conn) = setup_test_db();
     seed_corpus(&conn);
     let baseline = observe_corpus(&conn);
-    record_message_ranges(&conn);
+    db::record_message_ranges(&conn).unwrap();
     assert_eq!(observe_corpus(&conn), baseline);
     let [text, fused] = &baseline[0];
     assert_eq!(
@@ -107,7 +92,7 @@ fn complete_invalid_and_legacy_ranges_preserve_search_results_and_excluded_count
     );
     assert_eq!(
         sorted(ids(&baseline.last().unwrap()[1].results)),
-        ["chunked", "snippet", "vector"]
+        ["chunked", "snippet"]
     );
     let excerpts = sorted(found(&text.results));
     assert!(excerpts.contains(&("chunked", "BETA_CHUNK_BODY", Some(2))));
@@ -127,7 +112,6 @@ fn complete_invalid_and_legacy_ranges_preserve_search_results_and_excluded_count
             [],
         );
         let inserted = conn.last_insert_rowid();
-        assert_range_lookup(&conn, false);
         assert_eq!(observe_corpus(&conn), baseline, "{row}");
         assert_eq!(
             conn.run("DELETE FROM sessions WHERE rowid=?1", [inserted]),
@@ -143,53 +127,53 @@ fn complete_invalid_and_legacy_ranges_preserve_search_results_and_excluded_count
         "pragma_table_info('sessions') WHERE name IN ('message_rowid_lo', 'message_rowid_hi')",
         0,
     );
-    assert_range_lookup(&conn, false);
     assert_eq!(observe_corpus(&conn), baseline);
 }
 
 #[test]
-fn search_uses_disjoint_range_owners_or_else_the_id_stored_on_each_message() {
+fn stale_ranges_cannot_attribute_a_message_to_another_session() {
     let (_dir, conn) = setup_test_db();
     let first = insert_user_session(&conn, "holder", NOW_MS, "plain words");
     let stray = insert_user_session(&conn, "writer", NOW_MS, "zebra crossing");
     conn.set_message_range("holder", Some(first), Some(stray));
-    for (lo, hi, use_ranges, expected_id) in [
-        (Some(1), Some(0), true, "holder"),
-        (Some(stray), Some(stray), false, "writer"),
-        (Some(stray), None, false, "writer"),
+    for (lo, hi) in [
+        (Some(1), Some(0)),
+        (Some(stray), Some(stray)),
+        (Some(stray), None),
     ] {
         conn.set_message_range("writer", lo, hi);
-        assert_range_lookup(&conn, use_ranges);
-        let seen = run(&conn, "zebra", &at_now(), false);
-        assert_eq!(sorted(ids(&seen.results)), [expected_id]);
+        for query in ["zebra", "ze"] {
+            let seen = run(&conn, query, &at_now(), false);
+            assert_eq!(ids(&seen.results), ["writer"]);
+        }
     }
 }
 
 #[test]
-fn a_search_reads_the_ranges_and_every_match_from_the_index_as_it_was_when_it_began() {
+fn a_search_reads_text_and_vectors_from_the_same_snapshot() {
     let (dir, conn) = db_with_messages(&[("text-hit", "alpha notes"), ("vector", "weather topic")]);
     insert_chunk(&conn, 1, "vector", "alpha");
-    record_message_ranges(&conn);
+    db::record_message_ranges(&conn).unwrap();
     let embedder = QueryEmbedder(|text: &str| {
         let writer = open_db(&dir.path().join("test.db")).unwrap();
+        writer.run("DELETE FROM qa_chunks WHERE id=1", []);
         let rowid = writer.seed_message("vector", "user", "beta reference");
         writer.set_message_range("vector", Some(rowid - 1), Some(rowid));
         Ok(MockEmbedder::deterministic_vector(text))
     });
 
-    let outcome =
-        search_with_embedder(&conn, "alpha NOT beta", &at_now(), Some(&embedder)).unwrap();
+    let outcome = search_with_embedder(&conn, "alpha", &at_now(), Some(&embedder)).unwrap();
 
     assert_eq!(
         sorted(ids(&outcome.results)),
         ["text-hit", "vector"],
-        "a NOT match committed after the search began must not drop the vector-only session"
+        "a later deletion must not drop the vector-only session"
     );
     conn.assert_count("messages WHERE messages MATCH 'beta'", 1);
 }
 
 #[test]
-fn malformed_message_owners_skip_positive_hits_and_leave_vector_only_not_results_intact() {
+fn malformed_message_owners_skip_positive_hits_and_leave_vector_only_results_intact() {
     for literal in ["42", "4.5", "x'0102'", "CAST(x'ff' AS TEXT)"] {
         let (_dir, conn) = setup_test_db();
         conn.batch(&format!(
@@ -213,13 +197,15 @@ fn malformed_message_owners_skip_positive_hits_and_leave_vector_only_not_results
         let observe = || {
             assert_eq!(run(&conn, "stray", &at_now(), false), only_bad, "{literal}");
             assert_eq!(
-                count_excluded_automated(&conn, Some("authentication"), &at_now()).unwrap(),
+                search_with_embedder(&conn, Some("authentication"), &at_now(), None)
+                    .unwrap()
+                    .excluded_automated,
                 1
             );
             [
                 ("authentication", &at_now(), false, &["valid"][..]),
                 ("authentication", &included, false, &["automated", "valid"]),
-                ("alpha NOT beta", &at_now(), true, &["valid", "vector"]),
+                ("alpha", &at_now(), true, &["valid", "vector"]),
             ]
             .map(|(query, options, hybrid, expected)| {
                 let out = run(&conn, query, options, hybrid);
@@ -232,7 +218,7 @@ fn malformed_message_owners_skip_positive_hits_and_leave_vector_only_not_results
             })
         };
         let legacy = observe();
-        record_message_ranges(&conn);
+        db::record_message_ranges(&conn).unwrap();
         assert_eq!(observe(), legacy, "{literal}");
     }
 }

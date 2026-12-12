@@ -67,12 +67,7 @@ fn text_only_search_reports_matches_model_failures_and_excluded_sessions() {
             &empty,
             Some(AUTOMATED_EXCLUDED_NOTE),
         ),
-        (
-            "   ",
-            Err(DegradedReason::ProbeFailed),
-            &empty,
-            Some(unavailable),
-        ),
+        ("   ", mock_loader(), &empty, None),
     ] {
         let degraded = loaded.is_err();
         let out = run_search_with(search_command(query), &path, || loaded).unwrap();

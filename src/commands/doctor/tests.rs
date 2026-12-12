@@ -294,7 +294,7 @@ fn doctor_checks_unusable_schemas_without_modifying_them() {
     let incomplete_index = |ddl| {
         command_index(|conn| {
             seed_healthy_index(conn);
-            conn.batch("DROP TABLE messages_vocab");
+            conn.batch("DROP TABLE parse_diagnostics");
             conn.batch(ddl);
         })
     };
@@ -305,8 +305,7 @@ fn doctor_checks_unusable_schemas_without_modifying_them() {
     });
     let (_dir, old) = incomplete_index(
         "DROP TABLE messages;
-         CREATE VIRTUAL TABLE messages USING fts5(session_id UNINDEXED, role, text, tokenize='unicode61');
-         CREATE VIRTUAL TABLE messages_vocab USING fts5vocab(messages, row);"
+         CREATE VIRTUAL TABLE messages USING fts5(session_id UNINDEXED, role, text, tokenize='unicode61');"
     );
     let blank = bare_empty_db(empty.path());
     let blank_detail = format!(

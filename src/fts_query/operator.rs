@@ -1,19 +1,16 @@
+use super::{FTS5_OPERATORS, KeywordQuery, Piece, fts_quote, has_trigram};
 use crate::error::RecallError;
+use crate::search::filter::escape_like;
 use itertools::Itertools;
 use std::iter::Peekable;
 
-use super::{
-    FTS5_OPERATORS, KeywordQuery, MIN_TRIGRAM_TERM_CHARS, Piece, fts_quote, has_trigram,
-    join_group, scan_pieces,
-};
-
 #[derive(Clone, Copy)]
-enum Junction {
+pub(super) enum Junction {
     And,
     Or,
 }
 
-enum Node<'q> {
+pub(super) enum Node<'q> {
     Term(&'q str),
     Group(Junction, Vec<Node<'q>>),
     Not(Vec<Node<'q>>),
@@ -65,7 +62,11 @@ impl<'q, I: Iterator<Item = Piece<'q>>> Parser<I> {
             left.ok_or_else(|| RecallError::QuerySyntax("NOT needs a term on its left".into()))?;
         let mut operands = vec![left];
         while self.tokens.next_if_eq(&not).is_some() {
-            operands.extend(self.primary()?);
+            operands.push(
+                self.primary()?.ok_or_else(|| {
+                    RecallError::QuerySyntax("NOT needs a term on its right".into())
+                })?,
+            );
         }
         Ok(group(operands, Node::Not))
     }
@@ -97,82 +98,70 @@ impl<'q, I: Iterator<Item = Piece<'q>>> Parser<I> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Scope {
-    Required,
-    Alternative,
-    Excluded,
-}
-
 impl Node<'_> {
-    fn render(
-        &self,
-        scope: Scope,
-        query: &mut KeywordQuery,
-    ) -> Result<Option<String>, RecallError> {
+    pub(super) fn and(nodes: Vec<Self>) -> Self {
+        group(nodes, |nodes| Self::Group(Junction::And, nodes)).unwrap()
+    }
+
+    fn needs_scan(&self) -> bool {
         match self {
-            Self::Term(text) => {
-                if scope != Scope::Excluded {
-                    let text_out = query.embed_text.to_mut();
-                    if !text_out.is_empty() {
-                        text_out.push(' ');
-                    }
-                    text_out.push_str(text);
-                }
-                Ok(has_trigram(text).then(|| fts_quote(text)))
-            }
-            Self::Group(junction, nodes) => {
-                let (separator, branch) = match (junction, scope) {
-                    (Junction::And, _) => (" AND ", scope),
-                    (Junction::Or, Scope::Required) => (" OR ", Scope::Alternative),
-                    (Junction::Or, _) => (" OR ", scope),
-                };
-                Self::render_all(nodes, branch, query)
-                    .process_results(|parts| join_group(parts, separator))
-            }
-            Self::Not(operands) => {
-                let (left, excluded) = operands.split_first().expect("NOT has a left operand");
-                let Some(left) = left.render(scope, query)? else {
-                    return Err(RecallError::QuerySyntax(format!(
-                        "NOT needs a left term of at least {MIN_TRIGRAM_TERM_CHARS} characters"
-                    )));
-                };
-                let rights: Vec<_> =
-                    Self::render_all(excluded, Scope::Excluded, query).try_collect()?;
-                let mut rendered = "(".repeat(rights.len());
-                rendered.push_str(&left);
-                for right in &rights {
-                    rendered.push_str(" NOT ");
-                    rendered.push_str(right);
-                    rendered.push(')');
-                }
-                if scope == Scope::Required {
-                    query.not_operands.extend(rights);
-                }
-                Ok(Some(rendered))
-            }
+            Self::Term(s) => !has_trigram(s),
+            Self::Group(_, nodes) | Self::Not(nodes) => nodes.iter().any(Self::needs_scan),
         }
     }
 
-    fn render_all(
-        nodes: &[Self],
-        scope: Scope,
-        query: &mut KeywordQuery,
-    ) -> impl Iterator<Item = Result<String, RecallError>> {
-        nodes
+    pub(super) fn compile(&self) -> KeywordQuery {
+        if self.needs_scan() {
+            let mut params = Vec::new();
+            let predicate = self.render(Some(&mut params));
+            KeywordQuery::Filter { predicate, params }
+        } else {
+            KeywordQuery::Fts(self.render(None))
+        }
+    }
+
+    fn render(&self, mut params: Option<&mut Vec<String>>) -> String {
+        let (nodes, separator) = match self {
+            Self::Term(text) => {
+                let Some(params) = params else {
+                    return fts_quote(text);
+                };
+                if has_trigram(text) {
+                    params.push(fts_quote(text));
+                    return "rowid IN (SELECT rowid FROM messages WHERE text MATCH ?)".into();
+                }
+                if text.contains(|c: char| c.is_ascii_alphabetic()) {
+                    params.push(format!("%{}%", escape_like(text)));
+                    return "text LIKE ? ESCAPE '\\'".into();
+                }
+                params.push((*text).to_owned());
+                return "instr(CAST(text AS BLOB), CAST(? AS BLOB)) > 0".into();
+            }
+            Self::Group(Junction::And, nodes) => (nodes, " AND "),
+            Self::Group(Junction::Or, nodes) => (nodes, " OR "),
+            Self::Not(nodes) if params.is_some() => (nodes, " AND NOT "),
+            Self::Not(nodes) => {
+                let mut out = "(".repeat(nodes.len() - 1);
+                out.push_str(&nodes[0].render(None));
+                for node in &nodes[1..] {
+                    out.push_str(" NOT ");
+                    out.push_str(&node.render(None));
+                    out.push(')');
+                }
+                return out;
+            }
+        };
+        let parts = nodes
             .iter()
-            .filter_map(move |node| node.render(scope, query).transpose())
+            .map(|node| node.render(params.as_deref_mut()))
+            .join(separator);
+        format!("({parts})")
     }
 }
 
-pub fn prepare_operator_query(query: &str) -> Result<Option<KeywordQuery<'static>>, RecallError> {
-    let pieces = scan_pieces(query, |c| matches!(c, '(' | ')')).map(|(_, piece)| piece);
-    if !pieces
-        .clone()
-        .any(|piece| matches!(piece, Piece::Word(word) if FTS5_OPERATORS.contains(&word)))
-    {
-        return Ok(None);
-    }
+pub(super) fn parse<'a>(
+    pieces: impl Iterator<Item = Piece<'a>>,
+) -> Result<Option<Node<'a>>, RecallError> {
     let mut depth = 0usize;
     let tokens = pieces.filter_map(move |piece| {
         match piece {
@@ -191,13 +180,5 @@ pub fn prepare_operator_query(query: &str) -> Result<Option<KeywordQuery<'static
         tokens: tokens.peekable(),
         depth: 0,
     };
-    let mut plan = KeywordQuery::default();
-    if let Some(tree) = parser.list(Junction::Or)? {
-        plan.match_query = tree.render(Scope::Required, &mut plan)?;
-    }
-    Ok(Some(plan))
+    parser.list(Junction::Or)
 }
-
-#[cfg(test)]
-#[path = "operator_tests.rs"]
-mod tests;
