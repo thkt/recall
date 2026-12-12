@@ -319,16 +319,21 @@ fn query_vectors(
     let present = read_scalar::<bool>(conn, "SELECT EXISTS (SELECT 1 FROM vec_chunks)", [])
         .context("Failed to probe vec_chunks for embeddings")
         .inspect_err(|e| warn!(error = %e, "vec_chunks probe failed, using text search only"))?;
-    present.then(|| -> Option<Result<_>> {
-        let embedding = match model::timed("query embedding", || embedder.embed_query(text)) {
-            Ok(embedding) => embedding,
-            Err(EmbedError::NoTokens) => return None,
-            Err(error) => return Some(Err(error.into())),
-        };
-        let embedding_bytes = quantize_int8(embedding);
+    if !present {
+        return Ok(None);
+    }
+    let warn_failure = |error: &anyhow::Error| {
+        warn!(error = %error, "vector search failed, using text search only");
+    };
+    let embedding = match model::timed("query embedding", || embedder.embed_query(text)) {
+        Ok(embedding) => embedding,
+        Err(EmbedError::NoTokens) => return Ok(None),
+        Err(error) => return Err(error.into()).inspect_err(warn_failure),
+    };
+    let embedding_bytes = quantize_int8(embedding);
 
-        let sql = String::from(
-            "SELECT session_id, id, d FROM (SELECT c.session_id, c.id, v.distance AS d, row_number() OVER ( \
+    let sql = String::from(
+        "SELECT session_id, id, d FROM (SELECT c.session_id, c.id, v.distance AS d, row_number() OVER ( \
          PARTITION BY c.session_id ORDER BY v.distance, c.id) AS n \
          FROM qa_chunks c \
          JOIN ( \
@@ -338,22 +343,22 @@ fn query_vectors(
              LIMIT ? \
          ) v ON c.id = v.rowid \
          WHERE 1 = 1",
-        );
-        let (mut sql, params) = opts.filtered_query(
-            sql,
-            "c.session_id",
-            vec![embedding_bytes.into(), (VEC_CANDIDATE_COUNT as i64).into()],
-            now_ms,
-            Scope::Results,
-        );
-        sql.push_str(") WHERE n = 1 ORDER BY d, session_id");
+    );
+    let (mut sql, params) = opts.filtered_query(
+        sql,
+        "c.session_id",
+        vec![embedding_bytes.into(), (VEC_CANDIDATE_COUNT as i64).into()],
+        now_ms,
+        Scope::Results,
+    );
+    sql.push_str(") WHERE n = 1 ORDER BY d, session_id");
 
-        Some(read_rows(conn, &sql, rusqlite::params_from_iter(params), |row| {
-            row.try_into()
-        })
-        .map_err(Into::into))
-    }).flatten().transpose()
-        .inspect_err(|e| warn!(error = %e, "vector search failed, using text search only"))
+    read_rows(conn, &sql, rusqlite::params_from_iter(params), |row| {
+        row.try_into()
+    })
+    .map(Some)
+    .map_err(Into::into)
+    .inspect_err(warn_failure)
 }
 
 pub fn count_excluded_automated(
