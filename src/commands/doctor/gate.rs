@@ -1,4 +1,4 @@
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 pub(crate) enum Identity {
     MatchesOrUnbound,
     Unreadable,
@@ -14,32 +14,26 @@ pub(crate) enum IndexAccess {
     },
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Plan {
-    pub(crate) repair_orphans: bool,
-    may_recover_model: bool,
-}
-
-impl Plan {
-    pub(crate) fn for_index(fix: bool, index: IndexAccess) -> Self {
-        let (repair_orphans, may_recover_model) = match index {
-            IndexAccess::Unopenable => (false, true),
-            IndexAccess::Opened {
-                schema_current,
-                identity,
-            } => (
-                schema_current && identity == Identity::MatchesOrUnbound,
-                identity != Identity::Mismatch,
-            ),
-        };
-        Self {
-            repair_orphans: fix && repair_orphans,
-            may_recover_model: fix && may_recover_model,
-        }
+impl IndexAccess {
+    pub(crate) fn repair_orphans(self, fix: bool) -> bool {
+        fix && matches!(
+            self,
+            Self::Opened {
+                schema_current: true,
+                identity: Identity::MatchesOrUnbound
+            }
+        )
     }
 
-    pub(crate) fn recovers_model(self, model_passes: bool) -> bool {
-        self.may_recover_model && !model_passes
+    pub(crate) fn recovers_model(self, fix: bool, model_passes: bool) -> bool {
+        fix && !model_passes
+            && !matches!(
+                self,
+                Self::Opened {
+                    identity: Identity::Mismatch,
+                    ..
+                }
+            )
     }
 }
 

@@ -15,7 +15,7 @@ use crate::runtime::info;
 
 mod gate;
 mod report;
-use gate::{Identity, IndexAccess, Plan};
+use gate::{Identity, IndexAccess};
 use report::{CheckStatus, DoctorCheck, render_doctor_report};
 
 pub(crate) const FIX_ORPHAN_EMBEDDINGS: &str = "recall doctor --fix";
@@ -103,7 +103,7 @@ pub(crate) fn run_doctor(
     }
 
     let mut orphan_repair = None;
-    let (mut checks, stale_note, plan) = match ReadIndex::open(path) {
+    let (mut checks, stale_note, index_access) = match ReadIndex::open(path) {
         Ok(index) => {
             let conn = &index.conn;
             let (identity, status) = match model::check_selected_index(conn) {
@@ -118,16 +118,13 @@ pub(crate) fn run_doctor(
                 ),
             };
             let schema = db::schema_state(conn);
-            let plan = Plan::for_index(
-                fix,
-                IndexAccess::Opened {
-                    schema_current: matches!(schema, Ok(db::SchemaState::Current)),
-                    identity,
-                },
-            );
+            let access = IndexAccess::Opened {
+                schema_current: matches!(schema, Ok(db::SchemaState::Current)),
+                identity,
+            };
             let mut checks = match schema {
                 Ok(db::SchemaState::Current) => {
-                    orphan_repair = plan.repair_orphans.then(|| {
+                    orphan_repair = access.repair_orphans(fix).then(|| {
                         db::open_existing_db(path).and_then(|writer| fix_orphan_embeddings(&writer))
                     });
                     db_checks(conn)
@@ -149,17 +146,13 @@ pub(crate) fn run_doctor(
                 Err(e) => open_failure_checks(e),
             };
             checks.push(("model_identity", status));
-            (checks, index.stale_note, plan)
+            (checks, index.stale_note, access)
         }
-        Err(e) => (
-            open_failure_checks(e),
-            None,
-            Plan::for_index(fix, IndexAccess::Unopenable),
-        ),
+        Err(e) => (open_failure_checks(e), None, IndexAccess::Unopenable),
     };
     let mut model_check = check_model(host);
-    let model_recovery = plan
-        .recovers_model(matches!(model_check, CheckStatus::Pass))
+    let model_recovery = index_access
+        .recovers_model(fix, matches!(model_check, CheckStatus::Pass))
         .then(|| {
             recover_model()?;
             model_check = check_model(host);

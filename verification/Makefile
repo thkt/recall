@@ -7,6 +7,7 @@ lean:
 	done
 
 kani:
+	kani --target-dir target/kani-doctor verification/doctor.rs
 	kani --target-dir target/kani-days verification/day_cutoff.rs
 	kani --target-dir target/kani-batch verification/batch.rs
 
