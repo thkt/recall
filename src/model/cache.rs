@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-pub(super) fn cache_base() -> Option<PathBuf> {
+fn cache_base() -> Option<PathBuf> {
     env::var_os("HF_HOME")
         .map(PathBuf::from)
         .or_else(|| {
@@ -19,7 +19,11 @@ pub(super) fn cache_base() -> Option<PathBuf> {
         .or_else(|| env::var_os("HOME").map(|home| Path::new(&home).join(".cache")))
 }
 
-pub(super) fn artifact_identity(spec: &ModelSpec) -> String {
+pub(super) fn verified_artifacts_dir() -> Option<PathBuf> {
+    Some(cache_base()?.join("recall/verified-artifacts"))
+}
+
+fn artifact_identity(spec: &ModelSpec) -> String {
     sha256_hex(format!(
         "{}\n{}\n",
         spec.model_sha256, spec.tokenizer_sha256

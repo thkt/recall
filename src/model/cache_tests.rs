@@ -63,7 +63,7 @@ fn cache_child() {
         "paths" => {
             let expected = env::var_os("__MODEL_CACHE_TEST_BASE").map(PathBuf::from);
             assert_eq!(
-                super::super::host_state_dir("verified-artifacts"),
+                verified_artifacts_dir(),
                 expected
                     .as_ref()
                     .map(|p| p.join("recall").join("verified-artifacts"))
@@ -75,7 +75,7 @@ fn cache_child() {
         "override" => {
             assert_eq!(cache, home.join("explicit-recall"));
             assert_eq!(
-                super::super::host_state_dir("verified-artifacts"),
+                verified_artifacts_dir(),
                 Some(home.join("hf/recall/verified-artifacts"))
             );
             assert!(!cached().unwrap());

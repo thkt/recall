@@ -26,7 +26,6 @@ use digest::sha256_hex;
 mod record;
 use artifact_record::resolve_artifacts;
 pub(crate) use artifact_record::{ArtifactCheck, ResolvedArtifacts};
-use record::host_state_dir;
 
 const ARTIFACT_NAMES: [&str; 2] = ["model.safetensors", "tokenizer.json"];
 const POOLING: &str = "sum-l2-including-unk";
@@ -230,7 +229,7 @@ fn resolve_on_host(check: ArtifactCheck) -> Result<ResolvedArtifacts, DegradedRe
         check,
         &root,
         selected(),
-        host_state_dir("verified-artifacts").as_deref(),
+        cache::verified_artifacts_dir().as_deref(),
         |root, spec| timed("artifact sha256", || cache::cached_artifacts(spec, root)),
     )
 }

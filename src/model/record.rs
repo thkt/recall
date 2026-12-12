@@ -1,10 +1,10 @@
-use super::{cache::cache_base, digest::digest_hex};
+use super::digest::digest_hex;
 use crate::runtime::create_private_file;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::Path,
     process,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -16,11 +16,6 @@ pub(super) fn record_key<'a>(fields: impl IntoIterator<Item = &'a [u8]>) -> Stri
         hash.update(bytes);
     }
     digest_hex(&hash.finalize())
-}
-
-pub(super) fn host_state_dir(leaf: &str) -> Option<PathBuf> {
-    let base = cache_base()?;
-    Some(base.join("recall").join(leaf))
 }
 
 pub(super) fn next_nonce() -> u64 {
