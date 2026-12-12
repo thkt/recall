@@ -1,3 +1,4 @@
+use std::mem;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, PartialEq)]
@@ -22,20 +23,17 @@ pub(crate) enum LogPresence {
 }
 
 impl RootScan {
-    pub(crate) fn advance(self, root: &Path, observation: RootObservation) -> Self {
-        match (observation, self) {
-            (RootObservation::Complete, Self::Missing(paths) | Self::ReadExcept(paths)) => {
-                Self::ReadExcept(paths)
+    pub(crate) fn advance(mut self, root: &Path, observation: RootObservation) -> Self {
+        match (observation, &mut self) {
+            (RootObservation::Complete, Self::Missing(paths)) => {
+                Self::ReadExcept(mem::take(paths))
             }
-            (RootObservation::Missing, Self::Missing(mut paths)) => {
+            (RootObservation::Missing, Self::Missing(paths) | Self::ReadExcept(paths)) => {
                 paths.push(root.to_path_buf());
-                Self::Missing(paths)
+                self
             }
-            (RootObservation::Missing, Self::ReadExcept(mut paths)) => {
-                paths.push(root.to_path_buf());
-                Self::ReadExcept(paths)
-            }
-            _ => Self::Incomplete,
+            (RootObservation::Unreadable, _) => Self::Incomplete,
+            _ => self,
         }
     }
 

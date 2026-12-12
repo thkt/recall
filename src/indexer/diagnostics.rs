@@ -8,8 +8,7 @@ use rusqlite::{Connection, Transaction};
 
 use super::scan::{LogPresence, ScanCoverage};
 use crate::db::collect_present;
-use crate::parser::LineDiagnostics;
-use crate::parser::{ParseResult, Source};
+use crate::parser::{LineDiagnostics, Source};
 
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq))]
@@ -36,27 +35,12 @@ pub(super) fn save_read_error(tx: &Transaction, path: &Path, source: Source) -> 
     Ok(())
 }
 
-pub(super) enum LogRead {
-    Parsed(ParseResult),
-    Empty,
-    Unreadable,
-}
-
-pub(super) fn record_log_read(
+pub(super) fn save_line_diagnostics(
     tx: &Transaction,
     path: &Path,
     source: Source,
-    result: Result<Option<ParseResult>>,
-) -> Result<LogRead> {
-    let parsed = match result {
-        Ok(Some(parsed)) => parsed,
-        Ok(None) => return Ok(LogRead::Empty),
-        Err(_) => {
-            save_read_error(tx, path, source)?;
-            return Ok(LogRead::Unreadable);
-        }
-    };
-    let lines = parsed.diagnostics;
+    lines: LineDiagnostics,
+) -> Result<()> {
     let path = path_key(path);
     if lines.is_empty() {
         tx.execute("DELETE FROM parse_diagnostics WHERE file_path = ?", [path])?;
@@ -74,7 +58,7 @@ pub(super) fn record_log_read(
             ],
         )?;
     }
-    Ok(LogRead::Parsed(parsed))
+    Ok(())
 }
 
 pub(super) fn load_parse_diagnostics(conn: &Connection) -> Result<Vec<FileParseDiagnostics>> {

@@ -12,7 +12,7 @@ use chunks::{CREATE_CHUNK_MESSAGE_ROWS, READ_CHUNK_BATCH, STAGE_CHUNK_MESSAGES};
 use chunks::{index_chunks_observed, reconcile_chunks};
 pub use diagnostics::FileParseDiagnostics;
 use diagnostics::{
-    LogRead, cleanup_parse_diagnostics, load_parse_diagnostics, record_log_read, save_read_error,
+    cleanup_parse_diagnostics, load_parse_diagnostics, save_line_diagnostics, save_read_error,
 };
 #[cfg(test)]
 pub(crate) use scan::SkippedReason;
@@ -270,11 +270,15 @@ fn index_file_with_parser(
         }
     }
 
-    let mut parsed = match record_log_read(ctx.tx, fpath, *source, parse(fpath, *source))? {
-        LogRead::Parsed(parsed) => parsed,
-        LogRead::Empty => return Ok(IndexOutcome::Empty),
-        LogRead::Unreadable => return Ok(IndexOutcome::Failed),
+    let mut parsed = match parse(fpath, *source) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => return Ok(IndexOutcome::Empty),
+        Err(_) => {
+            save_read_error(ctx.tx, fpath, *source)?;
+            return Ok(IndexOutcome::Failed);
+        }
     };
+    save_line_diagnostics(ctx.tx, fpath, *source, parsed.diagnostics)?;
 
     if parsed.messages.is_empty() {
         if !parsed.diagnostics.is_empty() {
