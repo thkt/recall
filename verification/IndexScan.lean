@@ -72,6 +72,15 @@ theorem committed (marker : Option Int) :
   unfold finish
   split <;> simp_all [pending]
 
+def settle (marker : Option Int) :=
+  if pending marker then finish marker else marker
+
+theorem guarded_idempotent (marker : Option Int) :
+    settle (settle marker) = settle marker := by
+  by_cases h : pending marker = true
+  · simp [settle, h, (committed marker).1]
+  · simp [settle, h]
+
 example : finish (finish (some (-2))) ≠ finish (some (-2)) := by decide
 
 end IndexScan
