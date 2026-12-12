@@ -204,10 +204,10 @@ fn create_generation_tracking(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn table_def(conn: &Connection, name: &str) -> Result<Option<String>> {
+pub(crate) fn table_def(conn: &Connection, name: &str) -> rusqlite::Result<Option<String>> {
     let mut query =
         conn.prepare_cached("SELECT sql FROM sqlite_master WHERE type='table' AND name=?1")?;
-    Ok(query.query_row([name], |row| row.get(0)).optional()?)
+    query.query_row([name], |row| row.get(0)).optional()
 }
 
 pub(crate) const EMPTY_MESSAGE_RANGE: (i64, i64) = (1, 0);

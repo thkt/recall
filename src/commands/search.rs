@@ -89,9 +89,7 @@ pub(crate) fn run_search_with(
         return Ok(search_idle_output().with_degraded_note(index.stale_note));
     }
 
-    let identity = query
-        .as_ref()
-        .map(|_| model::check_index(conn, &model::selected().identity()));
+    let identity = query.as_ref().map(|_| model::check_selected_index(conn));
 
     let (outcome, model_note) = thread::scope(|scope| {
         let loading = matches!(identity, Some(Ok(()))).then(|| scope.spawn(load_embedder));

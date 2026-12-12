@@ -1,4 +1,4 @@
-use crate::db::read_scalar;
+use crate::db::{read_scalar, table_def};
 use crate::error::RecallError;
 use crate::{
     embedding::{EMBEDDING_DIMS, Embed},
@@ -281,13 +281,12 @@ pub enum IndexIdentityError {
     Unreadable(#[from] rusqlite::Error),
 }
 
-pub fn check_index(conn: &Connection, fingerprint: &str) -> Result<(), IndexIdentityError> {
-    let vectors: Option<String> = read_scalar(
-        conn,
-        "SELECT sql FROM sqlite_master WHERE name='vec_chunks' AND type='table'",
-        [],
-    )
-    .optional()?;
+pub(crate) fn check_selected_index(conn: &Connection) -> Result<(), IndexIdentityError> {
+    check_index(conn, &selected().identity())
+}
+
+fn check_index(conn: &Connection, fingerprint: &str) -> Result<(), IndexIdentityError> {
+    let vectors = table_def(conn, "vec_chunks")?;
     if vectors.is_some_and(|sql| !sql.contains(&format!("[{EMBEDDING_DIMS}]"))) {
         return Err(IndexIdentityError::Mismatch);
     }

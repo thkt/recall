@@ -142,7 +142,7 @@ fn an_index_whose_vectors_are_not_512_wide_is_never_bound_or_written_even_withou
         assert_eq!(opened.is_ok(), accepted, "{table}");
         let (reader, _) = db::open_db_readonly(&path).unwrap();
         assert_eq!(
-            model::check_index(&reader, &model::selected().identity()).is_ok(),
+            model::check_selected_index(&reader).is_ok(),
             accepted,
             "{table}"
         );

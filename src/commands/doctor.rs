@@ -106,17 +106,23 @@ pub(crate) fn run_doctor(
     let (mut checks, stale_note, plan) = match ReadIndex::open(path) {
         Ok(index) => {
             let conn = &index.conn;
-            let identity = model::check_index(conn, &model::selected().identity());
+            let (identity, status) = match model::check_selected_index(conn) {
+                Ok(()) => (Identity::MatchesOrUnbound, CheckStatus::Pass),
+                Err(IndexIdentityError::Unreadable(e)) => (
+                    Identity::Unreadable,
+                    CheckStatus::Fail(could_not_run(e), UNREADABLE_IDENTITY_REMEDY),
+                ),
+                Err(e @ IndexIdentityError::Mismatch) => (
+                    Identity::Mismatch,
+                    CheckStatus::Fail(e.to_string(), MODEL_INDEX_REMEDY),
+                ),
+            };
             let schema = db::schema_state(conn);
             let plan = Plan::for_index(
                 fix,
                 IndexAccess::Opened {
                     schema_current: matches!(schema, Ok(db::SchemaState::Current)),
-                    identity: match identity {
-                        Ok(()) => Identity::MatchesOrUnbound,
-                        Err(IndexIdentityError::Unreadable(_)) => Identity::Unreadable,
-                        Err(IndexIdentityError::Mismatch) => Identity::Mismatch,
-                    },
+                    identity,
                 },
             );
             let mut checks = match schema {
@@ -142,16 +148,7 @@ pub(crate) fn run_doctor(
                 )],
                 Err(e) => open_failure_checks(e),
             };
-            let identity = match identity {
-                Ok(()) => CheckStatus::Pass,
-                Err(IndexIdentityError::Unreadable(e)) => {
-                    CheckStatus::Fail(could_not_run(e), UNREADABLE_IDENTITY_REMEDY)
-                }
-                Err(e @ IndexIdentityError::Mismatch) => {
-                    CheckStatus::Fail(e.to_string(), MODEL_INDEX_REMEDY)
-                }
-            };
-            checks.push(("model_identity", identity));
+            checks.push(("model_identity", status));
             (checks, index.stale_note, plan)
         }
         Err(e) => (
