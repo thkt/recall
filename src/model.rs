@@ -253,7 +253,6 @@ fn install_artifact(root: &Path, name: &str, expected: &str, mut reader: impl Re
         file.sync_all()?;
         verify_checksum(&temp, expected, "download")
     })
-    .map(drop)
 }
 
 pub(crate) fn download_and_verify_model() -> Result<(), RecallError> {

@@ -1,9 +1,10 @@
 use super::*;
 use crate::test_support::{files::write as seed, test_process, wait_for};
 use std::{
+    io::ErrorKind,
     io::{BufRead, BufReader, Write as _},
     net::TcpListener,
-    process::{Command, Stdio},
+    process::{self, Command, Stdio},
     thread,
 };
 
@@ -40,13 +41,6 @@ fn child(root: &Path, mode: &str) -> Command {
 #[track_caller]
 fn run(command: &mut Command) {
     assert!(command.status().unwrap().success(), "{command:?}");
-}
-
-fn same_file(left: &Path, right: &Path) {
-    use std::os::unix::fs::MetadataExt;
-    let left = fs::metadata(left).unwrap();
-    let right = fs::metadata(right).unwrap();
-    assert_eq!((left.dev(), left.ino()), (right.dev(), right.ino()));
 }
 
 #[test]
@@ -92,38 +86,9 @@ fn cache_child() {
             assert_bad_weights();
             assert_eq!(fs::read(model_file).unwrap(), b"corrupt");
         }
-        "reuse" => {
-            assert!(cached().unwrap());
-            let weights = home.join(LEGACY).join("model.safetensors");
-            assert_eq!(fs::read(&weights).unwrap(), WEIGHTS);
-            same_file(&model_file, &weights);
-            fs::rename(&model_file, cache.join("saved-model")).unwrap();
-            fs::write(&model_file, b"corrupt").unwrap();
-            assert_bad_weights();
-            let next = ModelSpec {
-                tokenizer_sha256: sha256_hex(b"updated tokenizer"),
-                ..spec.clone()
-            };
-            let next_cache = cache_dir(&next);
-            let staging = next_cache.join(format!(".model.safetensors.{}.reuse", process::id()));
-            seed(&staging, b"someone else");
-            super::super::tests::assert_staging_collision(
-                download_artifacts(&next, &next_cache),
-                &staging,
-                &next_cache.join("model.safetensors"),
-            );
-
-            for (spec, root, tokenizer_dir) in [(&spec, cache, "old"), (&next, next_cache, "new")] {
-                download_artifacts(spec, &root).unwrap();
-                assert!(has_artifact_pair(&root));
-                assert!(cached_artifacts(spec, &root).unwrap());
-                let source = home.join(format!(
-                    "xdg/embedding-models/{tokenizer_dir}/tokenizer.json"
-                ));
-                assert_eq!(hash_file(&source).unwrap(), spec.tokenizer_sha256);
-                same_file(&root.join("model.safetensors"), &weights);
-                same_file(&root.join("tokenizer.json"), &source);
-            }
+        "missing" => {
+            assert!(!cached().unwrap());
+            assert!(!cache.exists());
         }
         "download" => download_artifacts(&spec, &cache).unwrap(),
         "checksum-error" => assert_eq!(
@@ -194,38 +159,14 @@ fn cache_respects_hf_xdg_and_home_precedence() {
 }
 
 #[test]
-fn legacy_recall_cache_is_verified_and_reused_offline_without_copying() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let tokenizer = root.join("xdg/embedding-models/old");
-    let corrupt = root.join(".cache/recall/models/corrupt");
-    seed(
-        root.join("new-hf/embedding-models/valid/model.safetensors"),
-        WEIGHTS,
-    );
-    seed(root.join(LEGACY).join("model.safetensors"), WEIGHTS);
-    seed(corrupt.join("model.safetensors"), b"invalid legacy model");
-    seed(corrupt.join("tokenizer.json"), b"invalid legacy tokenizer");
-    seed(tokenizer.join("tokenizer.json"), TOKENIZER);
-    seed(
-        root.join("xdg/embedding-models/new/tokenizer.json"),
-        b"updated tokenizer",
-    );
-    for hf in ["new-hf", "without-home"] {
-        let mut command = child(root, "reuse");
-        if hf == "without-home" {
-            command.env_remove("HOME");
-        } else {
-            command.current_dir(&tokenizer);
-        }
-        run(command
-            .env("HF_HOME", root.join(hf))
-            .env("XDG_CACHE_HOME", root.join("xdg")));
+fn missing_cache_does_not_import_artifacts_from_other_directories() {
+    for source in [LEGACY, ".cache/embedding-models/other"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        seed(root.join(source).join("model.safetensors"), WEIGHTS);
+        seed(root.join(source).join("tokenizer.json"), TOKENIZER);
+        run(&mut child(root, "missing"));
     }
-    assert_eq!(
-        fs::read(corrupt.join("model.safetensors")).unwrap(),
-        b"invalid legacy model"
-    );
 }
 
 #[test]
@@ -281,8 +222,10 @@ fn concurrent_downloads_share_a_lock_and_retry_only_the_damaged_artifact() {
             .env("__MODEL_CACHE_TEST_SERVER", &address);
         command
     };
-    let partial = root.join("partial");
-    run(command("checksum-error").env("RECALL_MODEL_DIR", &partial));
+    let partial = root
+        .join("hf/embedding-models")
+        .join(artifact_identity(&spec()));
+    run(command("checksum-error").env_remove("RECALL_MODEL_DIR"));
     assert_eq!(
         fs::read(partial.join("model.safetensors")).unwrap(),
         WEIGHTS

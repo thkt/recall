@@ -1,8 +1,8 @@
-use super::{cache::cache_bases, digest::digest_hex};
+use super::{cache::cache_base, digest::digest_hex};
 use crate::runtime::create_private_file;
 use sha2::{Digest, Sha256};
 use std::{
-    env, fs,
+    fs,
     io::{self, Write},
     path::{Path, PathBuf},
     process,
@@ -19,7 +19,7 @@ pub(super) fn record_key<'a>(fields: impl IntoIterator<Item = &'a [u8]>) -> Stri
 }
 
 pub(super) fn host_state_dir(leaf: &str) -> Option<PathBuf> {
-    let base = cache_bases(env::var_os("HOME")).next()?;
+    let base = cache_base()?;
     Some(base.join("recall").join(leaf))
 }
 
@@ -46,25 +46,16 @@ pub(super) fn warn_unless_missing<T>(
 pub(super) fn write_atomically(target: &Path, contents: &str) -> io::Result<()> {
     target.parent().map_or(Ok(()), fs::create_dir_all)?;
     let temp = target.with_file_name(format!(".{}.{}.tmp", process::id(), next_nonce()));
-    publish_private_file(&temp, target, |f| f.write_all(contents.as_bytes())).map(drop)
+    publish_private_file(&temp, target, |f| f.write_all(contents.as_bytes()))
 }
 
 pub(super) fn publish_private_file<E: From<io::Error>>(
     temp: &Path,
     target: &Path,
     prepare: impl FnOnce(&mut fs::File) -> Result<(), E>,
-) -> Result<fs::File, E> {
-    let mut file = create_private_file(temp)?;
-    publish_staged(temp, target, prepare(&mut file))?;
-    Ok(file)
-}
-
-pub(super) fn publish_staged<E: From<io::Error>>(
-    temp: &Path,
-    target: &Path,
-    prepared: Result<(), E>,
 ) -> Result<(), E> {
-    prepared
+    let mut file = create_private_file(temp)?;
+    prepare(&mut file)
         .and_then(|()| fs::rename(temp, target).map_err(E::from))
         .inspect_err(|_| {
             let _ = fs::remove_file(temp);
