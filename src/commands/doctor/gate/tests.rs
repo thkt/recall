@@ -17,11 +17,10 @@ fn doctor_fix_repairs_exactly_the_rows_of_the_contract_table() {
         (opened(false, Mismatch), false, false),
     ] {
         for fix in [false, true] {
-            let plan = Plan::for_index(fix, index);
-            assert_eq!(plan.repair_orphans, fix && orphans);
+            assert_eq!(index.repair_orphans(fix), fix && orphans);
             for model_passes in [false, true] {
                 assert_eq!(
-                    plan.recovers_model(model_passes),
+                    index.recovers_model(fix, model_passes),
                     fix && model && !model_passes
                 );
             }

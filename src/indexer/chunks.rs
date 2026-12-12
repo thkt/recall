@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use itertools::Itertools as _;
-use rusqlite::{Connection, Row, Transaction, TransactionBehavior};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use tracing::{debug, info};
 
 use super::ReuseStats;
@@ -100,10 +100,13 @@ pub(super) fn index_chunks_observed(
         let (batch, rest) = split_batch(remaining, CHUNK_BATCH_SESSIONS, |session| session.2);
         let mut stmt = tx.prepare_cached(READ_CHUNK_BATCH)?;
         let rows = stmt.query_map([&batch[0].0, &batch[batch.len() - 1].0], |row| {
-            let session: String = row.get(0)?;
-            let message = read_chunk_message(row, 1, &session)?;
+            let (session, rowid, role, text): (String, i64, String, String) = row.try_into()?;
             stats.messages_read += 1;
-            Ok(message.map(|m| (session, m)))
+            let Some(role) = Role::from_db(&role) else {
+                debug!(%role, session_id = session.as_str(), "unknown role");
+                return Ok(None);
+            };
+            Ok(Some((session, (rowid, Message { role, text }))))
         })?;
         let mut messages = rows.process_results(|rows| rows.flatten().into_group_map())?;
         stats.message_batches += 1;
@@ -137,21 +140,6 @@ pub(super) fn index_chunks_observed(
         "Chunking complete"
     );
     Ok(stats)
-}
-
-pub(super) fn read_chunk_message(
-    row: &Row<'_>,
-    start: usize,
-    session_id: &str,
-) -> rusqlite::Result<Option<(i64, Message)>> {
-    let rowid = row.get(start)?;
-    let role_str: String = row.get(start + 1)?;
-    let text = row.get(start + 2)?;
-    let Some(role) = Role::from_db(&role_str) else {
-        debug!(role = %role_str, session_id, "unknown role");
-        return Ok(None);
-    };
-    Ok(Some((rowid, Message { role, text })))
 }
 
 fn insert_chunk(

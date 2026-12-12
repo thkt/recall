@@ -2,6 +2,7 @@ use crate::embedding::{EMBEDDING_DIMS, Embed, EmbedError};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
+    array,
     fs::File,
     io::{self, BufReader, Read},
     num::NonZeroUsize,
@@ -21,9 +22,10 @@ struct TensorInfo {
     data_offsets: [u64; 2],
 }
 
+type WeightRow = [u16; EMBEDDING_DIMS];
+
 pub struct StaticEmbedding {
-    rows: Vec<u16>,
-    vocab: usize,
+    rows: Vec<WeightRow>,
     halves: Vec<f32>,
     unknown: u32,
     tokenizer: Tokenizer,
@@ -41,7 +43,7 @@ fn f16_to_f32(bits: u16) -> f32 {
     if negative { -magnitude } else { magnitude }
 }
 
-fn read_rows(path: &Path) -> Result<(Vec<u16>, usize)> {
+fn read_rows(path: &Path) -> Result<Vec<WeightRow>> {
     let mut file = BufReader::with_capacity(1 << 20, File::open(path)?);
     let mut length = [0; 8];
     file.read_exact(&mut length)?;
@@ -75,30 +77,29 @@ fn read_rows(path: &Path) -> Result<(Vec<u16>, usize)> {
     );
     io::copy(&mut (&mut file).take(start), &mut io::sink())?;
     let mut row = vec![0; width * 2];
-    let mut rows = Vec::with_capacity(vocab * EMBEDDING_DIMS);
+    let mut rows = Vec::with_capacity(vocab);
     for _ in 0..vocab {
         file.read_exact(&mut row)?;
-        let (halves, _) = row[..EMBEDDING_DIMS * 2].as_chunks::<2>();
-        rows.extend(halves.iter().map(|&bytes| u16::from_le_bytes(bytes)));
+        let (halves, _) = row.as_chunks::<2>();
+        rows.push(array::from_fn(|i| u16::from_le_bytes(halves[i])));
     }
-    Ok((rows, vocab))
+    Ok(rows)
 }
 
 impl StaticEmbedding {
     pub fn load(weights: &Path, tokenizer: &Path) -> Result<Self> {
-        let (rows, vocab) = read_rows(weights)?;
+        let rows = read_rows(weights)?;
         let mut tokenizer = Tokenizer::from_file(tokenizer).map_err(anyhow::Error::from_boxed)?;
         tokenizer.with_padding(None);
         let unknown = tokenizer
             .token_to_id(UNKNOWN_TOKEN)
             .with_context(|| format!("tokenizer has no {UNKNOWN_TOKEN} token"))?;
         ensure!(
-            usize::try_from(unknown)? < vocab,
+            usize::try_from(unknown)? < rows.len(),
             "{UNKNOWN_TOKEN} is outside the weights"
         );
         Ok(Self {
             rows,
-            vocab,
             halves: (0..=u16::MAX).map(f16_to_f32).collect(),
             unknown,
             tokenizer,
@@ -117,8 +118,10 @@ impl StaticEmbedding {
         let mut sum = vec![0.0_f32; EMBEDDING_DIMS];
         for &id in ids {
             let id = usize::try_from(id)?;
-            ensure!(id < self.vocab, "token id {id} is outside the weights");
-            let row = &self.rows[id * EMBEDDING_DIMS..(id + 1) * EMBEDDING_DIMS];
+            let row = self
+                .rows
+                .get(id)
+                .with_context(|| format!("token id {id} is outside the weights"))?;
             for (total, &half) in sum.iter_mut().zip(row) {
                 *total += self.halves[usize::from(half)];
             }

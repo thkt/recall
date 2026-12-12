@@ -77,18 +77,16 @@ fn visit_qa_bodies(
         };
         let question = question.text.as_str();
         let available = MAX_QA_BYTES.saturating_sub(question.len() + 1);
-        let repeat = !answer.is_empty() && available >= answer.len().min(4);
-        let (standalone, prefix) = if repeat {
-            ("", question)
-        } else {
-            (question, "")
-        };
         let hi = turn[turn.len() - 1].0;
-        for (text, prefix) in [(standalone, ""), (answer.as_ref(), prefix)] {
-            let limit = MAX_QA_BYTES - prefix.len() - usize::from(!prefix.is_empty());
-            for part in ChunkFormat::Original.pieces(text, limit) {
-                let prefixed = (!prefix.is_empty()).then(|| format!("{prefix}\n{part}"));
-                emit(prefixed.as_deref().unwrap_or(part), *lo, hi)?;
+        if !answer.is_empty() && available >= answer.len().min(4) {
+            for part in ChunkFormat::Original.pieces(&answer, available) {
+                emit(&format!("{question}\n{part}"), *lo, hi)?;
+            }
+        } else {
+            for text in [question, answer.as_ref()] {
+                for part in ChunkFormat::Original.pieces(text, MAX_QA_BYTES) {
+                    emit(part, *lo, hi)?;
+                }
             }
         }
     }
