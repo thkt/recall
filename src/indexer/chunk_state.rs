@@ -26,10 +26,10 @@ pub(super) fn has_current_chunks(tx: &Transaction, session_id: &str) -> Result<b
 }
 
 pub(super) fn record_chunked(tx: &Transaction, session_id: &str) -> Result<()> {
-    tx.execute(
+    tx.prepare_cached(
         "UPDATE sessions SET chunks_indexed = CASE chunks_indexed WHEN ?1 THEN -?1 ELSE 0 END \
          WHERE session_id = ?2",
-        (PARSED_WITH_CHUNKS_PENDING, session_id),
-    )?;
+    )?
+    .execute((PARSED_WITH_CHUNKS_PENDING, session_id))?;
     Ok(())
 }

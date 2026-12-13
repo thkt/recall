@@ -381,15 +381,6 @@ fn unreadable_message_text_aborts_chunking_even_under_an_unknown_role() {
     conn.assert_count("qa_chunks", 0);
 }
 
-impl chunks::ChunkStats {
-    #[track_caller]
-    fn assert_reads(&self, scans: usize, batches: usize, messages: usize) {
-        assert_eq!(self.message_scans(), scans);
-        assert_eq!(self.message_batches, batches);
-        assert_eq!(self.messages_read, messages);
-    }
-}
-
 #[track_caller]
 fn assert_chunk_pass(
     conn: &mut Connection,
@@ -414,7 +405,7 @@ fn assert_chunk_pass(
     let mut expected = vec!["index: chunking: started (not yet complete)".to_owned()];
     if sessions == 0 {
         conn.batch("DROP VIEW temp.messages");
-        stats.assert_reads(0, 0, 0);
+        assert_eq!(stats.messages_read, 0);
         expected.push("index: chunking: no pending sessions".to_owned());
     } else {
         expected.push(format!(
@@ -479,18 +470,20 @@ fn a_failed_chunk_pass_rolls_back_before_a_retry_reports_the_committed_chunks() 
 }
 
 #[test]
-fn chunk_batches_count_utf8_source_bytes() {
+fn chunking_reads_one_session_at_a_time_even_for_large_utf8_messages() {
     let (_dir, mut conn) = setup_test_db();
     let body = "é".repeat(2_097_152);
     for (id, text) in [("a", body.as_str()), ("b", &body), ("c", "x")] {
         conn.seed_session(id);
-        conn.seed_message(id, "system", text);
+        conn.seed_message(id, "assistant", text);
     }
-    assert_eq!(index_chunks(&mut conn).unwrap().message_batches, 2);
+    let stats = index_chunks(&mut conn).unwrap();
+    assert_eq!(stats.messages_read, 3);
+    assert_eq!(stats.peak_session_bytes, body.len());
 }
 
 #[test]
-fn chunk_batches_of_65_interleaved_sessions_preserve_order_and_search_ranges() {
+fn interleaved_sessions_preserve_message_order_and_search_ranges() {
     let (_dir, mut conn) = setup_test_db();
     conn.batch(
         "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 64)
@@ -523,27 +516,27 @@ fn chunk_batches_of_65_interleaved_sessions_preserve_order_and_search_ranges() {
         let actual: Vec<(String, String, i64, i64)> = read_tuples(&conn, sql).unwrap();
         assert_eq!(actual, expected, "{sql}");
     }
-    stats.assert_reads(1, 2, 260);
-    // why-not: whole plan rows, because index names and the FTS5 index string change with the SQLite version and schema
-    conn.batch(CREATE_CHUNK_MESSAGE_ROWS);
-    let plan = |sql: &str, params: &[&str]| -> [String; 2] {
-        conn.query_plan(sql, rusqlite::params_from_iter(params))
-            .try_into()
-            .expect("expected exactly two plan rows")
-    };
-    let [outer, inner] = plan(STAGE_CHUNK_MESSAGES, &[]);
-    assert!(outer.starts_with("SCAN m VIRTUAL TABLE "), "{outer}");
-    assert!(
-        inner.starts_with("SEARCH s ")
-            && inner.ends_with("(session_id=?)")
-            && !inner.contains("AUTOMATIC"),
-        "{inner}"
+    assert_eq!(stats.messages_read, 260);
+    let plan = conn.query_plan(PENDING_ROWS, []);
+    assert_eq!(
+        plan.iter()
+            .filter(|step| step.starts_with("SCAN m VIRTUAL TABLE "))
+            .count(),
+        1,
+        "{plan:?}"
     );
-    let [outer, inner] = plan(READ_CHUNK_BATCH, &["s000", "s064"]);
-    assert!(outer.starts_with("SEARCH r USING PRIMARY KEY "), "{outer}");
     assert!(
-        inner.starts_with("SCAN m VIRTUAL TABLE ") && inner.contains('='),
-        "{inner}"
+        plan.iter().any(|step| step.starts_with("SEARCH s ")
+            && step.ends_with("(session_id=?)")
+            && !step.contains("AUTOMATIC")),
+        "{plan:?}"
+    );
+    let lookup = conn.query_plan(READ_MESSAGE, [1]);
+    assert!(
+        lookup
+            .iter()
+            .any(|step| step.contains("VIRTUAL TABLE") && step.contains('=')),
+        "{lookup:?}"
     );
 }
 
@@ -885,4 +878,25 @@ fn offline_changes_preserve_the_last_searchable_version_until_reconciliation() {
             );
         }
     }
+}
+
+#[test]
+fn pending_sessions_with_gaps_skip_completed_messages_and_keep_empty_sessions() {
+    let (_dir, mut db) = setup_test_db();
+    for id in ["a", "b", "c", "d", "e", "f"] {
+        db.seed_session(id);
+    }
+    db.seed_message("d", "user", "fourth");
+    db.seed_message("b", "user", "second");
+    db.seed_message("d", "assistant", "reply");
+    db.batch(
+        "UPDATE sessions SET chunks_indexed=2 WHERE session_id='c';
+              INSERT INTO messages VALUES ('c','user',x'ff'),('unknown','user',x'ff')",
+    );
+    assert_chunk_pass(&mut db, 5, 3, 2);
+    db.assert_strings(
+        "SELECT content FROM qa_chunks ORDER BY id",
+        &["second", "fourth\nreply"],
+    );
+    assert_chunk_pass(&mut db, 0, 0, 0);
 }

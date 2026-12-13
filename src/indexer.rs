@@ -8,7 +8,7 @@ mod scan;
 #[cfg(test)]
 pub(crate) use chunks::index_chunks;
 #[cfg(test)]
-use chunks::{CREATE_CHUNK_MESSAGE_ROWS, READ_CHUNK_BATCH, STAGE_CHUNK_MESSAGES};
+use chunks::{PENDING_ROWS, READ_MESSAGE};
 use chunks::{index_chunks_observed, reconcile_chunks};
 pub use diagnostics::FileParseDiagnostics;
 use diagnostics::{

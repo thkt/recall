@@ -1,14 +1,12 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
-use itertools::Itertools as _;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use tracing::{debug, info};
 
 use super::ReuseStats;
 use super::chunk_state::{self, chunks_pending};
 use super::chunker::visit_chunks;
-use crate::batch::split_batch;
 use crate::db::{ChunkRemoval, chunk_pending, json_ids, read_tuples};
 use crate::index_observer::Observer;
 use crate::parser::{Message, Role};
@@ -17,35 +15,17 @@ use std::time::Instant;
 #[derive(Debug, Default)]
 pub(crate) struct ChunkStats {
     pub chunks_created: usize,
-    pub message_batches: usize,
     pub messages_read: usize,
+    pub peak_session_bytes: usize,
 }
 
-impl ChunkStats {
-    pub(super) fn message_scans(&self) -> usize {
-        usize::from(self.message_batches > 0)
-    }
-}
-
-const CHUNK_BATCH_SESSIONS: usize = 64;
-
-pub(super) const CREATE_CHUNK_MESSAGE_ROWS: &str = "CREATE TEMP TABLE chunk_message_rows (
-         session_id TEXT NOT NULL,
-         message_rowid INTEGER NOT NULL,
-         text_bytes INTEGER NOT NULL,
-         PRIMARY KEY (session_id, message_rowid)
-     ) WITHOUT ROWID;";
-pub(super) const STAGE_CHUNK_MESSAGES: &str = concat!(
-    "INSERT INTO chunk_message_rows (session_id, message_rowid, text_bytes)
-     SELECT m.session_id, m.rowid, length(CAST(m.text AS BLOB))
-     FROM messages m CROSS JOIN sessions s ON s.session_id = m.session_id
-     WHERE ",
-    chunks_pending!()
+pub(super) const PENDING_ROWS: &str = concat!(
+    "SELECT s.session_id, m.rowid FROM messages m
+     CROSS JOIN sessions s ON s.session_id = m.session_id WHERE ",
+    chunks_pending!(),
+    " ORDER BY s.session_id, m.rowid"
 );
-pub(super) const READ_CHUNK_BATCH: &str = "SELECT r.session_id, m.rowid, m.role, m.text
-     FROM chunk_message_rows r CROSS JOIN messages m ON m.rowid = r.message_rowid
-     WHERE r.session_id >= ?1 AND r.session_id <= ?2
-     ORDER BY r.session_id, r.message_rowid";
+pub(super) const READ_MESSAGE: &str = "SELECT role, text FROM messages WHERE rowid = ?1";
 
 #[cfg(test)]
 pub(crate) fn index_chunks(conn: &mut Connection) -> Result<ChunkStats> {
@@ -62,28 +42,12 @@ pub(super) fn index_chunks_observed(
         ("chunks_created_committed", 0),
     ]);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !tx
-        .prepare(concat!("SELECT 1 FROM sessions WHERE ", chunks_pending!()))?
-        .exists([])?
-    {
-        observer.set_counts([
-            ("sessions_chunk_pending", 0),
-            ("sessions_chunk_remaining", 0),
-            ("sessions_chunked_empty", 0),
-        ]);
-        stage.finish("no pending sessions");
-        return Ok(ChunkStats::default());
-    }
-    tx.execute_batch(CREATE_CHUNK_MESSAGE_ROWS)?;
-    tx.execute(STAGE_CHUNK_MESSAGES, [])?;
-    let sessions: Vec<(String, Option<i64>, i64)> = read_tuples(
+    let sessions: Vec<(String, Option<i64>)> = read_tuples(
         &tx,
         concat!(
-            "SELECT s.session_id, s.timestamp, COALESCE(SUM(r.text_bytes), 0)
-             FROM sessions s LEFT JOIN chunk_message_rows r ON r.session_id = s.session_id
-             WHERE ",
+            "SELECT session_id, timestamp FROM sessions WHERE ",
             chunks_pending!(),
-            " GROUP BY s.session_id ORDER BY s.session_id"
+            " ORDER BY session_id"
         ),
     )?;
     let total = sessions.len();
@@ -91,39 +55,52 @@ pub(super) fn index_chunks_observed(
         ("sessions_chunk_pending", total),
         ("sessions_chunk_remaining", total),
     ]);
-    let mut empty = 0;
+    if total == 0 {
+        observer.set_counts([("sessions_chunked_empty", 0)]);
+        stage.finish("no pending sessions");
+        return Ok(ChunkStats::default());
+    }
     info!(count = total, "Chunking sessions");
-
     let mut stats = ChunkStats::default();
-    let mut remaining = sessions.as_slice();
-    while !remaining.is_empty() {
-        let (batch, rest) = split_batch(remaining, CHUNK_BATCH_SESSIONS, |session| session.2);
-        let mut stmt = tx.prepare_cached(READ_CHUNK_BATCH)?;
-        let rows = stmt.query_map([&batch[0].0, &batch[batch.len() - 1].0], |row| {
-            let (session, rowid, role, text): (String, i64, String, String) = row.try_into()?;
-            stats.messages_read += 1;
-            let Some(role) = Role::from_db(&role) else {
-                debug!(%role, session_id = session.as_str(), "unknown role");
-                return Ok(None);
-            };
-            Ok(Some((session, (rowid, Message { role, text }))))
-        })?;
-        let mut messages = rows.process_results(|rows| rows.flatten().into_group_map())?;
-        stats.message_batches += 1;
-        let completed_before_batch = total - remaining.len();
-        for (offset, (session_id, timestamp, _)) in batch.iter().enumerate() {
-            let body = messages.remove(session_id).unwrap_or_default();
+    let mut empty = 0;
+    {
+        let mut keys = tx.prepare(PENDING_ROWS)?;
+        let mut read = tx.prepare(READ_MESSAGE)?;
+        let mut rows = keys.query([])?;
+        let mut next = rows.next()?;
+        for (i, (session_id, timestamp)) in sessions.iter().enumerate() {
+            let mut body = Vec::new();
+            let mut bytes = 0;
+            while let Some(row) = next
+                && row.get_ref(0)?.as_str()? == session_id.as_str()
+            {
+                let rowid = row.get::<_, i64>(1)?;
+                let (role, text): (String, String) = read.query_row([rowid], |r| r.try_into())?;
+                stats.messages_read += 1;
+                bytes += text.len();
+                if let Some(role) = Role::from_db(&role) {
+                    body.push((rowid, Message { role, text }));
+                } else {
+                    debug!(%role, %session_id, "unknown role");
+                }
+                next = rows.next()?;
+            }
+            stats.peak_session_bytes = stats.peak_session_bytes.max(bytes);
             let created = visit_chunks(&body, |text, lo, hi| {
                 insert_chunk(&tx, session_id, *timestamp, text, lo, hi)
             })?;
             stats.chunks_created += created;
             empty += usize::from(created == 0);
-            chunk_state::record_chunked(&tx, session_id)?;
-            stage.progress(completed_before_batch + offset + 1, total);
+            if i + 1 < total {
+                stage.progress(i + 1, total);
+            }
         }
-        remaining = rest;
+        anyhow::ensure!(next.is_none(), "unmatched message owner during chunking");
     }
-    tx.execute_batch("DROP TABLE chunk_message_rows;")?;
+    for (session_id, _) in sessions {
+        chunk_state::record_chunked(&tx, &session_id)?;
+    }
+    stage.progress(total, total);
     tx.commit()?;
     observer.set_counts([
         ("sessions_chunk_remaining", 0),
@@ -134,8 +111,7 @@ pub(super) fn index_chunks_observed(
     stage.finish("committed");
     debug!(
         sessions = total,
-        batches = stats.message_batches,
-        scans = stats.message_scans(),
+        peak_session_bytes = stats.peak_session_bytes,
         messages = stats.messages_read,
         "Chunking complete"
     );
