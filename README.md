@@ -31,9 +31,11 @@ Search returns up to 10 sessions by default. Start with `--limit 5` for a shorte
 
 Text search uses the same message for ranking a session, selecting the excerpt and locating the original exchange. Ties favor the earlier message. Splitting a reply across chunks does not change which message wins.
 
-Run the result’s `inspect` command as printed. When the matching exchange is known, it includes `--verify` and reads the entire exchange, even if it spans several chunks and the result's `chunk` field is null. If the indexed text changes, search again. Increase `--window` for neighboring messages. Verification covers the selected exchange only. It checks the index, not the original log on disk.
+To look up a past decision, start with the project name alone. Text search can miss terms split between a question and its answer.
 
-`show --chunk` requires `--verify`. Neighboring messages are limited to 4,000 characters each. When the exchange cannot be verified, search returns an `inspect` command that opens the whole session.
+Use the result’s `inspect` command. To check for revisions or pending decisions, change `--window 0` to `--window 5` on the first read to include five messages on either side. Keep `--verify`. Read the full session with `recall show <session-id>` only if you need more context or must check for later changes beyond that window. Avoid fetching the same text twice. Quote the sentence that directly supports the answer.
+
+`show --chunk` requires `--verify`, which checks only the matching exchange in the index. Search again if the content has changed. The check excludes neighboring messages (limited to 4,000 characters each) and the log on disk. When the range is known, you get the full exchange even if it spans several chunks and the result’s `chunk` field is null. When the range is unknown, `inspect` opens the full session.
 
 For filters, run `recall search --help`. In scripts, use `--json` and check `degraded` and `notes` even on exit code 0.
 
