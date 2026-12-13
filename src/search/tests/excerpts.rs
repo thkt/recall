@@ -151,3 +151,23 @@ fn long_filtered_messages_show_matching_text_within_one_fragment() {
         }
     }
 }
+
+#[test]
+fn filtered_excerpts_keep_the_original_case_of_unicode_fts_matches() {
+    for (body, query) in [
+        ("ПРИВЕТ", "привет NOT zz"),
+        ("ÄÖÜX", "zz OR äöüx"),
+        ("ＡＢＣ", "ａｂｃ NOT zz"),
+        ("ΣΟΣ", "σος NOT zz"),
+    ] {
+        let text = format!("{} {body} {}", "猫".repeat(3000), "犬".repeat(3000));
+        let (_dir, mut conn) = db_with_messages(&[("case", &text)]);
+        index_chunks(&mut conn).unwrap();
+        let results = search(&conn, query, &at_now()).unwrap();
+        let [hit] = results.as_slice() else {
+            panic!("{query}")
+        };
+        assert!(hit.excerpt.contains(body), "{query}");
+        assert!(hit.excerpt.len() <= 4096);
+    }
+}

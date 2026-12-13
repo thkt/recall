@@ -39,13 +39,13 @@ fn operator_match_expression_obeys_precedence_and_recovers_incomplete_input() {
         ("alpha ) NOT beta", r#"("alpha" NOT "beta")"#),
     ] {
         let Query::Text {
-            keyword: plan,
+            keyword: KeywordQuery::Fts(expr),
             semantic: None,
         } = Query::parse(Some(query)).unwrap()
         else {
             panic!("{query}")
         };
-        assert_eq!(plan.fts(), Some(expected), "{query}");
+        assert_eq!(expr, expected, "{query}");
     }
 }
 
@@ -55,8 +55,12 @@ fn nesting_is_bounded_and_long_not_chains_do_not_overflow() {
     assert!(Query::parse(Some(&unclosed)).is_ok());
     assert!(Query::parse(Some(&format!("({unclosed}"))).is_err());
     let query = format!("alpha{}", " NOT beta".repeat(100_000));
-    let Query::Text { keyword: plan, .. } = Query::parse(Some(&query)).unwrap() else {
+    let Query::Text {
+        keyword: KeywordQuery::Fts(expr),
+        ..
+    } = Query::parse(Some(&query)).unwrap()
+    else {
         panic!()
     };
-    assert_eq!(plan.fts().unwrap().matches(" NOT ").count(), 100_000);
+    assert_eq!(expr.matches(" NOT ").count(), 100_000);
 }

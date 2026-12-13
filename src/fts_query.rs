@@ -1,5 +1,6 @@
 use crate::error::RecallError;
-use std::iter;
+use itertools::Itertools;
+use std::{borrow::Cow, iter};
 
 mod operator;
 use operator::Node;
@@ -150,10 +151,16 @@ pub(crate) enum KeywordQuery {
 }
 
 impl KeywordQuery {
-    pub fn fts(&self) -> Option<&str> {
+    pub fn snippet_query(&self) -> Cow<'_, str> {
         match self {
-            Self::Fts(expr) => Some(expr),
-            Self::Filter { .. } => None,
+            Self::Fts(expr) => Cow::Borrowed(expr),
+            Self::Filter { terms, .. } => Cow::Owned(
+                terms
+                    .iter()
+                    .filter(|term| has_trigram(term))
+                    .map(|term| fts_quote(term))
+                    .join(" OR "),
+            ),
         }
     }
 }

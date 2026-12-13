@@ -5,18 +5,18 @@ use tracing::warn;
 use super::{KeywordQuery, SearchResult, SessionData, TextHits};
 use crate::indexer::FRAGMENT_BYTES;
 
-fn filtered_excerpt(text: String, terms: &[String]) -> String {
+fn filtered_excerpt(text: String, terms: &[String]) -> Option<String> {
     if text.len() <= FRAGMENT_BYTES {
-        return text;
+        return Some(text);
     }
     let folded = text.to_ascii_lowercase();
-    let at = terms.iter().find_map(|term| folded.find(term)).unwrap_or(0);
+    let at = terms.iter().find_map(|term| folded.find(term))?;
     let width = FRAGMENT_BYTES - 6;
     let start = text.ceil_char_boundary(at.saturating_sub(width / 2).min(text.len() - width));
     let end = text.floor_char_boundary((start + width).min(text.len()));
     let prefix = if start > 0 { "..." } else { "" };
     let suffix = if end < text.len() { "..." } else { "" };
-    format!("{prefix}{}{suffix}", &text[start..end])
+    Some(format!("{prefix}{}{suffix}", &text[start..end]))
 }
 
 fn lookup(
@@ -46,13 +46,11 @@ pub(super) fn fetch_chunks(
         WHERE c.session_id = ?1 AND ?2 BETWEEN c.src_rowid_lo AND c.src_rowid_hi \
         HAVING COUNT(*) = 1",
     )?;
-    let fts_query = query.fts();
-    let mut snippet = conn.prepare(if fts_query.is_some() {
+    let mut snippet = conn.prepare(
         "SELECT snippet(messages, 2, '**', '**', '...', 20), NULL \
-               FROM messages WHERE text MATCH ?1 AND rowid = ?2"
-    } else {
-        "SELECT text, NULL FROM messages WHERE rowid = ?2"
-    })?;
+               FROM messages WHERE text MATCH ?1 AND rowid = ?2",
+    )?;
+    let mut message = conn.prepare("SELECT text, NULL FROM messages WHERE rowid = ?1")?;
     let mut vector = conn.prepare("SELECT content, ?1 FROM qa_chunks WHERE id = ?1")?;
     Ok(sessions
         .map(|(session, nearest)| {
@@ -60,13 +58,17 @@ pub(super) fn fetch_chunks(
             let text = hits.sessions.get(session_id).and_then(|hit| {
                 let best = params![session_id, hit.best_row];
                 lookup(&mut ranged, best, session_id).or_else(|| {
-                    let (text, _) =
-                        lookup(&mut snippet, params![fts_query, hit.first_row], session_id)?;
-                    let excerpt = match query {
-                        KeywordQuery::Fts(_) => text,
-                        KeywordQuery::Filter { terms, .. } => filtered_excerpt(text, terms),
-                    };
-                    Some((excerpt, None))
+                    if let KeywordQuery::Filter { terms, .. } = query {
+                        let (text, _) = lookup(&mut message, [hit.first_row], session_id)?;
+                        if let Some(excerpt) = filtered_excerpt(text, terms) {
+                            return Some((excerpt, None));
+                        }
+                    }
+                    lookup(
+                        &mut snippet,
+                        params![query.snippet_query().as_ref(), hit.first_row],
+                        session_id,
+                    )
                 })
             });
             let (excerpt, chunk_id) = text
