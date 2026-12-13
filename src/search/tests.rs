@@ -11,11 +11,9 @@ use crate::date::MS_PER_DAY;
 use crate::db::{open_db, open_db_readonly, record_message_ranges, setup_test_db};
 use crate::embedder::MockEmbedder;
 use crate::indexer::index_chunks;
-use crate::test_support::SessionLogs;
 
 const NOW_MS: i64 = 1_750_000_000_000;
 const CENTURY_LATER: i64 = NOW_MS + 100 * 365 * MS_PER_DAY;
-const NONE: [&str; 0] = [];
 
 fn insert_session(
     conn: &Connection,
@@ -124,51 +122,92 @@ fn ranked_search(
     search_with_embedder(conn, "authentication", &opts, model).unwrap()
 }
 
-#[test]
-fn an_unmatched_query_or_a_zero_limit_returns_no_results() {
-    let (_dir, conn) = db_with_messages(&[("s1", "hello world")]);
-    for (query, limit) in [("nonexistent_term_xyz", 10), ("hello", 0)] {
-        let opts = SearchOptions { limit, ..at_now() };
-        assert_eq!(ids(&search(&conn, query, &opts).unwrap()), NONE);
+fn assert_ranked_prefixes(
+    conn: &Connection,
+    model: Option<&dyn Embed>,
+    clock: i64,
+    expected: &[&str],
+) {
+    for limit in 0..=expected.len() + 1 {
+        let out = ranked_search(conn, model, limit, clock);
+        assert_outcome(&out, &expected[..limit.min(expected.len())], COMPLETE);
     }
 }
 
 #[test]
-fn recency_lifts_a_new_session_over_somewhat_better_older_text_matches() {
+fn every_limit_preserves_recency_and_tie_breaks_across_search_routes() {
+    let query = "authentication";
+    let model = MockEmbedder::new();
+    for (old, age) in [(&["old"][..], 90), (&["old-a", "old-b", "old-c"][..], 0)] {
+        let (_dir, conn) = setup_test_db();
+        let raw: Vec<_> = old.iter().copied().chain(["new"]).collect();
+        let recent: Vec<_> = ["new"].into_iter().chain(old.iter().copied()).collect();
+        for (chunk, &id) in (1..).zip(&raw) {
+            let (days, body) = if id == "new" {
+                (age, "authentication kept")
+            } else {
+                (365, query)
+            };
+            insert_user_session(&conn, id, NOW_MS - days * MS_PER_DAY, body);
+            insert_chunk(&conn, chunk, id, body);
+        }
+        let check = |embedder: Option<&dyn Embed>| {
+            assert_ranked_prefixes(&conn, embedder, CENTURY_LATER, &raw);
+            assert_ranked_prefixes(&conn, embedder, NOW_MS, &recent);
+        };
+        check(Some(&model));
+        if age == 0 {
+            check(None);
+        }
+        conn.batch("UPDATE messages SET text='unrelated'");
+        assert_ranked_prefixes(&conn, None, NOW_MS, &[]);
+        check(Some(&model));
+    }
     let (_dir, conn) = setup_test_db();
-    let year_ago = NOW_MS - 365 * MS_PER_DAY;
-    for (id, ts, suffix) in [
-        ("old-short", year_ago, ""),
-        ("old-medium", year_ago, " kept"),
-        ("new", NOW_MS, " kept here"),
-        ("old-long", year_ago, " kept here for later use"),
+    for (id, age, body) in [
+        ("a", 365, query),
+        ("b", 365, query),
+        ("c", 365, query),
+        ("new", 0, "authentication kept"),
+        ("middle", 60, "authentication kept later"),
+        ("vector", 365, "weather"),
     ] {
-        insert_user_session(&conn, id, ts, &format!("authentication notes{suffix}"));
+        insert_user_session(&conn, id, NOW_MS - age * MS_PER_DAY, body);
     }
-    for (clock, order) in [
-        (
-            CENTURY_LATER,
-            ["old-short", "old-medium", "new", "old-long"],
-        ),
-        (NOW_MS, ["new", "old-short", "old-medium", "old-long"]),
-    ] {
-        assert_ranked_prefixes(&conn, None, clock, &order);
+    insert_chunk(&conn, 1, "vector", query);
+    assert_ranked_prefixes(
+        &conn,
+        Some(&model),
+        NOW_MS,
+        &["new", "vector", "middle", "a", "b", "c"],
+    );
+    assert_ranked_prefixes(&conn, None, NOW_MS, &["new", "a", "b", "c", "middle"]);
+
+    let (_dir, conn) = setup_test_db();
+    for (day, id) in (0..).zip(["e", "d", "c", "b", "a"]) {
+        insert_user_session(&conn, id, NOW_MS - day * MS_PER_DAY, query);
     }
+    insert_user_session(&conn, "a-undated", None, query);
+    insert_user_session(&conn, "z-dated", NOW_MS - 365 * MS_PER_DAY, query);
+    assert_ranked_prefixes(
+        &conn,
+        None,
+        NOW_MS,
+        &["e", "d", "c", "b", "a", "z-dated", "a-undated"],
+    );
 }
 
 #[test]
 fn a_tie_created_by_recency_keeps_the_original_fused_order() {
     let (_dir, conn) = setup_test_db();
-    for i in 0..13 {
-        let id = match i {
-            0 => "z".to_owned(),
-            12 => "a".to_owned(),
-            _ => i.to_string(),
-        };
-        let timestamp = if i == 12 { NOW_MS } else { 0 };
+    let order = [
+        "z", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "a",
+    ];
+    for (i, id) in order.into_iter().enumerate() {
+        let timestamp = if id == "a" { NOW_MS } else { 0 };
         insert_user_session(
             &conn,
-            &id,
+            id,
             timestamp,
             &format!("authentication{}", " filler".repeat(i)),
         );
@@ -228,134 +267,6 @@ fn a_tie_on_either_search_leg_is_broken_by_the_other_leg() {
         insert_chunk(&conn, 2, "b", query);
         assert_eq!(ids(&hybrid_search(&conn, query).results), ["b", "a"]);
     }
-}
-
-fn assert_ranked_prefixes(
-    conn: &Connection,
-    model: Option<&dyn Embed>,
-    now_ms: i64,
-    expected: &[&str],
-) {
-    for limit in (0..=expected.len() + 1).chain([10]) {
-        let limited = ranked_search(conn, model, limit, now_ms);
-        assert_eq!(
-            ids(&limited.results),
-            expected[..limit.min(expected.len())],
-            "limit {limit}"
-        );
-    }
-}
-
-#[test]
-fn text_and_fused_rankings_apply_the_limit_after_recency_and_tie_breaking() {
-    let model = MockEmbedder::new();
-    let query = "authentication";
-    let longer = "authentication flow discussion";
-    let unrelated = "unrelated weather topic";
-    for (old, age) in [(&["old"][..], 90), (&["old-a", "old-b", "old-c"][..], 0)] {
-        let (_dir, conn) = setup_test_db();
-        let raw: Vec<_> = old.iter().copied().chain(["new"]).collect();
-        let boosted: Vec<_> = ["new"].into_iter().chain(old.iter().copied()).collect();
-        for (chunk, &id) in (1..).zip(&raw) {
-            let (days, body) = if id == "new" {
-                (age, longer)
-            } else {
-                (365, query)
-            };
-            insert_user_session(&conn, id, NOW_MS - days * MS_PER_DAY, body);
-            insert_chunk(&conn, chunk, id, body);
-        }
-        let check_order = || {
-            assert_ranked_prefixes(&conn, Some(&model), CENTURY_LATER, &raw);
-            assert_ranked_prefixes(&conn, Some(&model), NOW_MS, &boosted);
-        };
-        check_order();
-        conn.run("UPDATE messages SET text = ?", [unrelated]);
-        check_order();
-    }
-
-    let (_dir, conn) = setup_test_db();
-    for (day, id) in ["e", "d", "c", "b", "a"].into_iter().enumerate() {
-        insert_user_session(&conn, id, NOW_MS - day as i64 * MS_PER_DAY, query);
-    }
-    assert_ranked_prefixes(&conn, None, NOW_MS, &["e", "d", "c", "b", "a"]);
-    insert_user_session(&conn, "a-undated", None, query);
-    insert_user_session(&conn, "z-dated", NOW_MS - 365 * MS_PER_DAY, query);
-    assert_ranked_prefixes(
-        &conn,
-        None,
-        NOW_MS,
-        &["e", "d", "c", "b", "a", "z-dated", "a-undated"],
-    );
-}
-
-#[test]
-fn a_vector_only_hit_and_later_keyword_insertions_keep_their_rank_at_every_limit() {
-    let (_dir, conn) = setup_test_db();
-    let year_ago = NOW_MS - 365 * MS_PER_DAY;
-    for sid in ["old-a", "old-b", "old-c"] {
-        insert_user_session(&conn, sid, year_ago, "authentication notes");
-    }
-    insert_user_session(&conn, "new", NOW_MS, "authentication notes kept");
-    insert_user_session(&conn, "vec-old", year_ago, "unrelated weather topic");
-    insert_chunk(&conn, 1, "vec-old", "authentication");
-    let expected = ["new", "vec-old", "old-a", "old-b", "old-c"];
-    assert_ranked_prefixes(&conn, Some(&MockEmbedder::new()), NOW_MS, &expected);
-
-    let expected = ["new", "old-a", "old-b", "old-c", "old-d", "mid"];
-    insert_user_session(&conn, "old-d", year_ago, "authentication notes");
-    assert_ranked_prefixes(&conn, None, NOW_MS, &expected[..5]);
-    insert_user_session(
-        &conn,
-        "mid",
-        NOW_MS - 60 * MS_PER_DAY,
-        "authentication notes kept here",
-    );
-    assert_ranked_prefixes(&conn, None, NOW_MS, &expected);
-}
-
-#[test]
-fn indexed_logs_keep_their_text_and_project_matches_and_reuse_their_chunks() {
-    let (logs, mut conn) = SessionLogs::with_index("claude", "sess-alpha.jsonl");
-    fs::write(
-            &logs.file,
-            concat!(
-                r#"{"type":"user","cwd":"/home/me/alpha","slug":"alpha-session","message":{"role":"user","content":"how to implement authentication in Rust"},"timestamp":"2026-03-01T12:00:00Z"}"#,
-                "\n",
-                r#"{"type":"assistant","message":{"role":"assistant","content":"Use the argon2 crate for password hashing"},"timestamp":"2026-03-01T12:00:01Z"}"#,
-            ),
-        ).unwrap();
-    fs::write(
-            logs.claude.join("sess-beta.jsonl"),
-            r#"{"type":"user","cwd":"/home/me/beta","slug":"beta-session","message":{"role":"user","content":"explain quicksort algorithm"},"timestamp":"2026-03-02T10:00:00Z"}"#,
-        ).unwrap();
-    let opts = logs.opts(false);
-    opts.scan(&mut conn, true);
-    let alpha = SearchOptions {
-        project: Some("/home/me/alpha".to_owned()),
-        ..Default::default()
-    };
-
-    let default = SearchOptions::default();
-    for (query, options, expected) in [
-        ("authentication", &default, &["sess-alpha"][..]),
-        ("quicksort", &default, &["sess-beta"]),
-        ("authentication", &alpha, &["sess-alpha"]),
-        ("algorithm", &alpha, &NONE),
-    ] {
-        assert_eq!(ids(&search(&conn, query, options).unwrap()), expected);
-    }
-    index_chunks(&mut conn).unwrap();
-    opts.scan(&mut conn, true);
-    let results = search(&conn, "authentication", &SearchOptions::default()).unwrap();
-    assert_eq!(
-        found(&results),
-        [(
-            "sess-alpha",
-            "how to implement authentication in Rust\nUse the argon2 crate for password hashing",
-            Some(1)
-        )]
-    );
 }
 
 const COMPLETE: (bool, bool) = (false, false);

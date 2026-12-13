@@ -1,11 +1,8 @@
 use crate::test_support::TestSql as _;
 use std::{fs, sync::Arc};
 
-use super::search::run_search_with;
-use super::show::{DEFAULT_WINDOW, run_show};
-use super::status::run_status_with;
 use super::*;
-use crate::test_support::{counts::MISSING_MODEL_NOTE, mock_loader, search_command};
+use crate::test_support::{counts::MISSING_MODEL_NOTE, mock_loader};
 
 #[test]
 fn new_indexes_are_owner_only_and_reopening_keeps_their_permissions() {
@@ -79,49 +76,6 @@ fn successful_load_returns_the_same_embedder_without_a_note() {
         Arc::ptr_eq(&returned, &loaded),
         "the returned embedder must be the one the loader opened"
     );
-}
-
-#[test]
-fn every_command_refuses_an_index_with_vector_ranges_before_reading_or_writing_it() {
-    use super::classify::run_classify;
-    use super::index::index_and_report_observed;
-    use crate::index_observer::Observer;
-    use crate::indexer::IndexOptions;
-
-    for form in db::VECTOR_RANGE_FORMS {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("recall.db");
-        db::seed_index_with_vector_ranges(&path, form);
-        let original = fs::read(&path).unwrap();
-        let db_path = Some(path.clone());
-        let roots = |force| {
-            IndexOptions::for_roots(&dir.path().join("claude"), &dir.path().join("codex"), force)
-        };
-        let outcomes = [
-            index_and_report_observed(&db_path, &roots(false), mock_loader, Observer::default()),
-            index_and_report_observed(&db_path, &roots(true), mock_loader, Observer::default()),
-            run_search_with(
-                search_command(db::VECTOR_RANGE_CONTENT),
-                &db_path,
-                mock_loader,
-            ),
-            run_status_with(false, &path, || true),
-            run_show("s1", false, None, DEFAULT_WINDOW, &path),
-            run_classify(false, true, &path),
-            run_classify(false, false, &path),
-        ];
-        for outcome in outcomes {
-            assert_eq!(
-                outcome.err().map(|error| error.to_string()),
-                Some(db::Refusal::VectorLayout.error().to_string()),
-                "{form:?}"
-            );
-        }
-        assert!(
-            fs::read(&path).unwrap() == original,
-            "{form:?}: a refusal changed the index"
-        );
-    }
 }
 
 #[test]

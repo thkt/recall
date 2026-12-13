@@ -52,6 +52,8 @@ cargo build --release --locked
 cargo test --locked
 ```
 
+CLIテストにはPython 3と、標準のsqlite3モジュールから使えるSQLite 3.35以上が必要です。テスト用のログと索引は一時ディレクトリに作ります。
+
 [ベンチマーク](benchmarks/)・[ClippyとCIの検査](.github/workflows/ci.yml)
 
 [arjunkmrm/recall](https://github.com/arjunkmrm/recall) に着想を得て開発しました。[MITライセンス](LICENSE)で公開しています。

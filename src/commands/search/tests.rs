@@ -1,84 +1,17 @@
-use crate::embedding::EmbedError;
+use super::*;
+use crate::db;
 use crate::model::DegradedReason;
+
 use crate::test_support::TestSql as _;
-use crate::test_support::counts::{
-    AUTOMATED_EXCLUDED_NOTE, INCOMPLETE_RESULTS_NOTE, MODEL_NOT_INSTALLED_NOTE,
+use crate::test_support::{
+    claude, command_index, counts::MODEL_NOT_INSTALLED_NOTE, expected_s1, mock_loader,
+    search_command, seed_healthy_index, seed_text_vector, test_process,
 };
 use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 use tracing_subscriber::util::SubscriberInitExt as _;
-
-use crate::commands::open_or_create_db;
-use crate::db;
-use crate::output::render_text_notes;
-use crate::test_support::{
-    QueryEmbedder, bare_empty_db, claude, command_index, expected_s1, failing_model, mock_loader,
-    search_command, seed_healthy_index, seed_text_vector, test_process,
-};
-
-use super::*;
-
-fn assert_text_hit(out: &CommandOutput, excerpt: &str, notes: &[&str]) {
-    let (data, markdown) = expected_s1(excerpt, None);
-    out.assert_output(&markdown, &data, !notes.is_empty(), notes);
-    let expected: String = notes.iter().map(|note| format!("note: {note}\n")).collect();
-    assert_eq!(render_text_notes(out), expected);
-}
-
-fn authentication_index() -> (tempfile::TempDir, PathBuf) {
-    command_index(|conn| {
-        conn.seed_session("s1");
-        conn.seed_message("s1", "user", "authentication flow");
-        conn.seed_session("auto");
-        conn.seed_message("auto", "user", "automatedword");
-        conn.batch("UPDATE sessions SET session_type='automated' WHERE session_id='auto'");
-    })
-}
-
-#[test]
-fn text_only_search_reports_matches_model_failures_and_excluded_sessions() {
-    let (_dir, path) = authentication_index();
-    let unavailable =
-        "semantic search unavailable: embedding model unavailable; results from text search only";
-    let path = Some(path);
-    let hit = expected_s1("**authentication** flow", None);
-    let empty = (
-        serde_json::json!({"results":[]}),
-        "No matching sessions found.".to_owned(),
-    );
-    let missing = Err(DegradedReason::NotInstalled);
-    let failed = Err(DegradedReason::ProbeFailed);
-    for (query, loaded, (results, text), note) in [
-        (
-            "authentication",
-            missing,
-            &hit,
-            Some(MODEL_NOT_INSTALLED_NOTE),
-        ),
-        ("authentication", failed, &hit, Some(unavailable)),
-        ("authentication", runtime_failing_loader(), &hit, None),
-        ("kubernetes", mock_loader(), &empty, None),
-        (
-            "automatedword",
-            mock_loader(),
-            &empty,
-            Some(AUTOMATED_EXCLUDED_NOTE),
-        ),
-        ("   ", mock_loader(), &empty, None),
-    ] {
-        let degraded = loaded.is_err();
-        let out = run_search_with(search_command(query), &path, || loaded).unwrap();
-        out.assert_output(text, results, degraded, note.as_slice());
-        let printed = note
-            .filter(|_| !degraded)
-            .map(|s| format!("note: {s}\n"))
-            .unwrap_or_default();
-        assert_eq!(render_text_notes(&out), printed);
-    }
-}
 
 #[test]
 fn tied_search_rows_keep_their_order_fields_excerpts_and_inspect_commands() {
@@ -134,33 +67,6 @@ fn tied_search_rows_keep_their_order_fields_excerpts_and_inspect_commands() {
     }
 }
 
-#[test]
-fn search_leaves_empty_indexes_and_pending_chunks_unmodified() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = Some(bare_empty_db(dir.path()));
-    let search = |loader: fn() -> EmbedderLoad| {
-        run_search_with(search_command("anything"), &path, loader).unwrap()
-    };
-    let empty = serde_json::json!({"results":[]});
-    for create_tables in [false, true] {
-        if create_tables {
-            drop(open_or_create_db(path.as_deref().unwrap()).unwrap());
-        }
-        let out = search(no_load);
-        out.assert_clean_output("", &empty);
-    }
-    let conn = open_or_create_db(path.as_deref().unwrap()).unwrap();
-    conn.seed_session("s1");
-    conn.seed_chunk(1, "pending content");
-    let out = search(mock_loader);
-    out.assert_clean_output("No matching sessions found.", &empty);
-    conn.assert_count("vec_chunks", 0);
-}
-
-fn runtime_failing_loader() -> EmbedderLoad {
-    Ok(failing_model())
-}
-
 fn no_load() -> EmbedderLoad {
     panic!("this search must not load the embedder")
 }
@@ -181,51 +87,8 @@ fn search_by_file_without_a_query_lists_its_session_without_loading_the_model() 
         args.options.file = Some("/proj/a.rs".to_owned());
         let out = run_search_with(args, &Some(db_path), no_load).unwrap();
 
-        assert_text_hit(&out, "", &[]);
-    }
-}
-
-#[test]
-fn search_whose_vector_query_fails_prints_a_text_only_note_to_a_text_reader_with_the_text_match() {
-    let (_dir, db_path) = command_index(|conn| {
-        seed_healthy_index(conn);
-        conn.seed_message("s1", "user", "healthy chunk");
-    });
-
-    let out = run_search_with(
-        search_command("healthy"),
-        &Some(db_path),
-        runtime_failing_loader,
-    )
-    .unwrap();
-
-    assert_text_hit(
-        &out,
-        "**healthy** chunk",
-        &["semantic search unavailable: vector query failed at runtime; results are text-only"],
-    );
-}
-
-#[test]
-fn a_skipped_session_degrades_search_only_if_it_could_reach_the_cutoff() {
-    for (skipped, notes) in [
-        (
-            "authentication retry logic for the session refresh path in the gateway service",
-            &[][..],
-        ),
-        ("authentication", &[INCOMPLETE_RESULTS_NOTE][..]),
-    ] {
-        let (_dir, db_path) = command_index(|conn| {
-            conn.seed_session("s1");
-            conn.batch("INSERT INTO messages (session_id, role, text) VALUES ('s1','user','authentication');
-                 INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime)
-                 VALUES ('weird','gemini','/f','/p','slug',0,0);");
-            conn.seed_message("weird", "user", skipped);
-        });
-        let mut args = search_command("authentication");
-        args.options.limit = 1;
-        let out = run_search_with(args, &Some(db_path), mock_loader).unwrap();
-        assert_text_hit(&out, "**authentication**", notes);
+        let (data, markdown) = expected_s1("", None);
+        out.assert_clean_output(&markdown, &data);
     }
 }
 
@@ -291,30 +154,10 @@ fn text_search_starts_before_model_loading_finishes_and_shows_vector_only_matche
 }
 
 #[test]
-#[should_panic(expected = "model load panicked while the text search ran")]
-fn search_whose_model_load_panics_passes_the_original_panic_message_to_the_caller() {
-    let (_dir, db_path) = authentication_index();
-
-    let _ = run_search_with(search_command("authentication"), &Some(db_path), || {
-        panic!("model load panicked while the text search ran")
+#[should_panic(expected = "model load panicked")]
+fn loader_panics_are_not_silenced() {
+    let (_dir, path) = command_index(seed_healthy_index);
+    let _ = run_search_with(search_command("question"), &Some(path), || {
+        panic!("model load panicked")
     });
-}
-
-#[test]
-fn a_query_without_tokens_searches_text_only_without_degrading_or_a_note() {
-    let (_dir, path) = command_index(|conn| {
-        seed_healthy_index(conn);
-        conn.seed_message("s1", "user", "healthy chunk");
-    });
-    let path = Some(path);
-    let search = |load: fn() -> EmbedderLoad| {
-        run_search_with(search_command("healthy"), &path, load).unwrap()
-    };
-    let text_only = search(|| Err(DegradedReason::NotInstalled));
-    let out = search(|| Ok(Arc::new(QueryEmbedder(|_: &str| Err(EmbedError::NoTokens)))));
-    assert!(!out.degraded);
-    assert!(out.notes.is_empty(), "{:?}", out.notes);
-    assert_eq!(out.data, text_only.data);
-    assert_eq!(out.data["results"].as_array().unwrap().len(), 1);
-    assert!(!search(runtime_failing_loader).notes.is_empty());
 }

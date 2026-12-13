@@ -52,6 +52,8 @@ cargo build --release --locked
 cargo test --locked
 ```
 
+The CLI tests run Python 3 with the standard library and SQLite 3.35 or later. They create temporary logs and indexes.
+
 [Benchmarks](benchmarks/) · [Clippy and CI checks](.github/workflows/ci.yml)
 
 Inspired by [arjunkmrm/recall](https://github.com/arjunkmrm/recall). [MIT license](LICENSE).

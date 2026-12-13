@@ -196,11 +196,6 @@ pub(crate) fn command_index(seed: impl FnOnce(&Connection)) -> (tempfile::TempDi
     (dir, path)
 }
 
-pub(crate) const ORPHAN_ID: i64 = 9_999_999;
-pub(crate) fn seed_orphan_vector(conn: &Connection) {
-    seed_text_vector(conn, ORPHAN_ID, "orphan");
-}
-
 pub(crate) fn seed_text_vector(conn: &Connection, chunk: i64, text: &str) {
     let vector = embedder::MockEmbedder::deterministic_vector(text);
     conn.seed_chunk_vector(chunk, &vector);
