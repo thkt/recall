@@ -66,3 +66,21 @@ fn nesting_is_bounded_and_long_not_chains_do_not_overflow() {
     };
     assert_eq!(expr.matches(" NOT ").count(), 100_000);
 }
+
+#[test]
+fn equivalent_mixed_conjunctions_share_the_same_search_plan() {
+    let plan = |query| {
+        let Query::Text { keyword, .. } = Query::parse(Some(query)).unwrap() else {
+            panic!()
+        };
+        keyword
+    };
+    assert_eq!(
+        plan("((alpha AND 不在) OR 結論) AND token"),
+        plan("(alpha AND 不在 AND token) OR (結論 AND token)")
+    );
+    assert_eq!(
+        plan("(alpha AND 不在) NOT zz"),
+        plan("alpha AND 不在 NOT zz")
+    );
+}

@@ -142,7 +142,7 @@ impl Node<'_> {
                     Junction::Or if parts.len() == nodes.len() => " OR ",
                     Junction::Or => return None,
                 };
-                (!parts.is_empty()).then(|| format!("({})", parts.join(separator)))
+                group(parts, |parts| format!("({})", parts.join(separator)))
             }
         }
     }
@@ -198,27 +198,38 @@ impl Node<'_> {
     fn compile_branch(self) -> KeywordQuery {
         let mut terms = Vec::new();
         let ranked = self.ranked_terms(&mut terms);
-        let filter = match self {
-            Self::Group(Junction::And, mut nodes) => {
-                nodes.retain(|node| !node.is_positive_fts());
-                if nodes.is_empty() {
-                    return KeywordQuery::Fts(ranked.unwrap());
-                }
-                Self::and(nodes)
-            }
-            Self::Term(text) if has_trigram(text) => return KeywordQuery::Fts(fts_quote(text)),
-            other => other,
-        };
         let mut params = Vec::new();
-        let mut predicate = filter.render(Some(&mut params));
+        let mut filters = Vec::new();
+        self.collect_filters(&mut filters, &mut params);
+        if filters.is_empty() {
+            return KeywordQuery::Fts(ranked.unwrap());
+        }
         if ranked.is_some() {
-            predicate.push_str(" AND text MATCH ?");
+            filters.push("text MATCH ?".into());
         }
         KeywordQuery::Filter {
             ranked,
             terms,
-            predicate,
+            predicate: filters.join(" AND "),
             params,
+        }
+    }
+
+    fn collect_filters(&self, filters: &mut Vec<String>, params: &mut Vec<String>) {
+        match self {
+            Self::Group(Junction::And, nodes) => {
+                for node in nodes {
+                    node.collect_filters(filters, params);
+                }
+            }
+            Self::Not(nodes) => {
+                nodes[0].collect_filters(filters, params);
+                for node in &nodes[1..] {
+                    filters.push(format!("NOT ({})", node.render(Some(params))));
+                }
+            }
+            _ if self.is_positive_fts() => {}
+            _ => filters.push(self.render(Some(params))),
         }
     }
 
