@@ -24,7 +24,7 @@ mod excerpt;
 mod hybrid;
 mod message_sessions;
 
-use hybrid::{FusedScores, MAX_RECENCY_FACTOR, rrf_merge_sessions};
+use hybrid::{MAX_RECENCY_FACTOR, rrf_merge_sessions};
 use message_sessions::TextHits;
 
 pub(crate) const MAX_LIMIT: u16 = 100;
@@ -245,15 +245,13 @@ fn find_keyword_sessions(
     Ok(found)
 }
 
-fn fused_scores<'a>(
+fn load_vector_only_sessions(
     conn: &Connection,
     candidates: &mut HashMap<Rc<str>, DecodedSession>,
-    ranks: &'a mut [(Rc<str>, f64)],
-    vectors: &'a [VecHit],
-) -> Result<FusedScores<'a>> {
-    let (merged, wanted) = rrf_merge_sessions(ranks, vectors);
+    wanted: Vec<&str>,
+) -> Result<()> {
     if wanted.is_empty() {
-        return Ok(merged);
+        return Ok(());
     }
     let mut stmt = conn.prepare(
         "SELECT session_id, source, file_path, project, slug, timestamp
@@ -288,7 +286,7 @@ fn fused_scores<'a>(
     if unknown_source > 0 {
         warn!(unknown_source, "vector matches skipped");
     }
-    Ok(merged)
+    Ok(())
 }
 
 fn resolve_now_ms(opts: &SearchOptions) -> Result<i64> {
@@ -415,7 +413,7 @@ pub fn search_with_loader<'e, E: Deref<Target = dyn Embed + 'e>, F: FnOnce() -> 
         Some(text) => has_vectors(conn).map(|present| present.then(|| (text, start_loading()))),
         None => Ok(None),
     };
-    let mut found = model::timed("keyword search", || {
+    let found = model::timed("keyword search", || {
         find_keyword_sessions(conn, opts, keyword, now_ms)
     })?;
     let vectors = loading.and_then(|pending| {
@@ -427,34 +425,49 @@ pub fn search_with_loader<'e, E: Deref<Target = dyn Embed + 'e>, F: FnOnce() -> 
         };
         query_vectors(conn, &*model, text, opts, now_ms)
     });
-    let scores = if let Ok(Some(hits)) = &vectors {
-        let scores = fused_scores(conn, &mut found.candidates, &mut found.ranks, hits)?;
-        let fused = scores
-            .into_iter()
-            .map(|(id, (score, chunk))| (id, score, score, chunk));
-        Either::Left(fused)
-    } else {
-        let keyword = found
-            .ranks
-            .iter()
-            .map(|(id, rank)| (id.as_ref(), -rank, 0.0, None));
-        Either::Right(keyword)
-    };
-    let (sessions, metadata_incomplete) =
-        ranked_sessions(scores, &mut found.candidates, opts.limit, now_ms);
-    Ok(SearchOutcome {
-        excluded_automated: found.excluded_automated,
-        results: excerpt::search_results(conn, keyword, &found.hits, sessions)?,
-        vec_degraded: vectors.is_err(),
-        results_incomplete: metadata_incomplete
-            || found.hits.errors > 0
-            || found.hits.not_text_ids > 0,
-    })
+    found.into_outcome(conn, keyword, &vectors, opts.limit, now_ms)
+}
+
+impl KeywordSessions {
+    fn into_outcome(
+        mut self,
+        conn: &Connection,
+        keyword: &[KeywordQuery],
+        vectors: &Result<Option<Vec<VecHit>>>,
+        limit: usize,
+        now_ms: i64,
+    ) -> Result<SearchOutcome> {
+        let scores = if let Ok(Some(hits)) = vectors {
+            let (merged, wanted) = rrf_merge_sessions(&mut self.ranks, hits);
+            load_vector_only_sessions(conn, &mut self.candidates, wanted)?;
+            Either::Left(
+                merged
+                    .into_iter()
+                    .map(|(id, (score, chunk))| (id, score, score, chunk)),
+            )
+        } else {
+            Either::Right(
+                self.ranks
+                    .iter()
+                    .map(|(id, rank)| (id.as_ref(), -rank, 0.0, None)),
+            )
+        };
+        let (sessions, metadata_incomplete) =
+            ranked_sessions(scores, self.candidates, limit, now_ms);
+        Ok(SearchOutcome {
+            excluded_automated: self.excluded_automated,
+            results: excerpt::search_results(conn, keyword, &self.hits, sessions)?,
+            vec_degraded: vectors.is_err(),
+            results_incomplete: metadata_incomplete
+                || self.hits.errors > 0
+                || self.hits.not_text_ids > 0,
+        })
+    }
 }
 
 fn ranked_sessions<'a>(
     scores: impl Iterator<Item = (&'a str, f64, f64, Option<i64>)>,
-    candidates: &mut HashMap<Rc<str>, DecodedSession>,
+    mut candidates: HashMap<Rc<str>, DecodedSession>,
     limit: usize,
     now_ms: i64,
 ) -> (
