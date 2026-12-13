@@ -27,7 +27,6 @@ fn message_body(mut text: String, clip: bool) -> String {
 struct Window {
     bounds: RangeInclusive<i64>,
     radius: i64,
-    verified: bool,
 }
 
 fn render_messages(
@@ -52,9 +51,6 @@ fn render_messages(
          UNION ALL
          SELECT rowid, role, text FROM messages
          WHERE rowid IN (SELECT id FROM preceding UNION ALL SELECT id FROM following)
-           AND (
-               SELECT 1 FROM messages WHERE session_id = ?1 AND rowid BETWEEN ?2 AND ?3 LIMIT 1
-           )
          ORDER BY rowid",
     )?;
     let mut rows = stmt.query(rusqlite::params![session_id, lo, hi, radius])?;
@@ -63,10 +59,7 @@ fn render_messages(
         let (id, role, text): (i64, String, String) = record.try_into()?;
         let inside = window.map(|w| w.bounds.contains(&id));
         let marker = if inside == Some(true) { " (chunk)" } else { "" };
-        let body = message_body(
-            text,
-            window.is_some_and(|w| !w.verified || inside == Some(false)),
-        );
+        let body = message_body(text, inside == Some(false));
         writeln!(markdown, "## [{role}]{marker}\n{body}\n")?;
         let mut message = serde_json::Value::from_iter([("role", role), ("text", body)]);
         if let Some(inside) = inside {
@@ -81,30 +74,12 @@ fn render_messages(
 fn show(
     conn: &Connection,
     prefix: &str,
-    chunk: Option<i64>,
+    turn: Option<(i64, &str)>,
     window: i64,
     verbose: bool,
-    verify: Option<&str>,
 ) -> Result<CommandOutput> {
     let conn = &conn.unchecked_transaction()?;
     let session = read::resolve_session(conn, prefix)?;
-    let window = read::chunk_bounds(conn, &session.session_id, chunk)?.map(|bounds| Window {
-        bounds,
-        radius: window.clamp(0, 50),
-        verified: verify.is_some(),
-    });
-    if let Some(expected) = verify {
-        let actual = match &window {
-            Some(w) => turn_digest(conn, &session.session_id, &w.bounds)?,
-            None => None,
-        };
-        if actual.as_deref() != Some(expected) {
-            return Err(RecallError::Usage(
-                "The indexed conversation changed. Run recall search again.".into(),
-            )
-            .into());
-        }
-    }
     let session_id = ansi::strip_control_chars(&session.session_id);
     let mut markdown = format!(
         "# {}\n- session_id: {session_id}\n- date: {}\n- project: {}\n- source: {}\n",
@@ -114,14 +89,22 @@ fn show(
         session.source
     );
     let mut data = serde_json::json!(session);
-    if let Some(id) = chunk {
-        writeln!(markdown, "- chunk: {id}")?;
+    let window = if let Some((id, expected)) = turn {
+        let changed = || {
+            RecallError::Usage("The indexed conversation changed. Run recall search again.".into())
+        };
+        let bounds = read::chunk_bounds(conn, &session.session_id, id)?.ok_or_else(changed)?;
+        if turn_digest(conn, &session.session_id, &bounds)?.as_deref() != Some(expected) {
+            return Err(changed().into());
+        }
+        let radius = window.clamp(0, 50);
+        writeln!(markdown, "- chunk: {id}\n- window: {radius}")?;
         data["chunk"] = id.into();
-    }
-    if let Some(Window { radius, .. }) = window {
-        writeln!(markdown, "- window: {radius}")?;
         data["window"] = radius.into();
-    }
+        Some(Window { bounds, radius })
+    } else {
+        None
+    };
     if verbose {
         writeln!(
             markdown,
@@ -137,9 +120,8 @@ fn show(
 pub(crate) fn run_show(
     session_id: &str,
     verbose: bool,
-    chunk: Option<i64>,
+    turn: Option<(i64, &str)>,
     window: i64,
-    verify: Option<&str>,
     path: &Path,
 ) -> Result<CommandOutput> {
     const MISSING: &str = "Database not found. Run `recall index` first.";
@@ -151,7 +133,7 @@ pub(crate) fn run_show(
     let shown = if index.is_never_indexed()? {
         Err(RecallError::Usage(MISSING.to_owned()).into())
     } else {
-        show(&index.conn, session_id, chunk, window, verbose, verify)
+        show(&index.conn, session_id, turn, window, verbose)
     };
     let out = shown.map_err(|error| index.fail(error))?;
     Ok(out.with_degraded_note(index.stale_note))

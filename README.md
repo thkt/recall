@@ -31,7 +31,7 @@ Search returns up to 10 sessions by default. Start with `--limit 5` for a shorte
 
 Run the result’s `inspect` command as printed. When the matching exchange is known, it includes `--verify` and reads the entire exchange, even if it spans several chunks and the result's `chunk` field is null. If the indexed text changes, search again. Increase `--window` for neighboring messages. Verification covers the selected exchange only. It checks the index, not the original log on disk.
 
-When the exchange cannot be identified, `inspect` can open the whole session. Older commands without `--verify` cannot detect reused chunk IDs. Manual `show --chunk` without verification still clips each message to 4,000 characters.
+`show --chunk` requires `--verify`. Neighboring messages are limited to 4,000 characters each. When the exchange cannot be verified, search returns an `inspect` command that opens the whole session.
 
 For filters, run `recall search --help`. In scripts, use `--json` and check `degraded` and `notes` even on exit code 0.
 

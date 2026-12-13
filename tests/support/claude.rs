@@ -30,10 +30,7 @@ pub fn search_results<'a>(
         timestamp,
     } in rows
     {
-        let mut inspect = format!("recall show {id}");
-        if let Some(chunk) = chunk {
-            inspect.push_str(&format!(" --chunk {chunk} --window 0"));
-        }
+        let inspect = format!("recall show {id}");
         results.push(serde_json::json!({
             "chunk":chunk, "excerpt":excerpt, "inspect":inspect, "project":path,
             "session_id":id, "slug":slug, "source":"claude", "timestamp":timestamp,

@@ -42,15 +42,6 @@ fn show_resolves_session_prefixes_and_renders_control_characters_in_all_views() 
                 {"role": "assistant", "text": "done", "rowid": 2, "in_chunk": true}
             ]}),
         ),
-        (
-            Some(2),
-            "- chunk: 2\n",
-            "## [user]\nrun make\n\n## [assistant]\ndone\n\n".to_owned(),
-            json!({"chunk": 2, "messages": [
-                {"role": "user", "text": "run make"},
-                {"role": "assistant", "text": "done"}
-            ]}),
-        ),
     ] {
         let mut expected = json!({"session_id":"abc-123","slug":"fix-login","source":"claude",
             "project":"/work/app","timestamp":1709251200000_i64});
@@ -58,24 +49,16 @@ fn show_resolves_session_prefixes_and_renders_control_characters_in_all_views() 
             .as_object_mut()
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
-        let check = || {
-            for (id, verbose, file) in [
-                ("abc", false, ""),
-                ("abc\x07-123", true, "- file: /logs/f.jsonl\n"),
-            ] {
-                let out = run_show(id, verbose, chunk, 3, None, &path).unwrap();
-                out.assert_clean_output(&format!("{header}{extra}{file}\n{body}"), &expected);
-            }
-        };
-        check();
-        if chunk == Some(2) {
-            for bounds in [[Some(1), None], [None, Some(2)]] {
-                conn.run(
-                    "UPDATE qa_chunks SET src_rowid_lo=?1, src_rowid_hi=?2 WHERE id=2",
-                    bounds,
-                );
-                check();
-            }
+        let digest = turn_digest(&conn, "abc\x07-123", &(1..=2))
+            .unwrap()
+            .unwrap();
+        for (id, verbose, file) in [
+            ("abc", false, ""),
+            ("abc\x07-123", true, "- file: /logs/f.jsonl\n"),
+        ] {
+            let out =
+                run_show(id, verbose, chunk.map(|id| (id, digest.as_str())), 3, &path).unwrap();
+            out.assert_clean_output(&format!("{header}{extra}{file}\n{body}"), &expected);
         }
     }
 
@@ -91,12 +74,17 @@ fn show_resolves_session_prefixes_and_renders_control_characters_in_all_views() 
         "UPDATE sessions SET source='bogus' WHERE session_id=?1",
         [literal],
     );
-    let out = run_show(literal, false, None, 0, None, &path).unwrap();
+    let out = run_show(literal, false, None, 0, &path).unwrap();
     assert_eq!(out.data["session_id"], literal);
     assert!(out.markdown.contains("- source: claude\n"));
     assert_eq!(out.data["source"], "claude");
     assert_eq!(out.data["messages"], json!([]));
     for (id, chunk, expected) in [
+        (
+            "abc\x07-123",
+            Some(2),
+            "The indexed conversation changed. Run recall search again.",
+        ),
         ("zzz", None, "No session found matching 'zzz'"),
         ("abc-789", Some(999), "No chunk found with id 999"),
         (
@@ -110,14 +98,14 @@ fn show_resolves_session_prefixes_and_renders_control_characters_in_all_views() 
             "Multiple sessions match 'abc':\n  abc-123  fix-login\n  abc-456  other\n  abc-789  slug\nNarrow the session ID prefix to match exactly one session",
         ),
     ] {
-        let error = run_show(id, false, chunk, 0, None, &path).unwrap_err();
+        let error = run_show(id, false, chunk.map(|id| (id, "wrong")), 0, &path).unwrap_err();
         assert!(
             matches!(error.downcast_ref(), Some(RecallError::Usage(message)) if message == expected),
             "{error:#}"
         );
     }
     conn.batch("UPDATE sessions SET project=NULL WHERE session_id='abc-789'");
-    let err = run_show("abc", false, None, 0, None, &path).unwrap_err();
+    let err = run_show("abc", false, None, 0, &path).unwrap_err();
     assert_eq!(
         err.to_string(),
         "Invalid column type Null at index: 3, name: project"
@@ -130,6 +118,8 @@ fn only_displayed_messages_must_be_readable() {
     conn.seed_session("s1");
     conn.batch("INSERT INTO messages (rowid, session_id, role, text) VALUES (1, 's1', 'user', 'q'), (2, 's1', 'assistant', 'outside');
         INSERT INTO qa_chunks (id, session_id, content, src_rowid_lo, src_rowid_hi) VALUES (1, 's1', 'q', 1, 1);");
+    let digest = turn_digest(&conn, "s1", &(1..=1)).unwrap().unwrap();
+    let turn = Some((1, digest.as_str()));
     for (bad_row, column, index) in [(2, "role", 1), (2, "text", 2), (0, "text", 2)] {
         conn.run(
             "UPDATE messages SET rowid=?1 WHERE text='outside'",
@@ -138,13 +128,13 @@ fn only_displayed_messages_must_be_readable() {
         conn.batch(&format!(
             "UPDATE messages SET {column} = NULL WHERE rowid={bad_row}"
         ));
-        let out = show(&conn, "s1", Some(1), 0, false, None).unwrap();
+        let out = show(&conn, "s1", turn, 0, false).unwrap();
         assert_eq!(
             out.data["messages"],
             json!([{"rowid":1,"role":"user","text":"q","in_chunk":true}])
         );
-        for chunk in [None, Some(1)] {
-            let error = show(&conn, "s1", chunk, 1, false, None).unwrap_err();
+        for chunk in [None, turn] {
+            let error = show(&conn, "s1", chunk, 1, false).unwrap_err();
             assert_eq!(
                 error.to_string(),
                 format!("Invalid column type Null at index: {index}, name: {column}")
@@ -167,15 +157,15 @@ fn window_counts_session_messages_and_requires_a_matching_row() {
         INSERT INTO qa_chunks (id, session_id, content, src_rowid_lo, src_rowid_hi) VALUES
         (1, 's1', 'answer', 10, 10), (2, 's1', 'missing', 9, 9);",
     );
-    let messages =
-        |id| show(&conn, "s1", Some(id), 1, false, None).unwrap().data["messages"].take();
+    let digest = turn_digest(&conn, "s1", &(10..=10)).unwrap().unwrap();
+    let read = |id| show(&conn, "s1", Some((id, &digest)), 1, false);
     assert_eq!(
-        messages(1),
+        read(1).unwrap().data["messages"],
         json!([
             {"rowid":1,"role":"user","text":"before","in_chunk":false},
             {"rowid":10,"role":"assistant","text":"answer","in_chunk":true},
             {"rowid":25,"role":"user","text":"after","in_chunk":false}
         ])
     );
-    assert_eq!(messages(2), json!([]));
+    assert!(read(2).unwrap_err().to_string().contains("search"));
 }

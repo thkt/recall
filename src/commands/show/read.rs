@@ -51,11 +51,8 @@ pub(super) fn resolve_session(conn: &Connection, session_id: &str) -> Result<Ses
 pub(super) fn chunk_bounds(
     conn: &Connection,
     session_id: &str,
-    chunk: Option<i64>,
+    chunk_id: i64,
 ) -> Result<Option<RangeInclusive<i64>>> {
-    let Some(chunk_id) = chunk else {
-        return Ok(None);
-    };
     let (chunk_session, lo, hi): (String, Option<i64>, Option<i64>) = conn
         .query_row(
             "SELECT session_id, src_rowid_lo, src_rowid_hi \

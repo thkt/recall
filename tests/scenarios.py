@@ -103,7 +103,7 @@ def check_queries():
     show = invoke(*hit["inspect"].split()[1:])
     assert show["session_id"] == hit["session_id"] and show["messages"][0]["in_chunk"]
     other = next(key for key in records if key != show["session_id"])
-    assert "belongs to session" in invoke("show", other, "--chunk", str(hit["chunk"]), code=64)
+    assert "belongs to session" in invoke("show", other, *hit["inspect"].split()[3:], code=64)
     current = hit["session_id"]
     matches = {key for key, words in records.items() if "auth" in words}
     for flag, expected in [
@@ -314,7 +314,7 @@ def query_edges():
     with closing(sqlite3.connect(db)) as con:
         (other,) = con.execute("SELECT id FROM qa_chunks WHERE session_id='wildcard'").fetchone()
     for chunk in (other, 999):
-        invoke("show", "exact", "--chunk", str(chunk), code=64)
+        invoke("show", "exact", "--chunk", str(chunk), "--verify", "wrong", code=64)
     db.chmod(0o444)
     root.chmod(0o555)
     try:
@@ -334,26 +334,30 @@ def inspect_windows():
     assert [m["text"] for m in invoke("show", "one")["messages"]] == clean
     [hit] = invoke("search", '"認証"')["results"]
     assert hit["excerpt"] == decision
-    for chunk, row in enumerate([1, 2, 3, 4, 4, 4, 5], 1):
+    for row, word in enumerate(["plain", "red", "abc", "界", "認証"], 1):
+        [found] = invoke("search", f'"{word}"')["results"]
+        args = found["inspect"].split()[1:]
+        if row == 1:
+            first = args
         for width in [0, 1, 3, 51]:
-            result = invoke(
-                "show", "one", "--chunk", str(chunk), "--window", str(width), "--verbose"
-            )
+            args[args.index("--window") + 1] = str(width)
+            result = invoke(*args, "--verbose")
             assert result["window"] == min(50, width)
             expected = [
                 {
                     "role": "user",
-                    "text": s[:4000] + ("…" if len(s) > 4000 else ""),
+                    "text": s if i == row or len(s) <= 4000 else s[:4000] + "…",
                     "rowid": i,
                     "in_chunk": i == row,
                 }
                 for i, s in enumerate(clean, 1)
                 if abs(i - row) <= width
             ]
-            assert result["messages"] == expected, (chunk, width)
+            assert result["messages"] == expected, (row, width)
     with sqlite3.connect(db) as conn:
         conn.execute("UPDATE qa_chunks SET src_rowid_lo=NULL WHERE id=1")
-    assert invoke("show", "one", "--chunk", "1")["messages"] == invoke("show", "one")["messages"]
+    invoke(*first, code=64)
+    assert invoke("search", '"plain"')["results"][0]["inspect"] == "recall show one"
     (claude / "one-more.jsonl").write_text(json.dumps(turns[-1]) + "\n")
     invoke("index")
     for query in ['"認証"', '"OAuth"', "認証 AND OAuth"]:
@@ -383,6 +387,9 @@ def inspect_references():
     write(lunar, solar)
     invoke("index")
     saved = inspect('"solar"')
+    invoke(*saved[:saved.index("--verify")], code=64)
+    invoke("show", "alpha", "--verify", saved[-1], code=64)
+    invoke("show", "alpha", "--window", "0", code=64)
     write(("intro", "start"), lunar, solar)
     invoke("index")
     assert [m["text"] for m in invoke(*saved)["messages"]] == list(solar)
@@ -402,6 +409,7 @@ def inspect_references():
         conn.execute("UPDATE messages SET role=NULL WHERE text='moon'")
     hits = invoke("search", '"lunar"')["results"]
     assert [h["session_id"] for h in hits] == ["alpha"]
+    assert hits[0]["inspect"] == "recall show alpha"
 
 
 def invalid_indexes():

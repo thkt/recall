@@ -79,8 +79,11 @@ enum Command {
     Show {
         /// Session ID (prefix match supported)
         session_id: String,
-        /// Anchor on a qa_chunk id and show only its message range plus neighbors
-        #[arg(long)]
+        #[arg(
+            long,
+            requires = "verify",
+            help = "Show the exchange identified by --chunk and --verify"
+        )]
         chunk: Option<i64>,
         #[arg(
             long,
@@ -89,7 +92,7 @@ enum Command {
         )]
         verify: Option<String>,
         /// Per-side neighbor count around the anchored chunk (requires --chunk)
-        #[arg(long, default_value_t = commands::show::DEFAULT_WINDOW)]
+        #[arg(long, requires = "chunk", default_value_t = commands::show::DEFAULT_WINDOW)]
         window: i64,
     },
     /// Classify existing sessions from source provenance and their first user turn
@@ -202,9 +205,8 @@ fn dispatch(
         }) => commands::show::run_show(
             &session_id,
             cli.verbose,
-            chunk,
+            chunk.zip(verify.as_deref()),
             window,
-            verify.as_deref(),
             &db_path()?,
         ),
         Some(Command::Classify { all, dry_run }) => {
