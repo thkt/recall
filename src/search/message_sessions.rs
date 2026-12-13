@@ -45,17 +45,12 @@ impl TextHits {
         }
     }
 
-    pub(super) fn record_error(&mut self, error: rusqlite::Error) {
-        self.errors += 1;
-        self.first_error.get_or_insert(error);
-    }
-
-    pub(super) fn matches(
+    pub(super) fn collect_matches(
+        &mut self,
         conn: &Connection,
         queries: &[KeywordQuery],
         question: Option<&str>,
-    ) -> Self {
-        let mut hits = Self::default();
+    ) {
         let ranked = queries.iter().all(KeywordQuery::ranked);
         let question = question.map(KeywordQuery::literal);
         let shared = ranked && queries.len() > 1 && question.is_some();
@@ -64,18 +59,18 @@ impl TextHits {
             .map(|q| q.reply_scope(ranked, shared))
             .unwrap_or_default();
         let result = if queries.len() > 1 && (!ranked || shared) {
-            hits.batched_matches(conn, queries, &scope, &values, ranked)
+            self.batched_matches(conn, queries, &scope, &values, ranked)
         } else {
             queries.iter().enumerate().try_for_each(|(branch, query)| {
                 let (predicate, params) = query.condition();
                 let sql = format!("SELECT rowid, coalesce(rank, -1.0), session_id, {branch} FROM messages WHERE {predicate}{scope}");
-                hits.read_matches(conn, &sql, params.chain(values.iter().copied()))
+                self.read_matches(conn, &sql, params.chain(values.iter().copied()))
             })
         };
         if let Err(error) = result {
-            hits.record_error(error);
+            self.errors += 1;
+            self.first_error.get_or_insert(error);
         }
-        hits
     }
 
     fn batched_matches(

@@ -75,6 +75,11 @@ enum Command {
     #[command(subcommand)]
     Model(ModelCommand),
     /// Search indexed sessions (default when query is provided)
+    #[command(
+        after_help = r#"Use `recall search '"Orion"'` for a literal name without loading the model.
+Use `recall search Orion` to include semantic matches when available.
+For the latest decision, read each candidate with `recall show <SESSION_ID>`. A verified exchange can miss later corrections."#
+    )]
     Search(commands::search::SearchArgs),
     /// Show full conversation of a session
     Show {

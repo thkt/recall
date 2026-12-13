@@ -29,12 +29,13 @@ fn fusion_adds_each_legs_reciprocal_mean_rank_independent_of_input_order() {
                     .map(|v| v.0)
                     .filter(|id| !text.iter().any(|hit| hit.0 == *id))
                     .collect_vec();
-                let (actual, vector_only) = rrf_merge_sessions(&mut text, &vectors);
+                let mut actual = HashMap::new();
+                let vector_only = rrf_merge_sessions(&mut actual, &mut text, &vectors);
                 assert_eq!(vector_only, expected_vector_only);
                 assert_eq!(actual.len(), expected.len());
                 for (id, score) in expected {
                     let chunk = vectors.iter().find(|hit| hit.0 == id).map(|hit| hit.1);
-                    assert_eq!(actual[id], (score, chunk));
+                    assert_eq!((actual[id].score, actual[id].chunk), (score, chunk));
                 }
             }
         }
@@ -54,29 +55,25 @@ fn recency_uses_a_thirty_day_half_life_and_caps_future_timestamps() {
     assert!(1.1 * recency_factor(NOW_MS, Some(NOW_MS - 365 * MS_PER_DAY)) < MAX_RECENCY_FACTOR);
 }
 
-fn known(id: &str, timestamp: Option<i64>) -> (Rc<str>, DecodedSession) {
-    (
-        Rc::from(id),
-        DecodedSession::Known(SessionData {
-            session_id: id.into(),
-            source: Source::Claude,
-            project: String::new(),
-            slug: String::new(),
-            file_path: String::new(),
-            timestamp,
-        }),
-    )
+fn known(id: &str, timestamp: Option<i64>) -> Option<DecodedSession> {
+    Some(DecodedSession::Known(SessionData {
+        session_id: id.into(),
+        source: Source::Claude,
+        project: String::new(),
+        slug: String::new(),
+        file_path: String::new(),
+        timestamp,
+    }))
 }
 
 #[test]
 fn equal_adjusted_scores_prefer_raw_score_then_session_id_and_keep_the_chunk() {
     let scores = [
-        ("a", 1.0, 1.0, Some(1)),
-        ("c", 1.2, 1.2, Some(3)),
-        ("b", 1.2, 1.2, Some(2)),
+        (known("a", Some(NOW_MS)), 1.0, 1.0, Some(1)),
+        (known("c", None), 1.2, 1.2, Some(3)),
+        (known("b", None), 1.2, 1.2, Some(2)),
     ];
-    let candidates = HashMap::from([known("a", Some(NOW_MS)), known("b", None), known("c", None)]);
-    let (top, incomplete) = ranked_sessions(scores.into_iter(), candidates, 2, NOW_MS);
+    let (top, incomplete) = ranked_sessions(scores.into_iter(), 2, NOW_MS);
     assert!(!incomplete);
     assert_eq!(
         top.map(|(s, chunk)| (s.session_id, chunk)).collect_vec(),
@@ -93,15 +90,12 @@ fn skipped_scores_use_the_known_timestamp_or_the_best_possible_boost_at_the_cuto
         (1.0, Some(None), 1, false),
         (1.0, Some(Some(NOW_MS)), 1, true),
     ] {
-        let mut candidates = HashMap::from([known("visible", None)]);
-        if let Some(timestamp) = timestamp {
-            candidates.insert(
-                Rc::from("skipped"),
-                DecodedSession::UnknownSource { timestamp },
-            );
-        }
-        let scores = [("visible", 1.2, 0.0, None), ("skipped", score, 0.0, None)];
-        let (top, incomplete) = ranked_sessions(scores.into_iter(), candidates, limit, NOW_MS);
+        let skipped = timestamp.map(|timestamp| DecodedSession::UnknownSource { timestamp });
+        let scores = [
+            (known("visible", None), 1.2, 0.0, None),
+            (skipped, score, 0.0, None),
+        ];
+        let (top, incomplete) = ranked_sessions(scores.into_iter(), limit, NOW_MS);
         assert_eq!(top.map(|(s, _)| s.session_id).collect_vec(), ["visible"]);
         assert_eq!(incomplete, expected, "{score} {timestamp:?} {limit}");
     }

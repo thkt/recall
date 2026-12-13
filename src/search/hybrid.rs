@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::f64::consts::LN_2;
-use std::rc::Rc;
 
 use itertools::Itertools;
 
@@ -18,28 +17,33 @@ fn recency_factor(now_ms: i64, ts: Option<i64>) -> f64 {
     1.0 + RECENCY_BOOST_WEIGHT * (-LN_2 * age_days / RECENCY_HALF_LIFE_DAYS).exp()
 }
 
-pub(super) type FusedScores<'a> = HashMap<&'a str, (f64, Option<i64>)>;
+#[derive(Default)]
+pub(super) struct Candidate {
+    pub(super) session: Option<DecodedSession>,
+    pub(super) score: f64,
+    pub(super) chunk: Option<i64>,
+}
 
 pub(super) fn rrf_merge_sessions<'a, S: AsRef<str>>(
-    text: &'a mut [(S, f64)],
+    candidates: &mut HashMap<&'a str, Candidate>,
+    text: &mut [(&'a str, f64)],
     vectors: &'a [(S, i64, f64)],
-) -> (FusedScores<'a>, Vec<&'a str>) {
+) -> Vec<&'a str> {
     text.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-    let mut scores = HashMap::new();
-    for ((id, _), weight) in weighted_hits(text, |hit| hit.1) {
-        scores.entry(id.as_ref()).or_insert((0.0, None)).0 += weight;
+    for (&(id, _), weight) in weighted_hits(text, |hit| hit.1) {
+        candidates.entry(id).or_default().score += weight;
     }
     let mut vector_only = Vec::new();
     for ((id, chunk, _), weight) in weighted_hits(vectors, |hit| hit.2) {
         let id = id.as_ref();
-        let (score, nearest) = scores.entry(id).or_insert_with(|| {
+        let candidate = candidates.entry(id).or_insert_with(|| {
             vector_only.push(id);
-            (0.0, None)
+            Candidate::default()
         });
-        *score += weight;
-        *nearest = Some(*chunk);
+        candidate.score += weight;
+        candidate.chunk = Some(*chunk);
     }
-    (scores, vector_only)
+    vector_only
 }
 
 fn weighted_hits<T>(hits: &[T], rank: impl Fn(&T) -> f64) -> impl Iterator<Item = (&T, f64)> {
@@ -57,9 +61,8 @@ fn weighted_hits<T>(hits: &[T], rank: impl Fn(&T) -> f64) -> impl Iterator<Item 
         })
 }
 
-pub(super) fn ranked_sessions<'a>(
-    scores: impl Iterator<Item = (&'a str, f64, f64, Option<i64>)>,
-    mut candidates: HashMap<Rc<str>, DecodedSession>,
+pub(super) fn ranked_sessions(
+    scores: impl Iterator<Item = (Option<DecodedSession>, f64, f64, Option<i64>)>,
     limit: usize,
     now_ms: i64,
 ) -> (
@@ -67,8 +70,8 @@ pub(super) fn ranked_sessions<'a>(
     bool,
 ) {
     let mut best_skipped: Option<f64> = None;
-    let readable = scores.filter_map(|(id, score, tie_break, chunk)| {
-        let bound = match candidates.remove(id) {
+    let readable = scores.filter_map(|(session, score, tie_break, chunk)| {
+        let bound = match session {
             Some(DecodedSession::Known(session)) => {
                 let adjusted = score * recency_factor(now_ms, session.timestamp);
                 return Some(((session, chunk), adjusted, tie_break));

@@ -40,6 +40,7 @@ fn a_missing_path_becomes_an_empty_then_current_index_and_reopen_removes_obsolet
     let indexes =
         "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name";
     let expected = [
+        "idx_messages_session",
         "idx_qa_chunks_pending",
         "idx_qa_chunks_session",
         "idx_sessions_timestamp",

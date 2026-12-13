@@ -154,6 +154,7 @@ fn create_schema(conn: &mut Connection) -> Result<()> {
             text,
             tokenize='{FTS_TOKENIZER}'
         );
+        CREATE INDEX IF NOT EXISTS idx_messages_session ON messages_content(c0);
         CREATE TABLE IF NOT EXISTS qa_chunks (
             id INTEGER PRIMARY KEY,
             session_id TEXT NOT NULL,

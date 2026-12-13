@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::ops::Deref;
-use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::embedding::{Embed, EmbedError};
@@ -24,7 +23,7 @@ mod excerpt;
 mod hybrid;
 mod message_sessions;
 
-use hybrid::rrf_merge_sessions;
+use hybrid::{Candidate, rrf_merge_sessions};
 use message_sessions::TextHits;
 
 pub(crate) const MAX_LIMIT: u16 = 100;
@@ -148,12 +147,11 @@ fn decode_session_at(
     }))
 }
 
-#[derive(Default)]
-struct KeywordSessions {
+struct KeywordSessions<'a> {
+    hits: &'a TextHits,
     excluded_automated: usize,
-    ranks: Vec<(Rc<str>, f64)>,
-    hits: TextHits,
-    candidates: HashMap<Rc<str>, DecodedSession>,
+    ranks: Vec<(&'a str, f64)>,
+    candidates: HashMap<&'a str, Candidate>,
 }
 
 fn earlier_keyword_hit<K: Ord>(rank: f64, key: &K, prior_rank: f64, prior_key: &K) -> bool {
@@ -162,24 +160,21 @@ fn earlier_keyword_hit<K: Ord>(rank: f64, key: &K, prior_rank: f64, prior_key: &
         .is_lt()
 }
 
-fn find_keyword_sessions(
+fn find_keyword_sessions<'a>(
     conn: &Connection,
     opts: &SearchOptions,
-    fts_query: &[KeywordQuery],
+    hits: &'a mut TextHits,
     now_ms: i64,
-) -> Result<KeywordSessions> {
-    let mut found = KeywordSessions {
-        hits: TextHits::matches(conn, fts_query, opts.question.as_deref()),
-        ..Default::default()
-    };
-    let hits = &mut found.hits;
+) -> Result<KeywordSessions<'a>> {
+    let mut ranks = Vec::new();
+    let mut candidates = HashMap::<&str, Candidate>::new();
     let query = opts.sessions_query(Some(hits.session_ids_json()), now_ms);
     let mut stmt = conn
         .prepare(&query.sql)
         .context("Failed to prepare search query")?;
     let rows = stmt
         .query_map(rusqlite::params_from_iter(&query.params), |row| {
-            let id: Rc<str> = row.get(0)?;
+            let id: String = row.get(0)?;
             let stored_id: Option<String> = row.get(1)?;
             Ok((id, stored_id.map(|id| decode_session_at(row, 1, id))))
         })
@@ -190,17 +185,20 @@ fn find_keyword_sessions(
         let (id, metadata) = match row {
             Ok(row) => row,
             Err(e) => {
-                hits.record_error(e);
+                hits.errors += 1;
+                hits.first_error.get_or_insert(e);
                 continue;
             }
         };
-        let rank = hits.sessions[id.as_ref()].rank;
-        found.ranks.push((id.clone(), rank));
+        let (id, hit) = hits.sessions.get_key_value(&id).expect("id from text hits");
+        let (id, rank) = (id.as_str(), hit.rank);
+        ranks.push((id, rank));
+        let candidate = candidates.entry(id).or_default();
         match metadata {
             Some(Ok(decoded)) => {
                 unknown_source +=
                     usize::from(matches!(decoded, DecodedSession::UnknownSource { .. }));
-                found.candidates.insert(id, decoded);
+                candidate.session = Some(decoded);
                 continue;
             }
             Some(Err(error)) => {
@@ -211,15 +209,15 @@ fn find_keyword_sessions(
                         earlier_keyword_hit(rank, &id, *prior_rank, prior)
                     })
                 {
-                    first_metadata_error = Some((rank, id.clone(), error));
+                    first_metadata_error = Some((rank, id, error));
                 }
             }
             None => missing_row += 1,
         }
-        found.candidates.remove(&id);
+        candidate.session = None;
     }
     if let Some(err) = &hits.first_error {
-        if found.ranks.is_empty() {
+        if ranks.is_empty() {
             return Err(candidate_query_error(err).into());
         }
         warn!(row_errors = hits.errors, %err, "rows skipped during search");
@@ -241,13 +239,17 @@ fn find_keyword_sessions(
             "matching sessions skipped"
         );
     }
-    found.excluded_automated = query.excluded_automated(conn)?;
-    Ok(found)
+    Ok(KeywordSessions {
+        hits,
+        ranks,
+        candidates,
+        excluded_automated: query.excluded_automated(conn)?,
+    })
 }
 
 fn load_vector_only_sessions(
     conn: &Connection,
-    candidates: &mut HashMap<Rc<str>, DecodedSession>,
+    candidates: &mut HashMap<&str, Candidate>,
     wanted: Vec<&str>,
 ) -> Result<()> {
     if wanted.is_empty() {
@@ -258,8 +260,8 @@ fn load_vector_only_sessions(
          FROM sessions WHERE session_id IN (SELECT value FROM json_each(?1))",
     )?;
     let rows = stmt.query_map([json_ids(wanted.into_iter())], |row| {
-        let id: Rc<str> = row.get(0)?;
-        let decoded = decode_session_at(row, 0, id.to_string())?;
+        let id: String = row.get(0)?;
+        let decoded = decode_session_at(row, 0, id.clone())?;
         Ok((id, decoded))
     })?;
 
@@ -270,7 +272,9 @@ fn load_vector_only_sessions(
             Ok((id, decoded)) => {
                 unknown_source +=
                     usize::from(matches!(decoded, DecodedSession::UnknownSource { .. }));
-                candidates.insert(id, decoded);
+                if let Some(candidate) = candidates.get_mut(id.as_str()) {
+                    candidate.session = Some(decoded);
+                }
             }
             Err(error) => {
                 if db_errors == 0 {
@@ -302,7 +306,7 @@ fn resolve_now_ms(opts: &SearchOptions) -> Result<i64> {
     }
 }
 
-type VecHit = (Rc<str>, i64, f64);
+type VecHit = (String, i64, f64);
 
 fn has_vectors(conn: &Connection) -> Result<bool> {
     read_scalar(
@@ -413,8 +417,10 @@ pub fn search_with_loader<'e, E: Deref<Target = dyn Embed + 'e>, F: FnOnce() -> 
         Some(text) => has_vectors(conn).map(|present| present.then(|| (text, start_loading()))),
         None => Ok(None),
     };
+    let mut text = TextHits::default();
     let mut found = model::timed("keyword search", || {
-        find_keyword_sessions(conn, opts, keyword, now_ms)
+        text.collect_matches(conn, keyword, opts.question.as_deref());
+        find_keyword_sessions(conn, opts, &mut text, now_ms)
     })?;
     let vectors = loading.and_then(|pending| {
         let Some((text, finish)) = pending else {
@@ -426,26 +432,24 @@ pub fn search_with_loader<'e, E: Deref<Target = dyn Embed + 'e>, F: FnOnce() -> 
         query_vectors(conn, &*model, text, opts, now_ms)
     });
     let scores = if let Ok(Some(hits)) = &vectors {
-        let (merged, wanted) = rrf_merge_sessions(&mut found.ranks, hits);
+        let wanted = rrf_merge_sessions(&mut found.candidates, &mut found.ranks, hits);
         load_vector_only_sessions(conn, &mut found.candidates, wanted)?;
         Either::Left(
-            merged
-                .into_iter()
-                .map(|(id, (score, chunk))| (id, score, score, chunk)),
+            found
+                .candidates
+                .into_values()
+                .map(|c| (c.session, c.score, c.score, c.chunk)),
         )
     } else {
-        Either::Right(
-            found
-                .ranks
-                .iter()
-                .map(|(id, rank)| (id.as_ref(), -rank, 0.0, None)),
-        )
+        Either::Right(found.ranks.into_iter().map(move |(id, rank)| {
+            let session = found.candidates.remove(id).and_then(|c| c.session);
+            (session, -rank, 0.0, None)
+        }))
     };
-    let (sessions, metadata_incomplete) =
-        hybrid::ranked_sessions(scores, found.candidates, opts.limit, now_ms);
+    let (sessions, metadata_incomplete) = hybrid::ranked_sessions(scores, opts.limit, now_ms);
     Ok(SearchOutcome {
         excluded_automated: found.excluded_automated,
-        results: excerpt::search_results(conn, keyword, &found.hits, sessions)?,
+        results: excerpt::search_results(conn, keyword, found.hits, sessions)?,
         vec_degraded: vectors.is_err(),
         results_incomplete: metadata_incomplete
             || found.hits.errors > 0

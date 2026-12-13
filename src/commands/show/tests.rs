@@ -4,7 +4,7 @@ use serde_json::json;
 use crate::commands::open_or_create_db;
 use crate::db;
 use crate::test_support::command_index;
-use crate::turn::{Anchor, reference};
+use crate::turn::reference;
 
 use super::*;
 
@@ -50,9 +50,7 @@ fn show_resolves_session_prefixes_and_renders_control_characters_in_all_views() 
             .as_object_mut()
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
-        let (_, digest) = reference(&conn, "abc\x07-123", Anchor::Chunk(1))
-            .unwrap()
-            .unwrap();
+        let (_, digest) = reference(&conn, "abc\x07-123", 1).unwrap().unwrap();
         for (id, verbose, file) in [
             ("abc", false, ""),
             ("abc\x07-123", true, "- file: /logs/f.jsonl\n"),
@@ -119,7 +117,7 @@ fn only_displayed_messages_must_be_readable() {
     conn.seed_session("s1");
     conn.batch("INSERT INTO messages (rowid, session_id, role, text) VALUES (1, 's1', 'user', 'q'), (2, 's1', 'assistant', 'outside');
         INSERT INTO qa_chunks (id, session_id, content, src_rowid_lo, src_rowid_hi) VALUES (1, 's1', 'q', 1, 1);");
-    let (_, digest) = reference(&conn, "s1", Anchor::Chunk(1)).unwrap().unwrap();
+    let (_, digest) = reference(&conn, "s1", 1).unwrap().unwrap();
     let turn = Some((1, digest.as_str()));
     for (bad_row, column, index) in [(2, "role", 1), (2, "text", 2), (0, "text", 2)] {
         conn.run(
@@ -158,7 +156,7 @@ fn window_counts_session_messages_and_requires_a_matching_row() {
         INSERT INTO qa_chunks (id, session_id, content, src_rowid_lo, src_rowid_hi) VALUES
         (1, 's1', 'answer', 10, 10), (2, 's1', 'missing', 9, 9);",
     );
-    let (_, digest) = reference(&conn, "s1", Anchor::Chunk(1)).unwrap().unwrap();
+    let (_, digest) = reference(&conn, "s1", 1).unwrap().unwrap();
     let read = |id| show(&conn, "s1", Some((id, &digest)), 1, false);
     assert_eq!(
         read(1).unwrap().data["messages"],
@@ -169,4 +167,38 @@ fn window_counts_session_messages_and_requires_a_matching_row() {
         ])
     );
     assert!(read(2).unwrap_err().to_string().contains("search"));
+}
+
+#[test]
+fn full_conversations_follow_message_ownership_even_when_saved_ranges_are_stale() {
+    let (dir, conn) = db::setup_test_db();
+    conn.seed_session("target");
+    conn.seed_session("empty");
+    conn.batch(
+        "INSERT INTO messages (rowid, session_id, role, text) VALUES
+         (1, 'target', 'user', 'when?'), (3, 'target', 'assistant', 'Tuesday'),
+         (4, 'other', 'user', 'unrelated'), (7, 'target', 'assistant', 'Correction: Thursday');",
+    );
+    let check = |conn: &Connection| {
+        assert_eq!(
+            show(conn, "target", None, 0, false).unwrap().data["messages"],
+            json!([
+                {"role":"user","text":"when?"},
+                {"role":"assistant","text":"Tuesday"},
+                {"role":"assistant","text":"Correction: Thursday"}
+            ])
+        );
+        assert_eq!(
+            show(conn, "empty", None, 0, false).unwrap().data["messages"],
+            json!([])
+        );
+    };
+    conn.set_message_range("target", Some(3), Some(4));
+    check(&conn);
+    conn.drop_message_ranges();
+    conn.batch("DROP INDEX IF EXISTS idx_messages_session");
+    drop(conn);
+    let path = dir.path().join("test.db");
+    check(&db::open_db_readonly(&path).unwrap().0);
+    check(&db::open_db(&path).unwrap());
 }

@@ -2,74 +2,99 @@ use super::*;
 
 const QUOTE: &str = "印刷費を抑えるため珊瑚を採用した。";
 
-fn hit(text: &str) -> Event {
+fn score(events: &[Event], answers: &Value) -> Result<Value> {
+    let mut trace = Vec::new();
+    for event in events {
+        serde_json::to_writer(&mut trace, event)?;
+        trace.push(b'\n');
+    }
+    score_trace(trace.as_slice(), answers)
+}
+
+fn shown(text: &str) -> Event {
     Event {
         task: "1".into(),
-        args: vec!["search".into(), "キリカ".into()],
+        args: vec!["show".into(), "s17".into()],
         ns: 1_000_000,
         code: 0,
-        stdout: json!({"data":{"results":[{"session_id":"s17","excerpt":text}]}}).to_string(),
+        stdout: json!({"data":{"session_id":"s17","messages":[{"text":text}]}}).to_string(),
         stderr: String::new(),
     }
 }
 
 #[test]
-fn cost_includes_failed_calls_and_unanswered_tasks_stay_in_the_report() {
-    let event = hit(QUOTE);
-    let bytes = event.stdout.len() + 7;
-    let chars = event.stdout.chars().count() + 7;
+fn interleaved_calls_include_failures_and_round_time_per_task() {
+    let event = Event {
+        ns: 3_000,
+        ..shown(QUOTE)
+    };
+    let bytes = event.stdout.len() + "失敗".len();
+    let chars = event.stdout.chars().count() + 2;
+    let search = Event {
+        task: "8".into(),
+        args: vec!["search".into(), "フユキ".into()],
+        ns: 6_000,
+        stdout: "[]".into(),
+        ..shown(QUOTE)
+    };
     let error = Event {
-        args: vec!["show".into(), "missing".into()],
         code: 64,
         stdout: String::new(),
-        stderr: "missing".into(),
-        ..hit(QUOTE)
+        stderr: "失敗".into(),
+        ns: 3_000,
+        ..shown(QUOTE)
     };
-    let report = score(&[event, error], &json!({"1":["珊瑚","s17",QUOTE]})).unwrap();
+    let report = score(&[event, search, error], &json!({"1":["珊瑚","s17",QUOTE]})).unwrap();
+    let empty = json!({"correct":false,"supported":false,"search":0,"show":0,"errors":0,"chars":0,"bytes":0,"ms":0.0});
     assert_eq!(
         report,
         json!({
-            "correct":1,"supported":1,"search":1,"show":1,"errors":1,"chars":chars,"bytes":bytes,"ms":2.0,
+            "correct":1,"supported":1,"search":1,"show":2,"errors":1,"chars":chars+2,"bytes":bytes+2,"ms":0.02,
             "tasks": {
-                "1":{"correct":true,"supported":true,"search":1,"show":1,"errors":1,"chars":chars,"bytes":bytes,"ms":2.0},
-                "2":empty_task(),"3":empty_task(),"4":empty_task(),"5":empty_task(),"6":empty_task()
+                "1":{"correct":true,"supported":true,"search":0,"show":2,"errors":1,"chars":chars,"bytes":bytes,"ms":0.01},
+                "2":empty,"3":empty,"4":empty,"5":empty,"6":empty,"7":empty,
+                "8":{"correct":false,"supported":false,"search":1,"show":0,"errors":0,"chars":2,"bytes":2,"ms":0.01}
             }
         })
     );
 }
 
-fn empty_task() -> Value {
-    json!({"correct":false,"supported":false,"search":0,"show":0,"errors":0,"chars":0,"bytes":0,"ms":0.0})
-}
-
 #[test]
 fn evidence_requires_a_successful_call_for_this_task_and_session() {
     let reply = json!({"1":["珊瑚","s17",QUOTE]});
+    let excerpt = Event {
+        args: vec!["search".into(), "キリカ".into()],
+        stdout: json!({"data":{"results":[{"session_id":"s17","excerpt":QUOTE}]}}).to_string(),
+        ..shown(QUOTE)
+    };
+    assert_eq!(score(&[excerpt], &reply).unwrap()["supported"], 0);
     let marked = QUOTE.replace("珊瑚", "**珊瑚**");
-    for quote in [QUOTE, &marked] {
-        assert_eq!(
-            score(&[hit(&marked)], &json!({"1":["珊瑚","s17",quote]})).unwrap()["supported"],
-            1
-        );
-    }
+    assert_eq!(
+        score(&[shown(QUOTE)], &json!({"1":["珊瑚","s17",marked]})).unwrap()["supported"],
+        0
+    );
     assert_eq!(score(&[], &reply).unwrap()["supported"], 0);
     for event in [
-        hit("印刷費を抑えるため**珊瑚**を採用した..."),
+        shown("印刷費を抑えるため**珊瑚**を採用した..."),
+        Event {
+            args: vec!["search".into(), "キリカ".into()],
+            ..shown(QUOTE)
+        },
         Event {
             code: 64,
-            ..hit(QUOTE)
+            ..shown(QUOTE)
         },
         Event {
             task: "2".into(),
-            ..hit(QUOTE)
+            ..shown(QUOTE)
         },
         Event {
             stdout: "Usage: recall search".into(),
-            ..hit(QUOTE)
+            ..shown(QUOTE)
         },
         Event {
-            stdout: hit(QUOTE).stdout.replace("s17", "s18"),
-            ..hit(QUOTE)
+            stdout: shown(QUOTE).stdout.replace("s17", "s18"),
+            ..shown(QUOTE)
         },
     ] {
         let report = score(&[event], &reply).unwrap();
@@ -82,7 +107,7 @@ fn evidence_requires_a_successful_call_for_this_task_and_session() {
         ["珊瑚", "s18", QUOTE],
     ] {
         assert_eq!(
-            score(&[hit(QUOTE)], &json!({"1":answer})).unwrap()["supported"],
+            score(&[shown(QUOTE)], &json!({"1":answer})).unwrap()["supported"],
             0
         );
     }
@@ -102,7 +127,7 @@ fn show_must_contain_the_entire_citation_in_one_message() {
         let event = Event {
             args: vec!["show".into(), session.into()],
             stdout: json!({"data":{"session_id":session,"messages":messages}}).to_string(),
-            ..hit(QUOTE)
+            ..shown(QUOTE)
         };
         assert_eq!(score(&[event], &reply).unwrap()["supported"], expected);
     }
@@ -127,7 +152,7 @@ fn restricts_commands_to_the_synthetic_index() {
     for command in ["search", "show"] {
         let args = vec![command.to_owned(), "abc".to_owned()];
         assert!(allowed("6", &args));
-        assert!(!allowed("7", &args));
+        assert!(!allowed("9", &args));
         for option in ["--db-path", "--model-manifest=other"] {
             let mut changed = args.clone();
             changed.push(option.into());
@@ -155,7 +180,7 @@ test "$RECALL_CLAUDE_DIR" = "$HOME/input"
 test "$RECALL_CODEX_DIR" = "$HOME/codex"
 test "$RECALL_MODEL_DIR" = "$HOME/empty"
 case "$2" in
-index) echo '{"data":{"observations":{"counts":{"sessions_stored":15}}}}' ;;
+index) echo '{"data":{"observations":{"counts":{"sessions_stored":18}}}}' ;;
 search) echo '{"data":{"results":[]}}' ;;
 show) echo 'missing' >&2; exit 64 ;;
 esac
@@ -167,7 +192,7 @@ esac
     fs::remove_file(&binary).unwrap();
     let logs = root.join("input");
     assert_eq!(fs::read_dir(&logs).unwrap().count(), 15);
-    for task in &TASKS {
+    for task in &TASKS[..6] {
         let input = fs::read_to_string(logs.join(format!("{}.jsonl", task.session))).unwrap();
         let turns: Vec<Value> = input
             .lines()
@@ -183,6 +208,21 @@ esac
                 .contains(task.fact)
         );
     }
+    let read = |id| fs::read_to_string(root.join(format!("codex/rollout-{id}.jsonl"))).unwrap();
+    let revised = read("s63");
+    assert!(revised.lines().nth(2).unwrap().contains("火曜日で決定"));
+    assert!(revised.lines().count() > 13);
+    assert!(revised.lines().last().unwrap().contains(TASKS[6].fact));
+    let earlier = read("s51");
+    let later = read("s52");
+    assert!(earlier.contains("18時") && later.contains(TASKS[7].fact));
+    let date = |log: &str| {
+        serde_json::from_str::<Value>(log.lines().next().unwrap()).unwrap()["timestamp"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(date(&earlier) < date(&later));
     let run = |args: &[&str]| {
         invoke(
             &root,
@@ -218,6 +258,9 @@ fn prompt_gives_the_evaluator_only_the_questions_and_retrieval_instructions() {
     }
     assert!(text.contains(r#"{"1":["答え","セッションID","根拠の一文"]}"#));
     assert!(text.contains("inspect"));
+    assert!(text.contains("会話全体"));
+    assert!(text.contains("訂正"));
+    assert!(text.contains("撤回"));
     assert!(!text.contains("trace.jsonl"));
     for t in &TASKS {
         let line = format!("{}. {}", t.id, t.question);

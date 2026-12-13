@@ -5,38 +5,34 @@ use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::ops::RangeInclusive;
 
-#[derive(Clone, Copy)]
-pub(crate) enum Anchor {
-    Message(i64),
-    Chunk(i64),
+fn bounds(conn: &Connection, session: &str, id: i64) -> Result<Option<RangeInclusive<i64>>> {
+    let (owner, lo, hi): (String, Option<i64>, Option<i64>) = conn
+        .prepare_cached(
+            "SELECT session_id, src_rowid_lo, src_rowid_hi FROM qa_chunks WHERE id = ?1",
+        )?
+        .query_row([id], |row| row.try_into())
+        .optional()?
+        .ok_or_else(|| RecallError::Usage(format!("No chunk found with id {id}")))?;
+    if owner != session {
+        return Err(RecallError::Usage(format!(
+            "chunk {id} belongs to session '{}', not '{}'",
+            ansi::strip_control_chars(&owner),
+            ansi::strip_control_chars(session)
+        ))
+        .into());
+    }
+    Ok(lo.zip(hi).map(|(lo, hi)| lo..=hi))
 }
 
 pub(crate) fn reference(
     conn: &Connection,
     session: &str,
-    anchor: Anchor,
+    id: i64,
 ) -> Result<Option<(i64, String)>> {
-    let (sql, key) = match anchor {
-        Anchor::Chunk(id) => (
-            "SELECT id, src_rowid_lo, src_rowid_hi FROM qa_chunks
-             WHERE id = ?2 AND session_id = ?1 AND src_rowid_lo IS NOT NULL AND src_rowid_hi IS NOT NULL",
-            id,
-        ),
-        Anchor::Message(row) => (
-            "SELECT min(id), min(src_rowid_lo), min(src_rowid_hi) FROM qa_chunks
-             WHERE session_id = ?1 AND ?2 BETWEEN src_rowid_lo AND src_rowid_hi
-             HAVING min(src_rowid_lo) = max(src_rowid_lo) AND min(src_rowid_hi) = max(src_rowid_hi)",
-            row,
-        ),
-    };
-    let range: Option<(i64, i64, i64)> = conn
-        .prepare_cached(sql)?
-        .query_row((session, key), |r| r.try_into())
-        .optional()?;
-    let Some((id, lo, hi)) = range else {
+    let Some(range) = bounds(conn, session, id)? else {
         return Ok(None);
     };
-    Ok(digest(conn, session, &(lo..=hi))?.map(|hash| (id, hash)))
+    Ok(digest(conn, session, &range)?.map(|hash| (id, hash)))
 }
 
 pub(crate) fn verified_bounds(
@@ -45,27 +41,9 @@ pub(crate) fn verified_bounds(
     chunk_id: i64,
     expected: &str,
 ) -> Result<RangeInclusive<i64>> {
-    let (chunk_session, lo, hi): (String, Option<i64>, Option<i64>) = conn
-        .query_row(
-            "SELECT session_id, src_rowid_lo, src_rowid_hi FROM qa_chunks WHERE id = ?1",
-            [chunk_id],
-            |row| row.try_into(),
-        )
-        .optional()?
-        .ok_or_else(|| RecallError::Usage(format!("No chunk found with id {chunk_id}")))?;
-
-    if chunk_session != session_id {
-        return Err(RecallError::Usage(format!(
-            "chunk {chunk_id} belongs to session '{}', not '{}'",
-            ansi::strip_control_chars(&chunk_session),
-            ansi::strip_control_chars(session_id)
-        ))
-        .into());
-    }
-
     let changed =
         || RecallError::Usage("The indexed conversation changed. Run recall search again.".into());
-    let bounds = lo.zip(hi).map(|(lo, hi)| lo..=hi).ok_or_else(changed)?;
+    let bounds = bounds(conn, session_id, chunk_id)?.ok_or_else(changed)?;
     if digest(conn, session_id, &bounds)?.as_deref() != Some(expected) {
         return Err(changed().into());
     }

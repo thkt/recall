@@ -166,3 +166,31 @@ fn loader_panics_are_not_silenced() {
         panic!("model load panicked")
     });
 }
+
+#[test]
+fn a_literal_name_skips_the_model_but_plain_search_can_find_a_renamed_decision() {
+    let (_dir, path) = command_index(|conn| {
+        conn.seed_session("old");
+        conn.seed_session("new");
+        conn.seed_message("old", "user", "Orion closes at 18:00");
+        conn.seed_message("new", "user", "Atlas now closes at 16:00");
+        conn.batch("INSERT INTO qa_chunks (id, session_id, content) VALUES (1, 'new', 'Atlas now closes at 16:00')");
+        seed_text_vector(conn, 1, "Orion");
+    });
+    let path = Some(path);
+    let quoted = run_search_with(search_command(r#""Orion""#), &path, no_load).unwrap();
+    assert!(!quoted.degraded);
+    let hits = quoted.data["results"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["session_id"], "old");
+
+    let plain = run_search_with(search_command("Orion"), &path, mock_loader).unwrap();
+    assert!(!plain.degraded);
+    let hits = plain.data["results"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().any(|h| h["session_id"] == "old"));
+    assert!(
+        hits.iter()
+            .any(|h| h["session_id"] == "new" && h["excerpt"] == "Atlas now closes at 16:00")
+    );
+}

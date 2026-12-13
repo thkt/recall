@@ -31,12 +31,16 @@ Search returns up to 10 sessions by default. Start with `--limit 5` for a shorte
 
 Text search uses the same message for ranking a session, selecting the excerpt and locating the original exchange. Ties favor the earlier message. Splitting a reply across chunks does not change which message wins.
 
-Search for a distinctive name or phrase from the conversation. To narrow a long list, combine terms from the same question, as in `recall search "Orion retention"`.
+To find a specific exchange by name, try `recall search '"Orion"'`. If the evidence is incomplete, remove the inner double quotes and try an alias or another distinctive term. For paraphrases or current decisions, start with a plain query such as `recall search Orion`. An older decision might be the only one that mentions the original name.
+
+To narrow a long list, combine terms from the same question, as in `recall search "Orion retention"`.
 
 If the terms are split across a question and its reply, use `recall search "approved" --question "Orion"` to find replies containing “approved” to questions containing “Orion”. The literal phrase must appear in the most recent user message before the reply. If the user sends a correction, only that last message counts as the question. The text query applies to each assistant message separately. This skips the model. If chunking stops after messages have been saved, replies remain searchable. When the matching exchange has no chunk range, `inspect` opens the full session.
 
 - **To check the latest decision or a reversal**, open each relevant session in full with `recall show <session-id>` from the start. Excerpts and nearby messages can miss later corrections or the end of a long reply.
 - **To verify just the matching exchange**, run the result’s `inspect` command with all its arguments.
+
+You can keep reading an existing compatible database. The next `recall index` adds an index to speed up message lookup by session. No `rebuild` is needed.
 
 `show --chunk` requires `--verify`, which checks only the matching exchange in the index. If the same sequence of roles and messages appears more than once in a session, `--verify` alone cannot tell which occurrence you opened. Search again if the content has changed. The check excludes neighboring messages (limited to 4,000 characters each) and the log on disk. When the range is known, you get the full exchange even if it spans several chunks and the result’s `chunk` field is null. When the range is unknown, `inspect` opens the full session.
 
@@ -56,7 +60,7 @@ Use `recall status --verbose` to see the active database and embedding progress,
 
 If `recall doctor` reports a `message_coverage` failure, some messages have no matching session or fall outside a valid stored range. Keep the original database. Running `rebuild` on it can leave old messages in search results. Run `recall index --db-path ./fresh.db` with an unused path, then check `recall doctor --db-path ./fresh.db` and compare the conversations. To use the new index, pass the same `--db-path` to subsequent commands or set `RECALL_DB` to its absolute path. Only available logs can be reindexed. `doctor --fix` does not repair message coverage.
 
-**Upgrading an old index?** This version embeds with bekko-static-embedding-v1 on the CPU, and each model keeps its index in its own directory. Until the first `recall index`, the default search reports “database not found”. Run `recall model download`, unset `RECALL_DB` if it points at the old index, and run `recall index`; it rebuilds the index from your logs. For about 31,000 conversations, parsing and text indexing alone took about 5 minutes; embedding adds roughly 1–2 minutes on 8 CPU threads, though the whole run has not been measured. The old index stays where it was and is never written: to go back, reinstall the previous release and run it as before. Do not share one `RECALL_MODEL_DIR` between the old and new binaries, because both keep a different `tokenizer.json` under the same name.
+**Upgrading an old index?** This version embeds with bekko-static-embedding-v1 on the CPU, and each model keeps its index in its own directory. Until the first `recall index`, the default search reports “No sessions indexed”. Run `recall model download`, unset `RECALL_DB` if it points at the old index, and run `recall index`; it rebuilds the index from your logs. For about 31,000 conversations, parsing and text indexing alone took about 5 minutes; embedding adds roughly 1–2 minutes on 8 CPU threads, though the whole run has not been measured. The old index stays where it was and is never written: to go back, reinstall the previous release and run it as before. Do not share one `RECALL_MODEL_DIR` between the old and new binaries, because both keep a different `tokenizer.json` under the same name.
 
 ## Development
 
@@ -73,7 +77,7 @@ Run `make -f verification/Makefile check` for the [Lean models and Kani harnesse
 
 CI runs Lean and the tests. Kani and Verus run separately on your machine. The ranking proofs assume an ordering and monotone rounding. They do not verify SQLite ordering or floating-point arithmetic.
 
-Run `cargo run --locked --example agent -- --help` for instructions in Japanese on running the six-question conversation retrieval benchmark.
+The eight-question conversation benchmark includes a reversal later in a session and conflicting decisions on different dates. Only quotations retrieved with `show` count as evidence. Run `cargo run --locked --example agent -- --help` for instructions in Japanese.
 
 [Benchmark source code](benchmarks/) · [Clippy and CI checks](.github/workflows/ci.yml)
 
