@@ -50,7 +50,7 @@ def evidence(event, session):
     except json.JSONDecodeError:
         return []
     if event["args"][0] == "search":
-        return [h["excerpt"] for h in data["results"] if h["session_id"] == session]
+        return [h["excerpt"].replace("**", "") for h in data["results"] if h["session_id"] == session]
     return [m["text"] for m in data["messages"]] if data["session_id"] == session else []
 
 
@@ -64,6 +64,7 @@ def score(events, answers):
         if not isinstance(reply, list) or len(reply) != 3 or not all(isinstance(x, str) for x in reply):
             sys.exit("Expected [answer, session_id, quote]")
         value, sid, quote = reply
+        quote = quote.replace("**", "")
         visible = any(quote in text for e in rows for text in evidence(e, session))
         output = "".join(e["stdout"] + e["stderr"] for e in rows)
         tasks[key] = dict(
@@ -105,7 +106,11 @@ def main():
         sys.exit("Initialize a fresh benchmark directory first")
     if action == "score":
         events = [json.loads(line) for line in trace.read_text().splitlines()]
-        print(json.dumps(score(events, json.load(sys.stdin)), indent=2))
+        try:
+            answers = json.load(sys.stdin)
+        except json.JSONDecodeError as error:
+            sys.exit(f"Invalid answers JSON: {error}")
+        print(json.dumps(score(events, answers), indent=2))
         return
     if (action not in TASKS or not args or args[0] not in ("search", "show")
             or any(a.startswith(("--db-path", "--model-manifest")) for a in args)):

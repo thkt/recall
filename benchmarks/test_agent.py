@@ -18,6 +18,12 @@ class AgentScore(unittest.TestCase):
         self.assertEqual(result["bytes"], len(output.encode()) + 7)
         self.assertEqual(result["chars"], len(output) + 7)
         self.assertEqual(result["ms"], 2)
+        marked = quote.replace("珊瑚", "**珊瑚**")
+        highlighted = dict(event, stdout=output.replace(quote, marked))
+        for citation in (quote, marked):
+            self.assertEqual(score([highlighted], {"1": ["珊瑚", "s17", citation]})["supported"], 1)
+        truncated = dict(event, stdout=output.replace(quote, marked[:-2] + "..."))
+        self.assertEqual(score([truncated], reply)["supported"], 0)
         for events in ([], [error], [dict(event, stdout="Usage: recall search")], [dict(event, task="2")],
                        [dict(event, stdout=output.replace("s17", "s18"))]):
             self.assertEqual(score(events, reply)["supported"], 0)
