@@ -1,20 +1,22 @@
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Params, Statement, params};
+use std::collections::HashMap;
+use std::mem;
 use tracing::warn;
 
 use super::{KeywordQuery, SearchResult, SessionData, TextHits};
 
 const PREVIEW_BYTES: usize = 512;
+const HALF: usize = (PREVIEW_BYTES - 3) / 2;
 const MAX_EXCERPT_BYTES: usize = 4096;
 
 fn preview(text: String, focus: Option<(usize, usize)>) -> String {
     if text.len() <= PREVIEW_BYTES {
         return text;
     }
-    let half = (PREVIEW_BYTES - 3) / 2;
     if let Some((at, len)) = focus
-        && at + len > half
-        && at < text.len() - half
+        && at + len > HALF
+        && at < text.len() - HALF
     {
         let width = len.clamp(PREVIEW_BYTES - 6, MAX_EXCERPT_BYTES - 6);
         let start = text.ceil_char_boundary(
@@ -26,8 +28,8 @@ fn preview(text: String, focus: Option<(usize, usize)>) -> String {
         let suffix = if end < text.len() { "..." } else { "" };
         return format!("{prefix}{}{suffix}", &text[start..end]);
     }
-    let head = &text[..text.floor_char_boundary(half)];
-    let tail = &text[text.ceil_char_boundary(text.len() - half)..];
+    let head = &text[..text.floor_char_boundary(HALF)];
+    let tail = &text[text.ceil_char_boundary(text.len() - HALF)..];
     format!("{head}...{tail}")
 }
 
@@ -65,8 +67,10 @@ pub(super) fn fetch_chunks(
     )?;
     let mut message = conn.prepare("SELECT text, NULL FROM messages WHERE rowid = ?1")?;
     let mut vector = conn.prepare("SELECT content, ?1 FROM qa_chunks WHERE id = ?1")?;
-    Ok(sessions
-        .map(|(session, nearest)| {
+    let mut endings = HashMap::<String, Vec<usize>>::new();
+    let mut results: Vec<_> = sessions
+        .enumerate()
+        .map(|(index, (session, nearest))| {
             let session_id = &session.session_id;
             let text = hits.sessions.get(session_id).and_then(|hit| {
                 let best = params![session_id, hit.best.row];
@@ -90,6 +94,14 @@ pub(super) fn fetch_chunks(
                 if text.len() <= PREVIEW_BYTES {
                     return Some((text, chunk));
                 }
+                let mut compact = |text: String, at: usize, len: usize| {
+                    if chunk.is_some() && at + len <= HALF && text.len() <= MAX_EXCERPT_BYTES {
+                        let tail = &text[text.ceil_char_boundary(text.len() - HALF)..];
+                        endings.entry(tail.to_owned()).or_default().push(index);
+                        return text;
+                    }
+                    preview(text, Some((at, len)))
+                };
                 let query = &queries[matched.branch];
                 if let KeywordQuery::Filter { terms, .. } = query {
                     let message_body =
@@ -104,14 +116,14 @@ pub(super) fn fetch_chunks(
                         .filter_map(|term| folded.find(term).map(|at| (at, term)))
                         .max_by_key(|&(at, term)| (folded.rfind(term) == Some(at), term.len()))
                     {
-                        return Some((preview(text, Some((offset + at, term.len()))), chunk));
+                        return Some((compact(text, offset + at, term.len()), chunk));
                     }
                 }
                 let expr = query.snippet_query();
                 let args = params![expr.as_ref(), matched.row, "", "", 64];
                 let (passage, _) = lookup(&mut snippet, args, session_id)?;
                 let excerpt = match text.find(&passage) {
-                    Some(at) => preview(text, Some((at, passage.len()))),
+                    Some(at) => compact(text, at, passage.len()),
                     None => passage,
                 };
                 Some((excerpt, chunk))
@@ -128,5 +140,35 @@ pub(super) fn fetch_chunks(
                 chunk_id,
             }
         })
-        .collect())
+        .collect();
+    for group in endings.values() {
+        preview_replies(&mut results, group);
+    }
+    Ok(results)
+}
+
+fn preview_replies(results: &mut [SearchResult], group: &[usize]) {
+    let first = &results[group[0]].excerpt;
+    let common = group[1..]
+        .iter()
+        .map(|&i| {
+            first
+                .bytes()
+                .rev()
+                .zip(results[i].excerpt.bytes().rev())
+                .take_while(|(a, b)| a == b)
+                .count()
+        })
+        .min()
+        .unwrap_or(0);
+    for &i in group {
+        let text = &mut results[i].excerpt;
+        let difference = text.len() - common;
+        if common > HALF && difference > HALF {
+            let start = text.floor_char_boundary(difference + HALF / 4);
+            let end = text.ceil_char_boundary(text.len() - HALF / 4);
+            text.replace_range(start..end, "...");
+        }
+        *text = preview(mem::take(text), None);
+    }
 }

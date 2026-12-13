@@ -293,3 +293,30 @@ fn compact_previews_keep_the_specific_match_despite_a_repeated_heading() {
         assert!(hit.excerpt.contains(answer), "{query}");
     }
 }
+
+#[test]
+fn identical_previews_show_where_the_replies_differ() {
+    let (_dir, mut conn) = db_with_messages(&[("a", "OAuth 認証は？"), ("b", "OAuth 認証は？")]);
+    let choices = [("a", "🔵 Blue"), ("b", "🔴 Red")];
+    for (id, choice) in choices {
+        let reply = format!(
+            "{}{}{}共通の注意事項",
+            "前".repeat(200),
+            choice,
+            "後".repeat(600)
+        );
+        conn.seed_message(id, "assistant", &reply);
+    }
+    index_chunks(&mut conn).unwrap();
+    for query in ["OAuth", "認証"] {
+        let hits = search(&conn, query, &at_now()).unwrap();
+        assert_eq!(hits.len(), 2);
+        for (id, choice) in choices {
+            let hit = hits.iter().find(|h| h.session.session_id == id).unwrap();
+            assert!(hit.excerpt.contains("OAuth 認証は？"));
+            assert!(hit.excerpt.contains(choice), "{id}: {}", hit.excerpt);
+            assert!(hit.excerpt.ends_with("共通の注意事項"));
+            assert!(hit.excerpt.len() <= 512 && hit.chunk_id.is_some());
+        }
+    }
+}
