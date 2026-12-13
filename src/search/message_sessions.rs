@@ -70,8 +70,9 @@ impl TextHits {
                 slice::from_ref(expr),
             ),
             KeywordQuery::Filter { predicate, params } => {
-                filter_sql =
-                    format!("SELECT rowid, -1.0, session_id FROM messages WHERE {predicate}");
+                filter_sql = format!(
+                    "SELECT rowid, coalesce(rank, -1.0), session_id FROM messages WHERE {predicate}"
+                );
                 (filter_sql.as_str(), params.as_slice())
             }
         };

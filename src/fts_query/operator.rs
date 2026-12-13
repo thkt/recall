@@ -47,7 +47,10 @@ impl<'q, I: Iterator<Item = Piece<'q>>> Parser<I> {
                 Junction::And => self.not()?,
             };
             let Some(item) = item else { break };
-            items.push(item);
+            match (junction, item) {
+                (Junction::And, Node::Group(Junction::And, nested)) => items.extend(nested),
+                (_, item) => items.push(item),
+            }
         }
         Ok(group(items, |nodes| Node::Group(junction, nodes)))
     }
@@ -103,21 +106,34 @@ impl Node<'_> {
         group(nodes, |nodes| Self::Group(Junction::And, nodes)).unwrap()
     }
 
-    fn needs_scan(&self) -> bool {
+    fn needs_scan(&self, keep_exclusions: bool) -> bool {
         match self {
             Self::Term(s) => !has_trigram(s),
-            Self::Group(_, nodes) | Self::Not(nodes) => nodes.iter().any(Self::needs_scan),
+            Self::Not(_) if keep_exclusions => true,
+            Self::Group(_, nodes) | Self::Not(nodes) => {
+                nodes.iter().any(|node| node.needs_scan(keep_exclusions))
+            }
         }
     }
 
-    pub(super) fn compile(&self) -> KeywordQuery {
-        if self.needs_scan() {
-            let mut params = Vec::new();
-            let predicate = self.render(Some(&mut params));
-            KeywordQuery::Filter { predicate, params }
-        } else {
-            KeywordQuery::Fts(self.render(None))
+    pub(super) fn compile(self) -> KeywordQuery {
+        if !self.needs_scan(false) {
+            return KeywordQuery::Fts(self.render(None));
         }
+        let (filter, ranked) = match self {
+            Self::Group(Junction::And, nodes) => {
+                let (filters, ranked) = nodes.into_iter().partition(|node| node.needs_scan(true));
+                (Self::and(filters), ranked)
+            }
+            other => (other, Vec::new()),
+        };
+        let mut params = Vec::new();
+        let mut predicate = filter.render(Some(&mut params));
+        if !ranked.is_empty() {
+            params.push(Self::and(ranked).render(None));
+            predicate.push_str(" AND text MATCH ?");
+        }
+        KeywordQuery::Filter { predicate, params }
     }
 
     fn render(&self, mut params: Option<&mut Vec<String>>) -> String {

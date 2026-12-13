@@ -325,3 +325,50 @@ fn literal_terms_search_message_text_without_matching_the_role_column() {
         ],
     );
 }
+
+#[test]
+fn adding_a_required_short_term_preserves_relevance_among_matching_messages() {
+    let (_dir, conn) = db_with_messages(&[
+        (
+            "a",
+            "Rust compiler 設定 with a long unrelated discussion about another project",
+        ),
+        ("b", "Rust compiler 設定"),
+        ("c", "Rust compiler"),
+        ("d", "設定"),
+    ]);
+    conn.seed_message("c", "user", "設定");
+    conn.seed_message("a", "user", "Rust compiler");
+    for query in [
+        "Rust 設定",
+        "設定 AND Rust",
+        "Rust compiler 設定",
+        "設定 AND (Rust OR Swift)",
+    ] {
+        let out = search(&conn, query, &at_now()).unwrap();
+        assert_eq!(ids(&out), ["b", "a"], "{query}");
+        assert!(out.iter().all(|row| row.excerpt.contains("設定")));
+    }
+}
+
+#[test]
+fn grouping_required_terms_does_not_change_mixed_search_order() {
+    let (_dir, conn) = db_with_messages(&[
+        ("a", "設定 Rust compiler"),
+        ("b", "設定 Rust Rust compiler"),
+    ]);
+    let expected = search(&conn, "設定 AND Rust AND compiler", &at_now()).unwrap();
+    for query in [
+        "(設定 AND Rust) AND compiler",
+        "Rust AND (compiler AND 設定)",
+    ] {
+        assert_eq!(search(&conn, query, &at_now()).unwrap(), expected);
+    }
+}
+
+#[test]
+fn mixed_search_keeps_long_exclusion_lists_out_of_the_fts_parser() {
+    let (_dir, conn) = db_with_messages(&[("hit", "設定 Rust"), ("skip", "設定 Rust other")]);
+    let query = format!("設定 AND Rust{}", " NOT other".repeat(100));
+    assert_eq!(ids(&search(&conn, &query, &at_now()).unwrap()), ["hit"]);
+}
