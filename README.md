@@ -33,7 +33,7 @@ Text search uses the same message for ranking a session, selecting the excerpt a
 
 Search for a distinctive name or phrase from the conversation. To narrow a long list, combine terms from the same question, as in `recall search "Orion retention"`.
 
-If the terms are split across a question and its reply, use `recall search "approved" --question "Orion"` to find replies containing “approved” to questions containing “Orion”. The question filter takes one literal phrase. The reply accepts the usual text search syntax. This skips the model and requires an indexed link between the question and reply.
+If the terms are split across a question and its reply, use `recall search "approved" --question "Orion"` to find replies containing “approved” to questions containing “Orion”. The literal phrase must appear in the most recent user message before the reply. If the user sends a correction, only that last message counts as the question. The text query applies to each assistant message separately. This skips the model and requires an indexed link between the question and reply.
 
 - **To check the latest decision or a reversal**, open each relevant session in full with `recall show <session-id>` from the start. Excerpts and nearby messages can miss later corrections or the end of a long reply.
 - **To verify just the matching exchange**, run the result’s `inspect` command with all its arguments.
