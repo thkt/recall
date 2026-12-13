@@ -354,7 +354,7 @@ def inspect_windows():
     with sqlite3.connect(db) as conn:
         conn.execute("UPDATE qa_chunks SET src_rowid_lo=NULL WHERE id=1")
     assert invoke("show", "one", "--chunk", "1")["messages"] == invoke("show", "one")["messages"]
-    (claude / "two.jsonl").write_text(json.dumps(turns[-1]) + "\n")
+    (claude / "one-more.jsonl").write_text(json.dumps(turns[-1]) + "\n")
     invoke("index")
     for query in ['"認証"', '"OAuth"', "認証 AND OAuth"]:
         hits = invoke("search", query)["results"]
