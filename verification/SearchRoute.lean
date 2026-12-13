@@ -10,8 +10,12 @@ inductive Route
   | files | text | hybrid | degraded
   deriving DecidableEq
 
-def route (query : Bool) (model : Model) (vector : Vector) : Route :=
-  if !query then .files else
+inductive Query | files | literal | question | plain
+  deriving DecidableEq
+
+def route (query : Query) (model : Model) (vector : Vector) : Route :=
+  if query = .files then .files else
+  if query = .literal ∨ query = .question ∨ vector = .empty then .text else
   match model with
   | .incompatible | .unavailable => .degraded
   | .ready =>
@@ -20,12 +24,15 @@ def route (query : Bool) (model : Model) (vector : Vector) : Route :=
     | .hits => .hybrid
     | .failure => .degraded
 
-theorem fusion_guard (q : Bool) (m : Model) (v : Vector) :
-    route q m v = .hybrid ↔ q = true ∧ m = .ready ∧ v = .hits := by
+theorem question_search_is_text_only (m : Model) (v : Vector) :
+    route .question m v = .text := by simp [route]
+
+theorem fusion_guard (q : Query) (m : Model) (v : Vector) :
+    route q m v = .hybrid ↔ q = .plain ∧ m = .ready ∧ v = .hits := by
   cases q <;> cases m <;> cases v <;> decide
 
-theorem model_warning (q : Bool) (m : Model) (v : Vector) :
-    route q m v = .degraded ↔ q = true ∧ (m ≠ .ready ∨ v = .failure) := by
+theorem model_warning (q : Query) (m : Model) (v : Vector) :
+    route q m v = .degraded ↔ q = .plain ∧ v ≠ .empty ∧ (m ≠ .ready ∨ v = .failure) := by
   cases q <;> cases m <;> cases v <;> decide
 
 inductive Note | warning | excluded

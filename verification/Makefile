@@ -1,5 +1,10 @@
-.PHONY: proofs lean kani verus
+.PHONY: proofs lean kani verus check test
 proofs: lean kani verus
+
+check: lean kani test
+
+test:
+	cargo nextest run --profile ci --locked
 
 lean:
 	@set -e; for proof in verification/*.lean; do \

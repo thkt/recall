@@ -1,16 +1,18 @@
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::embedding::{Embed, EmbedError};
-use crate::fts_query::keyword_query;
+use crate::fts_query::KeywordQuery;
+pub(crate) use crate::fts_query::Query;
 use anyhow::{Context, Result};
 use clap::builder::TypedValueParser as _;
-use itertools::{Either, Itertools};
+use itertools::Either;
 use rusqlite::Connection;
 use tracing::warn;
 
-use crate::db::{json_ids, read_rows, read_scalar, table_def};
+use crate::db::{embedded_chunks, json_ids, read_rows, read_scalar, table_def};
 use crate::embedder::quantize_int8;
 use crate::error::RecallError;
 use crate::model;
@@ -22,9 +24,8 @@ mod excerpt;
 mod hybrid;
 mod message_sessions;
 
-use filter::Scope;
-use hybrid::{FusedScores, MAX_RECENCY_FACTOR, rrf_merge_sessions};
-use message_sessions::{MessageSessions, TextHits};
+use hybrid::rrf_merge_sessions;
+use message_sessions::TextHits;
 
 pub(crate) const MAX_LIMIT: u16 = 100;
 const VEC_CANDIDATE_COUNT: usize = 3 * MAX_LIMIT as usize;
@@ -36,12 +37,14 @@ pub struct SearchResult {
     pub session: SessionData,
     pub excerpt: String,
     pub chunk_id: Option<i64>,
+    pub turn: Option<(i64, String)>,
 }
 
 #[cfg_attr(test, derive(Debug, PartialEq))]
 #[derive(Default)]
 pub struct SearchOutcome {
     pub results: Vec<SearchResult>,
+    pub excluded_automated: usize,
     pub vec_degraded: bool,
     pub results_incomplete: bool,
 }
@@ -59,6 +62,12 @@ const DEFAULT_LIMIT: usize = 10;
 #[derive(Clone, Debug, clap::Parser)]
 #[group(skip)]
 pub struct SearchOptions {
+    #[arg(
+        long,
+        help = "Search replies to a question containing this literal text (text search only)"
+    )]
+    pub question: Option<String>,
+
     /// Filter by project path (prefix match)
     #[arg(long)]
     pub project: Option<String>,
@@ -141,6 +150,7 @@ fn decode_session_at(
 
 #[derive(Default)]
 struct KeywordSessions {
+    excluded_automated: usize,
     ranks: Vec<(Rc<str>, f64)>,
     hits: TextHits,
     candidates: HashMap<Rc<str>, DecodedSession>,
@@ -154,22 +164,21 @@ fn earlier_keyword_hit<K: Ord>(rank: f64, key: &K, prior_rank: f64, prior_key: &
 
 fn find_keyword_sessions(
     conn: &Connection,
-    message_sessions: &MessageSessions,
     opts: &SearchOptions,
-    fts_query: &str,
+    fts_query: &[KeywordQuery],
     now_ms: i64,
 ) -> Result<KeywordSessions> {
     let mut found = KeywordSessions {
-        hits: message_sessions.matches(conn, fts_query),
+        hits: TextHits::matches(conn, fts_query, opts.question.as_deref()),
         ..Default::default()
     };
     let hits = &mut found.hits;
-    let (sql, params) = opts.sessions_query(Some(hits.session_ids_json()), now_ms, Scope::Results);
+    let query = opts.sessions_query(Some(hits.session_ids_json()), now_ms);
     let mut stmt = conn
-        .prepare(&sql)
+        .prepare(&query.sql)
         .context("Failed to prepare search query")?;
     let rows = stmt
-        .query_map(rusqlite::params_from_iter(params), |row| {
+        .query_map(rusqlite::params_from_iter(&query.params), |row| {
             let id: Rc<str> = row.get(0)?;
             let stored_id: Option<String> = row.get(1)?;
             Ok((id, stored_id.map(|id| decode_session_at(row, 1, id))))
@@ -232,31 +241,17 @@ fn find_keyword_sessions(
             "matching sessions skipped"
         );
     }
+    found.excluded_automated = query.excluded_automated(conn)?;
     Ok(found)
 }
 
-fn fused_scores<'a>(
+fn load_vector_only_sessions(
     conn: &Connection,
-    message_sessions: &MessageSessions,
-    not_operands: &[String],
     candidates: &mut HashMap<Rc<str>, DecodedSession>,
-    ranks: &'a mut [(Rc<str>, f64)],
-    vectors: &'a [VecHit],
-) -> Result<(FusedScores<'a>, bool)> {
-    let (mut merged, mut wanted) = rrf_merge_sessions(ranks, vectors);
-    if !wanted.is_empty() && !not_operands.is_empty() {
-        let excluded = message_sessions.matches(conn, &not_operands.join(" OR "));
-        let failed = excluded.first_error.is_some();
-        for id in wanted.extract_if(.., |id| failed || excluded.sessions.contains_key(*id)) {
-            merged.remove(id);
-        }
-        if let Some(error) = excluded.first_error {
-            warn!(%error, "NOT filter on vector results failed, using text search only");
-            return Ok((merged, true));
-        }
-    }
+    wanted: Vec<&str>,
+) -> Result<()> {
     if wanted.is_empty() {
-        return Ok((merged, false));
+        return Ok(());
     }
     let mut stmt = conn.prepare(
         "SELECT session_id, source, file_path, project, slug, timestamp
@@ -291,7 +286,7 @@ fn fused_scores<'a>(
     if unknown_source > 0 {
         warn!(unknown_source, "vector matches skipped");
     }
-    Ok((merged, false))
+    Ok(())
 }
 
 fn resolve_now_ms(opts: &SearchOptions) -> Result<i64> {
@@ -309,6 +304,20 @@ fn resolve_now_ms(opts: &SearchOptions) -> Result<i64> {
 
 type VecHit = (Rc<str>, i64, f64);
 
+fn has_vectors(conn: &Connection) -> Result<bool> {
+    read_scalar(
+        conn,
+        concat!(
+            "SELECT EXISTS (SELECT 1 FROM vec_chunks WHERE EXISTS (",
+            embedded_chunks!(),
+            " AND id = vec_chunks.rowid))"
+        ),
+        [],
+    )
+    .context("Failed to probe vec_chunks for embeddings")
+    .inspect_err(|e| warn!(error = %e, "vec_chunks probe failed, using text search only"))
+}
+
 fn query_vectors(
     conn: &Connection,
     embedder: &dyn Embed,
@@ -316,12 +325,6 @@ fn query_vectors(
     opts: &SearchOptions,
     now_ms: i64,
 ) -> Result<Option<Vec<VecHit>>> {
-    let present = read_scalar::<bool>(conn, "SELECT EXISTS (SELECT 1 FROM vec_chunks)", [])
-        .context("Failed to probe vec_chunks for embeddings")
-        .inspect_err(|e| warn!(error = %e, "vec_chunks probe failed, using text search only"))?;
-    if !present {
-        return Ok(None);
-    }
     let warn_failure = |error: &anyhow::Error| {
         warn!(error = %error, "vector search failed, using text search only");
     };
@@ -332,62 +335,37 @@ fn query_vectors(
     };
     let embedding_bytes = quantize_int8(embedding);
 
-    let sql = String::from(
+    let sql = concat!(
         "SELECT session_id, id, d FROM (SELECT c.session_id, c.id, v.distance AS d, row_number() OVER ( \
          PARTITION BY c.session_id ORDER BY v.distance, c.id) AS n \
          FROM qa_chunks c \
          JOIN ( \
              SELECT rowid, distance FROM vec_chunks \
              WHERE embedding MATCH vec_int8(?) \
+               AND rowid IN (", embedded_chunks!(), ") \
              ORDER BY distance \
              LIMIT ? \
          ) v ON c.id = v.rowid \
          WHERE 1 = 1",
-    );
-    let (mut sql, params) = opts.filtered_query(
+    ).to_owned();
+    let mut query = opts.filtered_query(
         sql,
         "c.session_id",
         vec![embedding_bytes.into(), (VEC_CANDIDATE_COUNT as i64).into()],
         now_ms,
-        Scope::Results,
+        None,
     );
-    sql.push_str(") WHERE n = 1 ORDER BY d, session_id");
+    query.sql.push_str(") WHERE n = 1 ORDER BY d, session_id");
 
-    read_rows(conn, &sql, rusqlite::params_from_iter(params), |row| {
-        row.try_into()
-    })
+    read_rows(
+        conn,
+        &query.sql,
+        rusqlite::params_from_iter(query.params),
+        |row| row.try_into(),
+    )
     .map(Some)
     .map_err(Into::into)
     .inspect_err(warn_failure)
-}
-
-pub fn count_excluded_automated(
-    conn: &Connection,
-    query: Option<&str>,
-    opts: &SearchOptions,
-) -> Result<usize> {
-    if opts.include_automated {
-        return Ok(0);
-    }
-    let conn = &conn.unchecked_transaction()?;
-    let now_ms = resolve_now_ms(opts)?;
-    let hit_ids = match query {
-        Some(query) => {
-            let Some(fts_query) = keyword_query(conn, query)?.and_then(|k| k.match_query) else {
-                return Ok(0);
-            };
-            let matched = MessageSessions::load(conn)?.matches(conn, &fts_query);
-            if let Some(e) = matched.first_error {
-                return Err(e.into());
-            }
-            Some(matched.session_ids_json())
-        }
-        None if opts.file.is_some() => None,
-        None => return Ok(0),
-    };
-    let (sql, params) = opts.sessions_query(hit_ids, now_ms, Scope::ExcludedAutomated);
-    let count: i64 = read_scalar(conn, &sql, rusqlite::params_from_iter(params))?;
-    Ok(usize::try_from(count).unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -402,14 +380,14 @@ pub fn search_with_embedder<'q>(
     opts: &SearchOptions,
     embedder: Option<&dyn Embed>,
 ) -> Result<SearchOutcome> {
-    search_awaiting_embedder(conn, query.into(), opts, || embedder)
+    search_with_loader(conn, &Query::parse(query.into())?, opts, || || embedder)
 }
 
-pub fn search_awaiting_embedder<'e>(
+pub fn search_with_loader<'e, E: Deref<Target = dyn Embed + 'e>, F: FnOnce() -> Option<E>>(
     conn: &Connection,
-    query: Option<&str>,
+    query: &Query,
     opts: &SearchOptions,
-    await_embedder: impl FnOnce() -> Option<&'e dyn Embed>,
+    start_loading: impl FnOnce() -> F,
 ) -> Result<SearchOutcome> {
     if opts.limit == 0 {
         return Ok(SearchOutcome::default());
@@ -426,92 +404,53 @@ pub fn search_awaiting_embedder<'e>(
 
     let now_ms = resolve_now_ms(opts)?;
 
-    let Some(query) = query else {
-        return file_list_outcome(conn, opts, now_ms);
+    let (keyword, semantic) = match query {
+        Query::Files => return file_list_outcome(conn, opts, now_ms),
+        Query::Empty => return Ok(SearchOutcome::default()),
+        Query::Text { keyword, semantic } => (keyword, semantic),
     };
-    let Some(keyword) = keyword_query(conn, query)? else {
-        return Ok(SearchOutcome::default());
-    };
-    let fts_query = keyword.match_query.as_deref();
-    let (message_sessions, mut found) = model::timed("keyword search", || -> Result<_> {
-        let message_sessions = MessageSessions::load(conn)?;
-        let found = match fts_query {
-            Some(q) => find_keyword_sessions(conn, &message_sessions, opts, q, now_ms)?,
-            None => KeywordSessions::default(),
-        };
-        Ok((message_sessions, found))
-    })?;
-
-    let vectors = match await_embedder() {
-        Some(embedder) => query_vectors(conn, embedder, &keyword.embed_text, opts, now_ms),
+    let loading = match semantic.filter(|_| opts.question.is_none()) {
+        Some(text) => has_vectors(conn).map(|present| present.then(|| (text, start_loading()))),
         None => Ok(None),
     };
-    let (scores, vec_degraded) = if let Ok(Some(hits)) = &vectors {
-        let (scores, degraded) = fused_scores(
-            conn,
-            &message_sessions,
-            &keyword.not_operands,
-            &mut found.candidates,
-            &mut found.ranks,
-            hits,
-        )?;
-        let fused = scores
-            .into_iter()
-            .map(|(id, (score, chunk))| (id, score, score, chunk));
-        (Either::Left(fused), degraded)
+    let mut found = model::timed("keyword search", || {
+        find_keyword_sessions(conn, opts, keyword, now_ms)
+    })?;
+    let vectors = loading.and_then(|pending| {
+        let Some((text, finish)) = pending else {
+            return Ok(None);
+        };
+        let Some(model) = finish() else {
+            return Ok(None);
+        };
+        query_vectors(conn, &*model, text, opts, now_ms)
+    });
+    let scores = if let Ok(Some(hits)) = &vectors {
+        let (merged, wanted) = rrf_merge_sessions(&mut found.ranks, hits);
+        load_vector_only_sessions(conn, &mut found.candidates, wanted)?;
+        Either::Left(
+            merged
+                .into_iter()
+                .map(|(id, (score, chunk))| (id, score, score, chunk)),
+        )
     } else {
-        let keyword = found
-            .ranks
-            .iter()
-            .map(|(id, rank)| (id.as_ref(), -rank, 0.0, None));
-        (Either::Right(keyword), vectors.is_err())
+        Either::Right(
+            found
+                .ranks
+                .iter()
+                .map(|(id, rank)| (id.as_ref(), -rank, 0.0, None)),
+        )
     };
     let (sessions, metadata_incomplete) =
-        ranked_sessions(scores, &mut found.candidates, opts.limit, now_ms);
+        hybrid::ranked_sessions(scores, found.candidates, opts.limit, now_ms);
     Ok(SearchOutcome {
-        results: excerpt::fetch_chunks(conn, fts_query, &found.hits, sessions)?,
-        vec_degraded,
+        excluded_automated: found.excluded_automated,
+        results: excerpt::search_results(conn, keyword, &found.hits, sessions)?,
+        vec_degraded: vectors.is_err(),
         results_incomplete: metadata_incomplete
             || found.hits.errors > 0
             || found.hits.not_text_ids > 0,
     })
-}
-
-fn ranked_sessions<'a>(
-    scores: impl Iterator<Item = (&'a str, f64, f64, Option<i64>)>,
-    candidates: &mut HashMap<Rc<str>, DecodedSession>,
-    limit: usize,
-    now_ms: i64,
-) -> (
-    impl ExactSizeIterator<Item = (SessionData, Option<i64>)>,
-    bool,
-) {
-    let mut best_skipped: Option<f64> = None;
-    let readable = scores.filter_map(|(id, score, tie_break, chunk)| {
-        let bound = match candidates.remove(id) {
-            Some(DecodedSession::Known(session)) => {
-                let adjusted = score * hybrid::recency_factor(now_ms, session.timestamp);
-                return Some(((session, chunk), adjusted, tie_break));
-            }
-            Some(DecodedSession::UnknownSource { timestamp }) => {
-                score * hybrid::recency_factor(now_ms, timestamp)
-            }
-            None => score.max(score * MAX_RECENCY_FACTOR),
-        };
-        best_skipped = Some(best_skipped.map_or(bound, |best| best.max(bound)));
-        None
-    });
-    let top = readable.k_smallest_by(limit, |(left, a, raw_a), (right, b, raw_b)| {
-        b.total_cmp(a)
-            .then_with(|| raw_b.total_cmp(raw_a))
-            .then_with(|| left.0.session_id.cmp(&right.0.session_id))
-    });
-    let results_incomplete = best_skipped.is_some_and(|best| {
-        top.as_slice()
-            .get(limit - 1)
-            .is_none_or(|(_, cut, _)| best >= *cut)
-    });
-    (top.map(|(session, _, _)| session), results_incomplete)
 }
 
 fn file_list_outcome(
@@ -519,11 +458,13 @@ fn file_list_outcome(
     opts: &SearchOptions,
     now_ms: i64,
 ) -> Result<SearchOutcome> {
-    let (mut sql, params) = opts.sessions_query(None, now_ms, Scope::Results);
-    sql.push_str(" ORDER BY s.timestamp DESC, s.session_id");
+    let mut query = opts.sessions_query(None, now_ms);
+    query
+        .sql
+        .push_str(" ORDER BY s.timestamp DESC, s.session_id");
 
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
+    let mut stmt = conn.prepare(&query.sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(&query.params), |row| {
         decode_session_at(row, 0, row.get(0)?)
     })?;
 
@@ -537,6 +478,7 @@ fn file_list_outcome(
                         session,
                         excerpt: String::new(),
                         chunk_id: None,
+                        turn: None,
                     });
                 }
                 Ok(DecodedSession::UnknownSource { .. }) => {}
@@ -555,6 +497,7 @@ fn file_list_outcome(
     }
     Ok(SearchOutcome {
         results,
+        excluded_automated: query.excluded_automated(conn)?,
         vec_degraded: false,
         results_incomplete: skipped > 0,
     })

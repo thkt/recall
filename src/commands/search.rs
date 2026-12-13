@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::cell::LazyCell;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -65,6 +64,14 @@ impl SearchArgs {
             }
             id.map_or(CurrentSession::Ignore, CurrentSession::Exclude)
         };
+        if let Some(question) = &self.options.question
+            && (question.trim().is_empty()
+                || self.query.as_deref().is_none_or(|q| q.trim().is_empty()))
+        {
+            return Err(RecallError::Usage(
+                "--question requires both question text and a reply query".into(),
+            ));
+        }
         Ok((self.query, self.options))
     }
 }
@@ -89,33 +96,29 @@ pub(crate) fn run_search_with(
         return Ok(search_idle_output().with_degraded_note(index.stale_note));
     }
 
-    let query = query.as_deref();
-    let text_only = || search::search_awaiting_embedder(conn, query, &options, || None);
+    let query = search::Query::parse(query.as_deref())?;
     let mut notes = Vec::new();
-    let outcome = match query.map(|_| model::check_selected_index(conn)) {
-        None => text_only(),
-        Some(Err(error)) => {
-            notes.push(identity_mismatch_note(&error));
-            text_only()
-        }
-        Some(Ok(())) => thread::scope(|scope| {
-            let loading = scope.spawn(load_embedder);
-            let load = LazyCell::new(|| {
-                loading
-                    .join()
-                    .unwrap_or_else(|payload| panic::resume_unwind(payload))
-            });
-            let outcome =
-                search::search_awaiting_embedder(conn, query, &options, || load.as_deref().ok());
-            if let Err(reason) = &*load {
-                notes.push(Note::shown(format!(
-                    "semantic search unavailable: {}",
-                    reason.user_note()
-                )));
+    let outcome = thread::scope(|scope| {
+        search::search_with_loader(conn, &query, &options, || {
+            let loading = model::check_selected_index(conn)
+                .map(|_| scope.spawn(load_embedder))
+                .map_err(|error| identity_mismatch_note(&error));
+            || {
+                let result = loading.and_then(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|payload| panic::resume_unwind(payload))
+                        .map_err(|reason| {
+                            Note::shown(format!(
+                                "semantic search unavailable: {}",
+                                reason.user_note()
+                            ))
+                        })
+                });
+                result.map_err(|note| notes.push(note)).ok()
             }
-            outcome
-        }),
-    }?;
+        })
+    })?;
     let results = outcome.results;
 
     if outcome.vec_degraded {
@@ -126,11 +129,11 @@ pub(crate) fn run_search_with(
 
     if outcome.results_incomplete {
         notes.push(Note::new(
-            "results may be incomplete: some matched sessions that could have ranked in these results were excluded because their index rows were unreadable or carry an unrecognized source; for unreadable rows, run `recall index` to rebuild",
+            "results may be incomplete: some matched sessions that could have ranked in these results were excluded because their index rows were unreadable or carry an unrecognized source. Run `recall doctor` to check the index before reindexing",
         ));
     }
 
-    let automated = search::count_excluded_automated(conn, query, &options).unwrap_or(0);
+    let automated = outcome.excluded_automated;
     let (markdown, data) = render_results(results)?;
     let mut output = CommandOutput::with_warnings(markdown, data, notes);
     if automated > 0 {
@@ -180,12 +183,12 @@ fn render_results(results: Vec<search::SearchResult>) -> Result<(String, serde_j
         for line in excerpt.trim().lines() {
             writeln!(markdown, "    > {line}")?;
         }
-        let hint = inspect_hint(&session_id, r.chunk_id);
+        let hint = inspect_hint(&session_id, r.turn.as_ref());
         writeln!(markdown, "    inspect: {hint}\n")?;
         let mut row = serde_json::json!(s);
         row["inspect"] = match session_id {
             Cow::Borrowed(_) => hint,
-            Cow::Owned(_) => inspect_hint(&s.session_id, r.chunk_id),
+            Cow::Owned(_) => inspect_hint(&s.session_id, r.turn.as_ref()),
         }
         .into();
         row["excerpt"] = r.excerpt.into();
@@ -195,9 +198,11 @@ fn render_results(results: Vec<search::SearchResult>) -> Result<(String, serde_j
     Ok((markdown, serde_json::Value::from_iter([("results", rows)])))
 }
 
-pub(crate) fn inspect_hint(session_id: &str, chunk_id: Option<i64>) -> String {
-    match chunk_id {
-        Some(id) => format!("recall show {session_id} --chunk {id} --window 3"),
+pub(crate) fn inspect_hint(session_id: &str, turn: Option<&(i64, String)>) -> String {
+    match turn {
+        Some((id, digest)) => {
+            format!("recall show {session_id} --chunk {id} --window 0 --verify {digest}")
+        }
         None => format!("recall show {session_id}"),
     }
 }

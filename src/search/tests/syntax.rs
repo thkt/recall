@@ -1,4 +1,5 @@
 use rusqlite::ffi::{self, SQLITE_BUSY, SQLITE_CORRUPT_VTAB, SQLITE_ERROR};
+use rusqlite::limits::Limit;
 
 use super::*;
 
@@ -83,7 +84,7 @@ fn keyword_queries_match_literal_boolean_and_multilingual_text() {
         &[
             ("tokio and async", &["with-and"]),
             ("do not panic", &["with-not"]),
-            ("red or blue", &["no-or", "with-or"]),
+            ("red or blue", &["with-or"]),
             ("hello OR", &["hello"]),
             ("rate-limit", &["hyphen"]),
             ("std::collections", &["colon"]),
@@ -101,7 +102,7 @@ fn keyword_queries_match_literal_boolean_and_multilingual_text() {
             ),
             ("(alpha OR beta) AND gamma", &["alpha-gamma", "beta-gamma"]),
             ("alpha NOT beta", &["alpha-gamma"]),
-            ("alpha NOT zz", &["alpha-beta", "alpha-gamma"]),
+            ("alpha NOT zz", &["alpha-beta"]),
             ("ku", &["kube"]),
             ("ku setup", &["kube"]),
             ("q", &["hamlet", "quoted", "sort"]),
@@ -132,11 +133,8 @@ fn syntax_errors_from_the_parser_and_sqlite_abort_hybrid_search() {
     let deep = format!("{}alpha OR beta", "(".repeat(5000));
     let long = format!("alpha{}", " NOT beta".repeat(10_000));
     for (query, expected) in [
-        (
-            "zz NOT beta",
-            "NOT needs a left term of at least 3 characters",
-        ),
         ("NOT beta", "NOT needs a term on its left"),
+        ("認証 NOT", "NOT needs a term on its right"),
         ("alpha AND NOT beta", "NOT needs a term on its left"),
         (deep.as_str(), "parentheses nest deeper than 32 levels"),
         (
@@ -159,64 +157,29 @@ fn syntax_errors_from_the_parser_and_sqlite_abort_hybrid_search() {
 }
 
 #[test]
-fn only_session_wide_exclusions_remove_vector_only_matches() {
+fn quoted_and_boolean_searches_require_a_matching_message_even_with_vectors() {
     let (_dir, conn) = db_with_messages(&[
         ("lexical", "alpha release notes"),
-        ("beta", "alpha release with beta tag"),
+        ("beta", "alpha with beta tag"),
         ("other", "delta tag notes"),
-        ("nested", "beta gamma notes"),
     ]);
-    for (id, sid, text) in [
-        (1, "beta", "beta tag notes"),
-        (2, "other", "delta tag notes"),
-        (3, "nested", "beta gamma notes"),
-    ] {
-        insert_chunk(&conn, id, sid, text);
-    }
-    for (query, expected) in [
-        ("alpha NOT beta", &["lexical", "other"][..]),
-        (
-            "(alpha NOT beta) OR zeta",
-            &["beta", "lexical", "nested", "other"],
-        ),
-        (
-            "alpha NOT (beta NOT gamma)",
-            &["lexical", "nested", "other"],
-        ),
+    insert_chunk(&conn, 1, "other", "alpha");
+    for query in [
+        "alpha NOT beta",
+        "(alpha NOT beta) OR zeta",
+        "alpha AND notes",
+        r#""release""#,
+        r#""re""#,
     ] {
         let hits = hybrid_search(&conn, query);
-        assert_eq!(sorted(ids(&hits.results)), expected, "{query}");
+        assert_eq!(sorted(ids(&hits.results)), ["lexical"], "{query}");
     }
-    mark_automated(&conn, &["lexical", "beta", "nested"]);
-    insert_user_session(&conn, "human", NOW_MS, "alpha deployment notes");
+    mark_automated(&conn, &["lexical", "beta"]);
     assert_eq!(
-        count_excluded_automated(&conn, Some("alpha NOT beta"), &at_now()).unwrap(),
+        search_with_embedder(&conn, Some("alpha NOT beta"), &at_now(), None)
+            .unwrap()
+            .excluded_automated,
         1
-    );
-}
-
-#[test]
-fn a_failed_not_filter_drops_the_vector_only_sessions_and_marks_the_vector_search_degraded() {
-    let (_dir, conn) = db_with_messages(&[
-        ("text-hit", "alpha release notes"),
-        ("vec-only", "gamma tag notes"),
-    ]);
-    conn.batch("DROP TABLE messages_data");
-    let mut ranks = [("text-hit".into(), -1.0)];
-    let vectors = [("vec-only".into(), 1, 0.0), ("text-hit".into(), 2, 1.0)];
-    let (merged, degraded) = fused_scores(
-        &conn,
-        &MessageSessions::StoredPerRow,
-        &["\"beta\"".to_owned()],
-        &mut HashMap::new(),
-        &mut ranks,
-        &vectors,
-    )
-    .unwrap();
-    assert!(degraded);
-    assert_eq!(
-        merged,
-        HashMap::from([("text-hit", (1.0 / 60.0 + 1.0 / 61.0, Some(2)))])
     );
 }
 
@@ -236,8 +199,10 @@ fn empty_queries_skip_embedding_but_a_valid_query_without_trigrams_still_uses_ve
         "   ",
         "^",
         "NEAR(alpha beta)",
+        r#""""#,
+        r#""xy""#,
     ];
-    let vector_queries = ["ui", "zz", "...", "\"\"", "\"xy\""];
+    let vector_queries = ["ui", "zz", "..."];
     for query in empty.into_iter().chain(vector_queries) {
         let embedder = MockEmbedder::new();
         let out = search_with_embedder(&conn, query, &at_now(), Some(&embedder)).unwrap();
@@ -271,7 +236,7 @@ fn an_fts5_message_is_a_query_syntax_error_only_under_a_plain_sqlite_error_code(
 }
 
 #[test]
-fn short_script_runs_use_the_original_query_and_over_budget_expansions_keep_the_long_term() {
+fn short_script_runs_and_frequent_terms_remain_required() {
     let (_dir, conn) = db_with_messages(&[
         ("phrase", "これを校正する手順をまとめた"),
         ("both", "Rustで校正と設定の手順"),
@@ -284,7 +249,7 @@ fn short_script_runs_use_the_original_query_and_over_budget_expansions_keep_the_
     ]);
     insert_user_session(&conn, "s1", 1709251200000, "型安全についての議論");
     let japanese = search(&conn, "型安", &SearchOptions::default()).unwrap();
-    assert_eq!(found(&japanese), [("s1", "**型安全**についての議論", None)]);
+    assert_eq!(found(&japanese), [("s1", "型安全についての議論", None)]);
     for prefix in ["校正", "する", "設定"] {
         let words: Vec<_> = "案版中後前用例集表記号点字形面"
             .chars()
@@ -297,14 +262,14 @@ fn short_script_runs_use_the_original_query_and_over_budget_expansions_keep_the_
         &at_now(),
         &[
             ("校正する", &["phrase"]),
-            ("Rust 校正 設定", &["both", "rust-only"]),
+            ("Rust 校正 設定", &["both"]),
             ("うーん", &["sound-mark"]),
         ],
     );
 }
 
 #[test]
-fn a_two_letter_query_that_starts_26_equally_frequent_words_searches_the_first_25_in_word_order() {
+fn a_short_query_is_not_limited_by_the_number_of_distinct_suffixes() {
     let (_dir, conn) = setup_test_db();
     for last in 'a'..='z' {
         let word = format!("ab{last}");
@@ -317,6 +282,188 @@ fn a_two_letter_query_that_starts_26_equally_frequent_words_searches_the_first_2
 
     let results = search(&conn, "ab", &opts).unwrap();
 
-    let first_25: Vec<_> = ('a'..='y').map(|last| format!("ab{last}")).collect();
-    assert_eq!(ids(&results), first_25);
+    let all: Vec<_> = ('a'..='z').map(|last| format!("ab{last}")).collect();
+    assert_eq!(ids(&results), all);
+}
+
+#[test]
+fn short_terms_match_the_source_message_even_at_the_end_and_inside_operators() {
+    let (_dir, conn) = db_with_messages(&[
+        ("alone", "認証"),
+        ("end", "再認証"),
+        ("start", "認証する"),
+        ("both", "決済と認証"),
+        ("other", "決済"),
+        ("wild", "a%_"),
+    ]);
+    conn.seed_message("other", "user", "認証");
+    check_queries(
+        &conn,
+        &at_now(),
+        &[
+            ("認証", &["alone", "both", "end", "other", "start"]),
+            (r#""認証""#, &["alone", "both", "end", "other", "start"]),
+            ("決済 AND 認証", &["both"]),
+            ("再認証 NOT 認証", &[]),
+            ("認証 NOT 決済", &["alone", "end", "other", "start"]),
+            ("(決済 OR 再認証) AND 認証", &["both", "end"]),
+            ("A%", &["wild"]),
+            ("_", &["wild"]),
+        ],
+    );
+}
+
+#[test]
+fn literal_terms_search_message_text_without_matching_the_role_column() {
+    let (_dir, conn) = db_with_messages(&[("body", "user guide"), ("unrelated", "guide")]);
+    check_queries(
+        &conn,
+        &at_now(),
+        &[
+            (r#""user""#, &["body"]),
+            ("guide NOT user", &["unrelated"]),
+            ("gu AND user", &["body"]),
+        ],
+    );
+}
+
+#[test]
+fn adding_a_required_short_term_preserves_relevance_among_matching_messages() {
+    let (_dir, conn) = db_with_messages(&[
+        (
+            "a",
+            "Rust compiler 設定 with a long unrelated discussion about another project",
+        ),
+        ("b", "Rust compiler 設定"),
+        ("c", "Rust compiler"),
+        ("d", "設定"),
+    ]);
+    conn.seed_message("c", "user", "設定");
+    conn.seed_message("a", "user", "Rust compiler");
+    for query in [
+        "Rust 設定",
+        "設定 AND Rust",
+        "Rust compiler 設定",
+        "設定 AND (Rust OR Swift)",
+    ] {
+        let out = search(&conn, query, &at_now()).unwrap();
+        assert_eq!(ids(&out), ["b", "a"], "{query}");
+        assert!(out.iter().all(|row| row.excerpt.contains("設定")));
+    }
+}
+
+#[test]
+fn grouping_required_terms_does_not_change_mixed_search_order() {
+    let (_dir, conn) = db_with_messages(&[
+        ("a", "設定 Rust compiler"),
+        ("b", "設定 Rust Rust compiler"),
+    ]);
+    let expected = search(&conn, "設定 AND Rust AND compiler", &at_now()).unwrap();
+    for query in [
+        "(設定 AND Rust) AND compiler",
+        "Rust AND (compiler AND 設定)",
+    ] {
+        assert_eq!(search(&conn, query, &at_now()).unwrap(), expected);
+    }
+}
+
+#[test]
+fn mixed_search_keeps_long_exclusion_lists_out_of_the_fts_parser() {
+    let (_dir, conn) = db_with_messages(&[("hit", "設定 Rust"), ("skip", "設定 Rust other")]);
+    let query = format!("設定 AND Rust{}", " NOT other".repeat(100));
+    assert_eq!(ids(&search(&conn, &query, &at_now()).unwrap()), ["hit"]);
+    let alternative = format!("(Rust{}) OR 不在", " NOT other".repeat(100));
+    assert_eq!(
+        ids(&search(&conn, &alternative, &at_now()).unwrap()),
+        ["hit"]
+    );
+}
+
+#[test]
+fn equivalent_mixed_filters_keep_the_positive_terms_relevance() {
+    let (_dir, conn) = db_with_messages(&[
+        (
+            "a",
+            "Rust 設定 with a lengthy unrelated account of other tasks",
+        ),
+        ("z", "Rust Rust 設定"),
+        ("excluded", "Rust 設定 java"),
+        ("partial", "Rust"),
+    ]);
+    for query in [
+        "Rust AND 設定 NOT java",
+        "Rust NOT java AND 設定",
+        "(Rust AND 設定) NOT java",
+        "(Rust AND 設定 NOT java) OR Swift",
+    ] {
+        let hits = search(&conn, query, &at_now()).unwrap();
+        assert_eq!(ids(&hits), ["z", "a"], "{query}");
+    }
+}
+
+#[test]
+fn an_unsatisfied_alternative_cannot_boost_a_result() {
+    let (_dir, conn) = db_with_messages(&[
+        ("strong", "Rust Rust config 設定"),
+        (
+            "weak",
+            "Rust config 設定 Python Python Python Python Python",
+        ),
+        ("third", "Rust config 設定 foo"),
+    ]);
+    let baseline = search(&conn, "Rust AND 設定", &at_now()).unwrap();
+    let mixed = search(&conn, "(Rust AND 設定) OR (Python AND 認証)", &at_now()).unwrap();
+    assert_eq!(ids(&mixed), ids(&baseline));
+}
+
+#[test]
+fn mixed_alternatives_without_a_common_rank_keep_recency_order() {
+    let (_dir, conn) = setup_test_db();
+    for (id, age, text) in [
+        ("new", 0, "alpha 不在"),
+        ("middle", 10, "結論"),
+        ("old", 20, "alpha alpha 不在"),
+    ] {
+        insert_user_session(&conn, id, NOW_MS - age * MS_PER_DAY, text);
+    }
+    for query in ["(alpha AND 不在) OR 結論", "結論 OR (alpha AND 不在)"] {
+        let results = search(&conn, query, &at_now()).unwrap();
+        assert_eq!(ids(&results), ["new", "middle", "old"], "{query}");
+    }
+}
+
+#[test]
+fn independent_alternatives_keep_the_relevance_of_required_fts_groups() {
+    let (_dir, conn) = db_with_messages(&[
+        ("a", "結論 Python foo bar baz qux"),
+        ("m", "結論 Python Python foo"),
+        ("z", "結論 Python Python Python Python Python"),
+    ]);
+    let expected = search(&conn, "結論 AND Python", &at_now()).unwrap();
+    assert_eq!(ids(&expected), ["z", "m", "a"]);
+    for query in [
+        "((alpha AND 不在) OR 結論) AND ((beta AND absent) OR Python)",
+        "((beta AND absent) OR Python) AND ((alpha AND 不在) OR 結論)",
+    ] {
+        assert_eq!(
+            ids(&search(&conn, query, &at_now()).unwrap()),
+            ids(&expected),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn reply_batches_reserve_a_parameter_for_the_question() {
+    let (_dir, conn) = db_with_messages(&[("s", "Orion")]);
+    conn.seed_message("s", "assistant", "approved 42");
+    conn.set_limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 16)
+        .unwrap();
+    let opts = SearchOptions {
+        question: Some("Orion".into()),
+        ..at_now()
+    };
+    let query = format!("{}(approved AND 42)", "(missing AND 仮) OR ".repeat(7));
+    let mixed = format!("仮 OR {query}");
+    check_queries(&conn, &opts, &[(&query, &["s"]), (&mixed, &["s"])]);
 }

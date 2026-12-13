@@ -1,7 +1,4 @@
 use super::*;
-use crate::{error::error_envelope, fts_query::VocabLookupError};
-use std::process::ExitCode;
-
 #[test]
 fn combined_filters_apply_to_keyword_vector_and_file_results() {
     let (_dir, conn) = setup_test_db();
@@ -40,10 +37,7 @@ fn combined_filters_apply_to_keyword_vector_and_file_results() {
             assert!(!outcome.vec_degraded && !outcome.results_incomplete);
             assert_eq!(sorted(ids(&outcome.results)), expected, "query={query:?}");
             if model.is_none() {
-                assert_eq!(
-                    count_excluded_automated(&conn, query, opts).unwrap(),
-                    excluded
-                );
+                assert_eq!(outcome.excluded_automated, excluded);
             }
         }
     };
@@ -93,7 +87,9 @@ fn combined_filters_apply_to_keyword_vector_and_file_results() {
             ..at_now()
         };
         assert_eq!(
-            count_excluded_automated(&conn, query, &opts).unwrap(),
+            search_with_embedder(&conn, query, &opts, None)
+                .unwrap()
+                .excluded_automated,
             count,
             "{query:?}, {file:?}"
         );
@@ -137,22 +133,6 @@ fn project_prefix_and_file_path_match_literally_within_the_text_hits() {
             "project={project:?} file={file:?}"
         );
     }
-}
-
-#[test]
-fn excluded_automated_count_reports_a_broken_vocab_table_as_an_error() {
-    let (_dir, conn) = setup_test_db();
-    conn.batch("DROP TABLE messages_vocab; CREATE TABLE messages_vocab (term TEXT);");
-
-    let err = count_excluded_automated(&conn, Some("ab"), &SearchOptions::default()).unwrap_err();
-
-    assert!(err.is::<VocabLookupError>());
-    let expected = "fts vocab lookup failed: no such column: cnt in SELECT term FROM messages_vocab WHERE term >= ?1 AND term < ?2 ORDER BY cnt DESC, term LIMIT 25 at offset 72";
-    assert_eq!(format!("{err:#}"), expected);
-    let envelope = error_envelope(&err);
-    assert_eq!(envelope.exit_code(), ExitCode::from(74));
-    let json: serde_json::Value = serde_json::from_str(&envelope.json()).unwrap();
-    assert_eq!(json["error"]["message"], expected);
 }
 
 #[test]
@@ -268,7 +248,9 @@ fn duplicate_metadata_counts_each_keyword_row_but_displays_the_owner_once() {
     );
     let q = "authentication";
     assert_eq!(
-        count_excluded_automated(&conn, Some(q), &at_now()).unwrap(),
+        search_with_embedder(&conn, Some(q), &at_now(), None)
+            .unwrap()
+            .excluded_automated,
         1
     );
     let keyword = search_with_embedder(&conn, q, &at_now(), None).unwrap();

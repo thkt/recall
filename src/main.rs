@@ -19,6 +19,7 @@ mod search;
 mod static_embedding;
 #[cfg(test)]
 mod test_support;
+mod turn;
 
 use std::env;
 use std::ffi::OsString;
@@ -79,11 +80,20 @@ enum Command {
     Show {
         /// Session ID (prefix match supported)
         session_id: String,
-        /// Anchor on a qa_chunk id and show only its message range plus neighbors
-        #[arg(long)]
+        #[arg(
+            long,
+            requires = "verify",
+            help = "Show the exchange identified by --chunk and --verify"
+        )]
         chunk: Option<i64>,
+        #[arg(
+            long,
+            requires = "chunk",
+            help = "Verify the original turn from a search result and read it in full"
+        )]
+        verify: Option<String>,
         /// Per-side neighbor count around the anchored chunk (requires --chunk)
-        #[arg(long, default_value_t = commands::show::DEFAULT_WINDOW)]
+        #[arg(long, requires = "chunk", default_value_t = commands::show::DEFAULT_WINDOW)]
         window: i64,
     },
     /// Classify existing sessions from source provenance and their first user turn
@@ -103,8 +113,8 @@ enum Command {
     /// point at index/rebuild/model download, --model-manifest, or a separate
     /// --db-path.
     Doctor {
-        /// Delete dangling `vec_chunks` rows whose rowid no longer matches the id
-        /// of a `qa_chunks` row (the orphan_embeddings fault), and download and
+        /// Delete `vec_chunks` rows whose rowid does not match the id
+        /// of a `qa_chunks` row marked as embedded, and download and
         /// verify the selected model (~558 MB for the default) when it is missing
         /// or fails its check, then re-run the checks so the verdict reflects the
         /// repaired state. A model identity mismatch skips both repairs. An unreadable
@@ -191,8 +201,15 @@ fn dispatch(
         Some(Command::Show {
             session_id,
             chunk,
+            verify,
             window,
-        }) => commands::show::run_show(&session_id, cli.verbose, chunk, window, &db_path()?),
+        }) => commands::show::run_show(
+            &session_id,
+            cli.verbose,
+            chunk.zip(verify.as_deref()),
+            window,
+            &db_path()?,
+        ),
         Some(Command::Classify { all, dry_run }) => {
             commands::classify::run_classify(all, dry_run, &db_path()?)
         }

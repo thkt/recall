@@ -1,8 +1,38 @@
+use crate::turn::{self, Anchor};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Params, Statement, params};
+use std::collections::HashMap;
+use std::mem;
 use tracing::warn;
 
-use super::{SearchResult, SessionData, TextHits};
+use super::{KeywordQuery, SearchResult, SessionData, TextHits};
+
+const PREVIEW_BYTES: usize = 512;
+const HALF: usize = (PREVIEW_BYTES - 3) / 2;
+const MAX_EXCERPT_BYTES: usize = 4096;
+
+fn preview(text: String, focus: Option<(usize, usize)>) -> String {
+    if text.len() <= PREVIEW_BYTES {
+        return text;
+    }
+    if let Some((at, len)) = focus
+        && at + len > HALF
+        && at < text.len() - HALF
+    {
+        let width = len.clamp(PREVIEW_BYTES - 6, MAX_EXCERPT_BYTES - 6);
+        let start = text.ceil_char_boundary(
+            at.saturating_sub(width.saturating_sub(len) / 2)
+                .min(text.len() - width),
+        );
+        let end = text.floor_char_boundary((start + width).min(text.len()));
+        let prefix = if start > 0 { "..." } else { "" };
+        let suffix = if end < text.len() { "..." } else { "" };
+        return format!("{prefix}{}{suffix}", &text[start..end]);
+    }
+    let head = &text[..text.floor_char_boundary(HALF)];
+    let tail = &text[text.ceil_char_boundary(text.len() - HALF)..];
+    format!("{head}...{tail}")
+}
 
 fn lookup(
     stmt: &mut Statement<'_>,
@@ -17,42 +47,137 @@ fn lookup(
         })
 }
 
-pub(super) fn fetch_chunks(
+pub(super) fn search_results(
     conn: &Connection,
-    fts_query: Option<&str>,
+    queries: &[KeywordQuery],
     hits: &TextHits,
     sessions: impl ExactSizeIterator<Item = (SessionData, Option<i64>)>,
 ) -> Result<Vec<SearchResult>> {
     if sessions.len() == 0 {
         return Ok(Vec::new());
     }
+    let single = sessions.len() == 1;
     let mut ranged = conn.prepare(
         "SELECT MAX(c.content), c.id FROM qa_chunks c \
         WHERE c.session_id = ?1 AND ?2 BETWEEN c.src_rowid_lo AND c.src_rowid_hi \
         HAVING COUNT(*) = 1",
     )?;
     let mut snippet = conn.prepare(
-        "SELECT snippet(messages, 2, '**', '**', '...', 20), NULL \
-               FROM messages WHERE messages MATCH ?1 AND rowid = ?2",
+        "SELECT snippet(messages, 2, ?3, ?3, ?4, ?5), NULL \
+               FROM messages WHERE text MATCH ?1 AND rowid = ?2",
     )?;
+    let mut message = conn.prepare("SELECT text, NULL FROM messages WHERE rowid = ?1")?;
     let mut vector = conn.prepare("SELECT content, ?1 FROM qa_chunks WHERE id = ?1")?;
-    Ok(sessions
-        .map(|(session, nearest)| {
+    let mut endings = HashMap::<String, Vec<usize>>::new();
+    let mut results: Vec<_> = sessions
+        .enumerate()
+        .map(|(index, (session, nearest))| {
             let session_id = &session.session_id;
-            let text = hits.sessions.get(session_id).and_then(|hit| {
-                let best = params![session_id, hit.best_row];
-                lookup(&mut ranged, best, session_id).or_else(|| {
-                    lookup(&mut snippet, params![fts_query?, hit.first_row], session_id)
-                })
+            let hit = hits.sessions.get(session_id);
+            let text = hit.and_then(|matched| {
+                let query = &queries[matched.branch];
+                let (text, chunk) = match lookup(&mut ranged, (session_id, matched.row), session_id)
+                {
+                    Some(range) if single && range.0.len() <= MAX_EXCERPT_BYTES => {
+                        return Some(range);
+                    }
+                    Some(range) => range,
+                    None => {
+                        if let KeywordQuery::Fts(expr) = query {
+                            return lookup(
+                                &mut snippet,
+                                params![expr, matched.row, "**", "...", 20],
+                                session_id,
+                            );
+                        }
+                        lookup(&mut message, [matched.row], session_id)?
+                    }
+                };
+                if text.len() <= PREVIEW_BYTES {
+                    return Some((text, chunk));
+                }
+                let mut compact = |text: String, at: usize, len: usize| {
+                    if chunk.is_some() && at + len <= HALF && text.len() <= MAX_EXCERPT_BYTES {
+                        let tail = &text[text.ceil_char_boundary(text.len() - HALF)..];
+                        endings.entry(tail.to_owned()).or_default().push(index);
+                        return text;
+                    }
+                    preview(text, Some((at, len)))
+                };
+                if let KeywordQuery::Filter { terms, .. } = query {
+                    let message_body =
+                        chunk.and_then(|_| lookup(&mut message, [matched.row], session_id));
+                    let (body, offset) = message_body
+                        .as_ref()
+                        .and_then(|(body, _)| text.find(body).map(|at| (body, at)))
+                        .unwrap_or((&text, 0));
+                    let folded = body.to_ascii_lowercase();
+                    if let Some((at, term)) = terms
+                        .iter()
+                        .filter_map(|term| folded.find(term).map(|at| (at, term)))
+                        .max_by_key(|&(at, term)| (folded.rfind(term) == Some(at), term.len()))
+                    {
+                        return Some((compact(text, offset + at, term.len()), chunk));
+                    }
+                }
+                let expr = query.snippet_query();
+                let args = params![expr.as_ref(), matched.row, "", "", 64];
+                let (passage, _) = lookup(&mut snippet, args, session_id)?;
+                let excerpt = match text.find(&passage) {
+                    Some(at) => compact(text, at, passage.len()),
+                    None => passage,
+                };
+                Some((excerpt, chunk))
             });
             let (excerpt, chunk_id) = text
-                .or_else(|| lookup(&mut vector, [nearest?], session_id))
+                .or_else(|| {
+                    lookup(&mut vector, [nearest?], session_id)
+                        .map(|(s, id)| (preview(s, None), id))
+                })
                 .unwrap_or_default();
-            SearchResult {
+            let anchor = chunk_id
+                .map(Anchor::Chunk)
+                .or_else(|| hit.map(|h| Anchor::Message(h.row)));
+            let turn = match anchor {
+                Some(anchor) => turn::reference(conn, session_id, anchor)?,
+                None => None,
+            };
+            Ok(SearchResult {
                 session,
                 excerpt,
                 chunk_id,
-            }
+                turn,
+            })
         })
-        .collect())
+        .collect::<Result<_>>()?;
+    for group in endings.values() {
+        preview_replies(&mut results, group);
+    }
+    Ok(results)
+}
+
+fn preview_replies(results: &mut [SearchResult], group: &[usize]) {
+    let first = &results[group[0]].excerpt;
+    let common = group[1..]
+        .iter()
+        .map(|&i| {
+            first
+                .bytes()
+                .rev()
+                .zip(results[i].excerpt.bytes().rev())
+                .take_while(|(a, b)| a == b)
+                .count()
+        })
+        .min()
+        .unwrap_or(0);
+    for &i in group {
+        let text = &mut results[i].excerpt;
+        let difference = text.len() - common;
+        if common > HALF && difference > HALF {
+            let start = text.floor_char_boundary(difference + HALF / 4);
+            let end = text.ceil_char_boundary(text.len() - HALF / 4);
+            text.replace_range(start..end, "...");
+        }
+        *text = preview(mem::take(text), None);
+    }
 }

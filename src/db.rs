@@ -48,6 +48,7 @@ pub(crate) fn read_rows<T, C: FromIterator<T>>(
     conn.prepare(sql)?.query_map(params, decode)?.collect()
 }
 
+#[cfg(test)]
 pub(crate) fn read_tuples<T>(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<T>>
 where
     for<'a> T: TryFrom<&'a Row<'a>, Error = rusqlite::Error>,
@@ -108,8 +109,12 @@ macro_rules! chunk_pending {
 }
 pub(crate) use chunk_pending;
 
-const MESSAGES_VOCAB_SQL: &str =
-    "CREATE VIRTUAL TABLE IF NOT EXISTS messages_vocab USING fts5vocab(messages, row);";
+macro_rules! embedded_chunks {
+    () => {
+        "SELECT id FROM qa_chunks WHERE embedded = 1"
+    };
+}
+pub(crate) use embedded_chunks;
 
 fn create_schema(conn: &mut Connection) -> Result<()> {
     conn.execute_batch(&format!(
@@ -165,8 +170,6 @@ fn create_schema(conn: &mut Connection) -> Result<()> {
     create_generation_tracking(conn)?;
 
     conn.execute_batch(&vec_chunks_table_sql())?;
-
-    conn.execute_batch(MESSAGES_VOCAB_SQL)?;
 
     migrate_message_ranges(conn)?;
     conn.execute_batch(concat!(
@@ -244,32 +247,30 @@ pub(crate) const DELETE_CHUNK_VECTOR: &str = "DELETE FROM vec_chunks WHERE rowid
 
 pub(crate) enum ChunkRemoval<'a> {
     Session(&'a str),
-    Unmatched { ids: &'a str, has_vectors: bool },
+    Unmatched(&'a str),
 }
 
 impl ChunkRemoval<'_> {
     pub(crate) fn execute(self, tx: &rusqlite::Transaction) -> Result<usize> {
-        let (predicate, key, has_vectors) = match self {
-            Self::Session(session) => ("session_id = ?1", session, true),
-            Self::Unmatched { ids, has_vectors } => {
-                ("id IN (SELECT value FROM json_each(?1))", ids, has_vectors)
-            }
+        let (sql, key) = match self {
+            Self::Session(session) => (
+                "DELETE FROM qa_chunks WHERE session_id = ?1 RETURNING id",
+                session,
+            ),
+            Self::Unmatched(ids) => (
+                "DELETE FROM qa_chunks WHERE id IN (SELECT value FROM json_each(?1)) RETURNING id",
+                ids,
+            ),
         };
-        if has_vectors {
-            let ids: Vec<i64> = read_rows(
-                tx,
-                &format!("SELECT id FROM qa_chunks WHERE {predicate}"),
-                [key],
-                |row| row.get(0),
-            )?;
-            execute_rows(
-                &mut *tx.prepare_cached(DELETE_CHUNK_VECTOR)?,
-                ids.into_iter().map(|id| [id]),
-            )?;
+        let mut chunks = tx.prepare_cached(sql)?;
+        let mut vectors = tx.prepare_cached(DELETE_CHUNK_VECTOR)?;
+        let mut removed = 0;
+        let mut rows = chunks.query([key])?;
+        while let Some(row) = rows.next()? {
+            vectors.execute([row.get::<_, i64>(0)?])?;
+            removed += 1;
         }
-        Ok(tx
-            .prepare_cached(&format!("DELETE FROM qa_chunks WHERE {predicate}"))?
-            .execute([key])?)
+        Ok(removed)
     }
 }
 
@@ -282,7 +283,11 @@ pub(crate) fn open_existing_db(path: &Path) -> Result<Connection> {
     open_connection(path, OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE)
 }
 
-pub(crate) const ORPHAN_EMBEDDINGS: &str = "FROM vec_chunks WHERE NOT EXISTS (SELECT 1 FROM qa_chunks WHERE qa_chunks.id = vec_chunks.rowid)";
+pub(crate) const ORPHAN_EMBEDDINGS: &str = concat!(
+    "FROM vec_chunks WHERE NOT EXISTS (",
+    embedded_chunks!(),
+    " AND id = vec_chunks.rowid)"
+);
 
 pub(crate) fn fix_orphan_embeddings(conn: &Connection) -> Result<usize> {
     Ok(conn.execute(&format!("DELETE {ORPHAN_EMBEDDINGS}"), [])?)

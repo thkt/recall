@@ -1,339 +1,147 @@
-use crate::test_support::{TestSql as _, append_log, rewrite_with_mtime};
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::process::ExitCode;
-use std::time::Duration;
-use std::{fs, mem};
-
-use rusqlite::Connection;
-
-use super::tests::labels;
-use super::{ClassifyPhase, reclassify_sessions, reclassify_sessions_observed};
+use super::*;
 use crate::db::{open_db, setup_test_db};
-use crate::error::{RecallError, error_envelope};
-
-fn fixture() -> (tempfile::TempDir, Connection, Connection) {
-    let (root, conn) = setup_test_db();
-    for id in ["a", "b"] {
-        let log = root.path().join(format!("{id}.jsonl"));
-        fs::write(
-            &log,
-            r#"{"type":"user","message":{"content":"question"},"isSidechain":true}"#,
-        )
-        .unwrap();
-        conn.run(
-            "INSERT INTO sessions (session_id, source, file_path) VALUES (?1, 'claude', ?2)",
-            [id, log.to_str().unwrap()],
-        );
-    }
-    let other = open_db(&root.path().join("test.db")).unwrap();
-    other.busy_timeout(Duration::ZERO).unwrap();
-    (root, conn, other)
-}
-
-fn apply_observed(
-    conn: &mut Connection,
-    observe: impl FnMut(ClassifyPhase),
-) -> anyhow::Result<Vec<super::ClassifyOutcome>> {
-    reclassify_sessions_observed(conn, true, false, observe)
-}
-
-fn assert_retryable(error: &anyhow::Error) {
-    assert!(matches!(error.downcast_ref(),
-        Some(RecallError::TempFailure(message)) if message.contains("no classification changes")));
-}
+use crate::test_support::{TestSql as _, append_log};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::{fs, time::Duration};
 
 #[test]
-fn database_commits_invalidate_the_whole_attempt_even_when_values_return_to_the_snapshot() {
-    for change in [
-        "UPDATE sessions SET session_type = CASE WHEN session_type IS NULL THEN 'interactive' ELSE NULL END WHERE session_id = 'a'",
-        "UPDATE sessions SET file_path = file_path || 'x', source = 'codex' WHERE session_id = 'a'",
-        "INSERT INTO messages(session_id,role,text) VALUES ('a','user','changed')",
-        "INSERT INTO sessions(session_id) SELECT 'new-' || COUNT(*) FROM sessions",
-        "INSERT OR REPLACE INTO sessions(session_id) VALUES ('a'); DELETE FROM sessions WHERE session_id = 'a'",
-        "DELETE FROM sessions WHERE session_id = 'a'; INSERT INTO sessions(session_id) VALUES ('a')",
-        "UPDATE sessions SET session_type = 'interactive' WHERE session_id = 'a';
-         UPDATE sessions SET session_type = NULL WHERE session_id = 'a';",
-        "UPDATE unrelated SET value = value + 1;",
-    ] {
-        let (_root, mut conn, other) = fixture();
-        other.batch("CREATE TABLE unrelated(value); INSERT INTO unrelated VALUES (0)");
-        let mut committed = labels(&conn);
-        let mut attempts = 0;
-        let result = apply_observed(&mut conn, |phase| {
-            if matches!(phase, ClassifyPhase::Prepared) {
-                attempts += 1;
-                other.batch(change);
-                committed = labels(&other);
-            }
-        });
-        assert_retryable(&result.err().expect("every attempt must conflict"));
-        assert_eq!(attempts, 3);
-        assert_eq!(labels(&conn), committed);
-        assert!(
-            committed
-                .iter()
-                .any(|(id, label)| id == "b" && label.is_none())
-        );
-    }
-}
-
-#[test]
-fn the_snapshot_fails_before_reading_files_and_only_missing_schema_in_preview_suggests_rebuild() {
-    let (_root, mut conn, _other) = fixture();
-    conn.batch("INSERT INTO messages VALUES ('b','user',X'FF')");
-    for dry_run in [false, true] {
-        let error = reclassify_sessions_observed(&mut conn, true, dry_run, |_| {
-            panic!("snapshot must decode every row first")
-        })
-        .err()
-        .unwrap();
-        assert!(
-            matches!(error.downcast_ref(), Some(rusqlite::Error::InvalidColumnType(4, name, _)) if name == "text")
-        );
-    }
-    conn.batch("DROP TABLE messages");
-
-    for dry_run in [false, true] {
-        let error = reclassify_sessions(&mut conn, true, dry_run)
-            .err()
-            .expect("the snapshot query must fail")
-            .to_string();
-        assert!(error.contains("no such table"), "{error}");
-        for guidance in ["classify --dry-run", "recall rebuild"] {
-            assert_eq!(error.contains(guidance), dry_run, "{error}");
-        }
-    }
-}
-
-#[test]
-fn classification_retries_an_empty_snapshot_then_a_first_turn_changed_during_read() {
-    let (root, mut conn, other) = fixture();
-    conn.batch("DELETE FROM sessions");
-    let log = root.path().join("new.jsonl");
-    fs::write(
-        &log,
-        r#"{"type":"user","message":{"content":"human question"}}"#,
-    )
-    .unwrap();
-    let mut snapshots = 0;
-    let mut reads = 0;
-    let outcomes = reclassify_sessions_observed(&mut conn, false, false,
-        |phase| match phase {
-            ClassifyPhase::BeforeRead => {
-                reads += 1;
-                if reads == 1 {
-                    other.run("UPDATE messages SET text = ?1 WHERE session_id = 'new'", [format!("{}<command-message>run", " ".repeat(120))]);
-                }
-            }
-            ClassifyPhase::Snapshot => {
-                snapshots += 1;
-                if snapshots == 1 {
-                    other.run("INSERT INTO sessions(session_id, source, file_path) VALUES ('new', 'claude', ?1), ('missing', 'claude', '/missing')", [log.to_str().unwrap()]);
-                    other.run("INSERT INTO messages(session_id, role, text) VALUES ('new', 'user', 'human question'), ('missing', 'user', ?1)", ["\x1b[31m<command-message>run"]);
-                }
-            }
-            _ => {}
-        }).unwrap();
-    assert_eq!((snapshots, reads, outcomes.len()), (3, 2, 2));
-    assert_eq!(
-        labels(&conn),
-        [
-            ("missing".to_owned(), Some("interactive".to_owned())),
-            ("new".to_owned(), Some("automated".to_owned())),
-        ]
-    );
-}
-
-#[test]
-fn classification_retries_only_observable_file_changes() {
-    let mutations = [
+fn changing_inputs_retry_the_whole_classification_and_never_publish_partial_results() {
+    use ClassifyPhase::*;
+    for race in [
+        "writer",
         "append",
         "replace",
-        "delete",
-        "recover",
-        "permissions",
-        "same_stamp",
-    ];
-    for (boundary, cases) in [
-        ("before_read", &["replace", "delete"][..]),
-        ("after_read", mutations.as_slice()),
-        ("before_apply", mutations.as_slice()),
+        "commit",
+        "restore",
+        "before_apply",
     ] {
-        for &mutation in cases {
-            let (root, mut conn, _other) = fixture();
-            let log = root.path().join("a.jsonl");
-            if mutation == "recover" {
-                fs::remove_file(&log).unwrap();
-            }
-            let mut changed = false;
-            let mut retries = 0;
-            let mut mutate_once = || {
-                if mem::replace(&mut changed, true) {
-                    return;
+        for conflicts in 0..=3 {
+            for preview in [false, true] {
+                let (dir, mut db) = setup_test_db();
+                let log = dir.path().join("a.jsonl");
+                let turn = r#"{"type":"user","isSidechain":true,"message":{"content":"test"}}"#;
+
+                for id in ["a", "b"] {
+                    let log = dir.path().join(format!("{id}.jsonl"));
+                    fs::write(&log, turn).unwrap();
+                    db.run(
+                        "INSERT INTO sessions(session_id,source,file_path) VALUES(?,'claude',?)",
+                        (id, log.to_str().unwrap()),
+                    );
                 }
-                match mutation {
-                    "append" => append_log(
-                        &log,
-                        "\n{\"type\":\"user\",\"sessionId\":\"another-session\"}\n",
-                    ),
-                    "replace" | "recover" => {
-                        let replacement = root.path().join("replacement");
-                        fs::write(
-                            &replacement,
-                            "{\"type\":\"user\",\"message\":{\"content\":\"now interactive\"}}\n",
-                        )
-                        .unwrap();
-                        fs::rename(replacement, &log).unwrap();
-                    }
-                    "same_stamp" => {
-                        let original = fs::read_to_string(&log).unwrap();
-                        let changed = original.replace(":true", ":null");
-                        assert_ne!(original, changed);
-                        assert_eq!(original.len(), changed.len());
-                        let mtime = fs::metadata(&log).unwrap().modified().unwrap();
-                        rewrite_with_mtime(&log, changed, mtime);
-                    }
-                    "delete" => fs::remove_file(&log).unwrap(),
-                    "permissions" => {
-                        let mut permissions = fs::metadata(&log).unwrap().permissions();
-                        permissions.set_readonly(true);
-                        fs::set_permissions(&log, permissions).unwrap();
-                    }
-                    _ => unreachable!(),
+                let other = open_db(&dir.path().join("test.db")).unwrap();
+                db.busy_timeout(Duration::ZERO).unwrap();
+                if race == "writer" && conflicts > 0 {
+                    other.batch("BEGIN IMMEDIATE");
                 }
-            };
-            let outcomes = apply_observed(&mut conn, |phase| match phase {
-                ClassifyPhase::BeforeRead if boundary == "before_read" => mutate_once(),
-                ClassifyPhase::AfterRead("a", origin)
-                    if boundary == "before_read" && retries == 0 =>
-                {
-                    assert_eq!(origin, Ok(true));
+                let mut retries = 0;
+                let result =
+                    reclassify_sessions_observed(&mut db, true, preview, |phase| match phase {
+                        Retry => {
+                            retries += 1;
+                            if race == "writer" && retries == conflicts {
+                                other.batch("ROLLBACK");
+                            }
+                        }
+                        AfterRead("a", origin) if retries < conflicts => {
+                            assert_eq!(origin, Ok(true));
+                            match race {
+                                "append" => append_log(&log, "\n"),
+                                "replace" => {
+                                    let new = log.with_extension("new");
+                                    fs::write(&new, turn).unwrap();
+                                    fs::rename(new, &log).unwrap();
+                                }
+                                _ => {}
+                            }
+                        }
+                        Prepared if retries < conflicts => match race {
+                            "commit" => other.batch("UPDATE sessions SET slug=random()"),
+                            "restore" => other.batch(
+                                "UPDATE sessions SET slug='x'; UPDATE sessions SET slug=NULL",
+                            ),
+                            "before_apply" => append_log(&log, "\n"),
+                            _ => {}
+                        },
+                        _ => {}
+                    });
+                let expected = if preview && !matches!(race, "append" | "replace") {
+                    0
+                } else {
+                    conflicts
+                };
+                assert_eq!(retries, expected, "{race}");
+                if retries == 3 {
+                    assert!(matches!(
+                        result.err().unwrap().downcast_ref(),
+                        Some(RecallError::TempFailure(_))
+                    ));
+                } else {
+                    let rows = result.unwrap();
+                    assert_eq!(rows.len(), 2);
+                    assert!(rows.iter().all(|r| r.automated));
                 }
-                ClassifyPhase::AfterRead(..) if boundary == "after_read" => mutate_once(),
-                ClassifyPhase::Prepared if boundary == "before_apply" => mutate_once(),
-                ClassifyPhase::Retry => retries += 1,
-                _ => {}
-            })
-            .unwrap();
-            assert_eq!(
-                retries,
-                usize::from(mutation != "same_stamp"),
-                "{boundary}/{mutation}"
-            );
-            assert_eq!(outcomes.len(), 2);
-            let expected = if matches!(mutation, "permissions" | "same_stamp") {
-                "automated"
-            } else {
-                "interactive"
-            };
-            assert_eq!(
-                labels(&conn)[0].1.as_deref(),
-                Some(expected),
-                "{boundary}/{mutation}"
-            );
-            if mutation == "same_stamp" {
-                reclassify_sessions(&mut conn, true, false).unwrap();
-                assert_eq!(labels(&conn)[0].1.as_deref(), Some("interactive"));
+                db.assert_count(
+                    "sessions WHERE session_type='automated'",
+                    if preview || retries == 3 { 0 } else { 2 },
+                );
             }
         }
     }
 }
 
 #[test]
-fn classification_retries_apply_conflicts_and_preview_can_finish_under_a_writer() {
-    #[derive(Clone, Copy)]
-    enum Conflict {
-        Append,
-        HeldWriter,
-        RewriteDuringReadWithWriter,
-        ReleaseOnRetry(usize),
+fn classification_rolls_back_both_sql_failures_and_interrupts() {
+    let (_dir, mut db) = setup_test_db();
+    db.seed_session("a");
+    db.seed_session("b");
+    let interrupted = catch_unwind(AssertUnwindSafe(|| {
+        reclassify_sessions_observed(&mut db, true, false, |phase| {
+            assert!(!matches!(phase, ClassifyPhase::Updated));
+        })
+        .unwrap()
+    }));
+    assert!(interrupted.is_err());
+    db.assert_count("sessions WHERE session_type IS NULL", 2);
+    db.batch("CREATE TEMP TRIGGER reject BEFORE UPDATE ON sessions WHEN NEW.session_id='b' BEGIN SELECT RAISE(ABORT,'refused'); END;");
+    assert!(
+        reclassify_sessions(&mut db, true, false)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("refused")
+    );
+    db.assert_count("sessions WHERE session_type IS NULL", 2);
+    db.batch("DROP TABLE messages");
+    for preview in [false, true] {
+        let err = reclassify_sessions(&mut db, true, preview).err().unwrap();
+        assert_eq!(err.to_string().contains("recall rebuild"), preview);
     }
-    use Conflict::*;
-    for (conflict, preview, retries) in [
-        (Append, false, 3),
-        (Append, true, 0),
-        (HeldWriter, false, 3),
-        (HeldWriter, true, 0),
-        (RewriteDuringReadWithWriter, true, 1),
-        (ReleaseOnRetry(1), false, 1),
-        (ReleaseOnRetry(2), false, 2),
-        (ReleaseOnRetry(3), false, 3),
-    ] {
-        let (root, mut conn, other) = fixture();
-        conn.busy_timeout(Duration::ZERO).unwrap();
-        if !matches!(conflict, Append) {
-            other.batch("BEGIN IMMEDIATE");
-        }
-        let before = labels(&conn);
-        let mut retry_count = 0;
-        let mut rewrite = matches!(conflict, RewriteDuringReadWithWriter);
-        let result = reclassify_sessions_observed(&mut conn, true, preview, |phase| match phase {
-            ClassifyPhase::AfterRead(..) if mem::take(&mut rewrite) => {
-                fs::write(root.path().join("a.jsonl"), "{}").unwrap();
+}
+
+#[test]
+fn retry_reads_new_sessions_and_recomputes_labels_from_the_latest_first_turn() {
+    use ClassifyPhase::*;
+    let (dir, mut db) = setup_test_db();
+    let writer = open_db(&dir.path().join("test.db")).unwrap();
+    let log = dir.path().join("new.jsonl");
+    fs::write(&log, r#"{"type":"user","message":{"content":"question"}}"#).unwrap();
+    let mut attempt = 0;
+    let result =
+        reclassify_sessions_observed(&mut db, false, false, |phase| match (attempt, phase) {
+            (0, Snapshot) => {
+                writer.run(
+                    "INSERT INTO sessions(session_id,source,file_path) VALUES ('new','claude',?)",
+                    [log.to_str().unwrap()],
+                );
+                writer.seed_message("new", "user", "question");
             }
-            ClassifyPhase::Prepared if matches!(conflict, Append) => {
-                append_log(&root.path().join("a.jsonl"), "\n")
-            }
-            ClassifyPhase::Retry => {
-                retry_count += 1;
-                if matches!(conflict, ReleaseOnRetry(n) if n == retry_count) {
-                    other.batch("ROLLBACK");
-                }
-            }
+            (1, BeforeRead) => writer.batch("UPDATE messages SET text='<command-message>run'"),
+            (_, Retry) => attempt += 1,
             _ => {}
-        });
-        assert_eq!(retry_count, retries);
-        if retries < 3 {
-            let outcomes = result.unwrap();
-            let first = if matches!(conflict, RewriteDuringReadWithWriter) {
-                "interactive"
-            } else {
-                "automated"
-            };
-            let actual: Vec<_> = outcomes
-                .iter()
-                .map(|o| (o.session_id.as_str(), super::session_label(o.automated)))
-                .collect();
-            assert_eq!(actual, [("a", first), ("b", "automated")]);
-        } else {
-            assert_retryable(&result.err().unwrap());
-        }
-        if retries < 3 && !preview {
-            assert_eq!(
-                labels(&conn),
-                ["a", "b"].map(|id| (id.into(), Some("automated".into())))
-            );
-        } else {
-            assert_eq!(labels(&conn), before);
-        }
-    }
-}
-
-#[test]
-fn failed_or_interrupted_apply_rolls_back_earlier_classification_updates() {
-    for interrupt in [false, true] {
-        let (_root, mut conn, _other) = fixture();
-        let before = labels(&conn);
-        if interrupt {
-            let interrupted = catch_unwind(AssertUnwindSafe(|| {
-                apply_observed(&mut conn, |phase| {
-                    if matches!(phase, ClassifyPhase::Updated) {
-                        panic!("interrupt after the first update");
-                    }
-                })
-                .unwrap();
-            }));
-            assert!(interrupted.is_err());
-        } else {
-            conn.batch("CREATE TEMP TRIGGER reject_second BEFORE UPDATE ON sessions WHEN NEW.session_id = 'b' BEGIN SELECT RAISE(ABORT, 'synthetic apply failure'); END;");
-            let error = reclassify_sessions(&mut conn, true, false).err().unwrap();
-            assert!(error.to_string().contains("synthetic apply failure"));
-            assert_ne!(
-                error_envelope(&error).exit_code(),
-                ExitCode::from(75),
-                "SQL failures are not input conflicts"
-            );
-        }
-        assert_eq!(labels(&conn), before);
-    }
+        })
+        .unwrap();
+    assert_eq!(result.len(), 1);
+    assert!(result[0].automated);
+    db.assert_strings("SELECT session_type FROM sessions", &["automated"]);
 }

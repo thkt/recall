@@ -288,12 +288,7 @@ fn check_index(conn: &Connection, fingerprint: &str) -> Result<(), IndexIdentity
     if vectors.is_some_and(|sql| !sql.contains(&format!("[{EMBEDDING_DIMS}]"))) {
         return Err(IndexIdentityError::Mismatch);
     }
-    let has_identity: bool = read_scalar(
-        conn,
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='embedding_identity' AND type='table')",
-        [],
-    )?;
-    if has_identity {
+    if table_def(conn, "embedding_identity")?.is_some() {
         let saved: Option<String> = read_scalar(
             conn,
             "SELECT fingerprint FROM embedding_identity WHERE singleton=1",

@@ -7,13 +7,17 @@ const DUPLICATE: &str = "duplicate\nsame answer";
 const TAIL: &str = "tail question\ntail answer";
 const ORIGINAL: [&str; 3] = [DUPLICATE, DUPLICATE, TAIL];
 
-fn expected_ranges(turns: &[&str], mut row: usize) -> Vec<String> {
+fn expected_ranges(turns: &[&str], mut rows: impl Iterator<Item = usize>) -> Vec<String> {
     turns
         .iter()
         .map(|turn| {
-            let first = row;
-            row += turn.split('\n').count();
-            serde_json::json!([turn, first, row - 1]).to_string()
+            let first = rows.next().unwrap();
+            let last = rows
+                .by_ref()
+                .take(turn.matches('\n').count())
+                .last()
+                .unwrap_or(first);
+            serde_json::json!([turn, first, last]).to_string()
         })
         .collect()
 }
@@ -66,7 +70,9 @@ fn assert_chunk_update(
     }
     opts.assert_scan_counts(conn, true, &expected);
     assert_eq!(conn.strings(VECTOR_IDENTITIES), survivors);
-    assert_eq!(conn.strings(CHUNK_RANGES), expected_ranges(turns, 8));
+    let retained = reused.is_some() && conversation(turns).starts_with(&conversation(&ORIGINAL));
+    let ids = (1..=6).filter(|_| retained).chain(8..);
+    assert_eq!(conn.strings(CHUNK_RANGES), expected_ranges(turns, ids));
     let pending = turns.len() - survivors.len();
     assert_resume(conn, pending, &Observer::default());
 }
@@ -146,6 +152,20 @@ fn edits_reuse_matching_vectors_only_under_current_rules_and_recompute_message_r
 }
 
 #[test]
+fn interrupted_chunking_resumes_without_parsing_an_unchanged_log_again() {
+    let (log, mut conn) = indexed_reuse_log();
+    conn.batch("CREATE TEMP TRIGGER fail_chunks BEFORE INSERT ON qa_chunks BEGIN SELECT RAISE(ABORT, 'pause'); END");
+    assert_eq!(index_chunks(&mut conn).unwrap_err().to_string(), "pause");
+    drop(conn);
+    let mut conn = log.open_index();
+    assert_eq!(log.opts(false).scan(&mut conn, true).indexed, 0);
+    assert_chunk_pass(&mut conn, 1, 0, 3);
+    assert_eq!(conn.strings(CHUNK_CONTENT), ORIGINAL);
+    assert_resume(&mut conn, 3, &Observer::default());
+    assert_vectors_match_a_rebuild(&mut conn, &log);
+}
+
+#[test]
 fn the_parser_version_before_offline_chunking_decides_whether_vectors_can_be_reused() {
     for marker in [None, Some(-99), Some(-2)] {
         let (log, mut conn) = indexed_reuse_log();
@@ -197,7 +217,7 @@ fn a_second_chunk_pass_on_the_same_connection_chunks_a_rebuilt_session_whose_mes
     assert_chunk_pass(&mut conn, 1, 0, 3);
     assert_eq!(
         conn.strings(CHUNK_RANGES),
-        expected_ranges(&ORIGINAL, 1),
+        expected_ranges(&ORIGINAL, 1..),
         "the rebuild stores the messages under rowids 1 to 6 again, the rows the first pass staged"
     );
 }
@@ -252,4 +272,35 @@ fn reconciliation_rollback_and_failed_inference_preserve_reusable_work_for_resum
         conn.strings(EMBEDDED_CONTENTS),
         ["stable\nanswer", "tail\nnew tail"]
     );
+}
+
+#[test]
+fn removing_pending_chunks_also_removes_vectors_left_on_their_ids() {
+    let (log, mut conn) = embedded_reuse_conversation();
+    let tail = conn.scalar::<i64>("SELECT id FROM qa_chunks WHERE content = ?", [TAIL]);
+    conn.run("UPDATE qa_chunks SET embedded = 0 WHERE id = ?", [tail]);
+    rewrite_reuse_conversation(&log.file, &[DUPLICATE, DUPLICATE]);
+    log.opts(false).scan_and_chunk(&mut conn, true);
+    conn.assert_count("qa_chunks", 2);
+    conn.assert_count("vec_chunks", 2);
+    assert_eq!(
+        conn.scalar::<i64>("SELECT count(*) FROM vec_chunks WHERE rowid = ?", [tail]),
+        0
+    );
+}
+
+#[test]
+fn appending_to_an_old_conversation_keeps_its_range_local() {
+    let (log, mut conn) = embedded_reuse_conversation();
+    conn.batch(
+        "INSERT INTO messages(rowid,session_id,role,text) VALUES (100000,'other','user','distant')",
+    );
+    rewrite_reuse_conversation(&log.file, &[DUPLICATE, DUPLICATE, TAIL, "new"]);
+    log.opts(false).scan_and_chunk(&mut conn, true);
+    assert_eq!(
+        conn.strings(CHUNK_RANGES),
+        expected_ranges(&[DUPLICATE, DUPLICATE, TAIL, "new"], 100001..)
+    );
+    assert_eq!(embed_test_chunks(&mut conn), 1);
+    assert_vectors_match_a_rebuild(&mut conn, &log);
 }

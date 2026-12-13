@@ -1,7 +1,6 @@
 use std::io;
 use std::process::ExitCode;
 
-use crate::fts_query::{MIN_TRIGRAM_TERM_CHARS, VocabLookupError};
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
@@ -65,9 +64,9 @@ pub(crate) fn error_envelope(err: &anyhow::Error) -> ErrorEnvelope {
         ),
         Some(RecallError::QuerySyntax(_)) => (
             ErrorCode::DataError,
-            Some(format!(
-                "Supported query syntax: words, \"quoted phrases\", uppercase AND / OR / NOT between terms, and parentheses for grouping. NOT needs a left term of at least {MIN_TRIGRAM_TERM_CHARS} characters."
-            )),
+            Some(
+                "Supported query syntax: words, \"quoted phrases\", uppercase AND / OR / NOT between terms, and parentheses for grouping. NOT needs a term on each side.".into()
+            ),
         ),
         Some(RecallError::TempFailure(_)) => (
             ErrorCode::TempFailure,
@@ -76,8 +75,7 @@ pub(crate) fn error_envelope(err: &anyhow::Error) -> ErrorEnvelope {
         Some(RecallError::Internal(_)) => (ErrorCode::Internal, None),
         Some(RecallError::DataError(_)) => (ErrorCode::DataError, None),
         None if err.is::<io::Error>()
-            || err.is::<rusqlite::Error>()
-            || err.is::<VocabLookupError>() =>
+            || err.is::<rusqlite::Error>() =>
         {
             (ErrorCode::IoError, None)
         }

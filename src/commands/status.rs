@@ -1,4 +1,3 @@
-use crate::db;
 use std::fmt::Write;
 use std::path::Path;
 
@@ -31,18 +30,15 @@ pub(crate) fn run_status_with(
     let index = ReadIndex::open(path)?;
     let conn = &index.conn;
 
-    let (sessions, chunks, embedded) = if index.is_never_indexed()? {
+    let (sessions, chunks, embedded): (i64, i64, i64) = if index.is_never_indexed()? {
         (0, 0, 0)
     } else {
-        (
-            db::read_scalar::<i64>(conn, "SELECT COUNT(*) FROM sessions", [])?,
-            db::read_scalar::<i64>(conn, "SELECT COUNT(*) FROM qa_chunks", [])?,
-            db::read_scalar::<i64>(
-                conn,
-                "SELECT COUNT(*) FROM qa_chunks WHERE embedded = 1",
-                [],
-            )?,
-        )
+        conn.query_row(
+            "SELECT (SELECT count(*) FROM sessions), count(*),
+                    count(*) FILTER (WHERE embedded = 1) FROM qa_chunks",
+            [],
+            |row| row.try_into(),
+        )?
     };
 
     let model = if model_ok {

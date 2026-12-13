@@ -34,9 +34,8 @@ fn a_missing_path_becomes_an_empty_then_current_index_and_reopen_removes_obsolet
     conn.assert_strings(
         "SELECT json_array(
                  (SELECT COUNT(*) FROM sessions), (SELECT COUNT(*) FROM messages),
-                 (SELECT COUNT(*) FROM qa_chunks), (SELECT COUNT(*) FROM vec_chunks),
-                 (SELECT COUNT(*) FROM messages_vocab))",
-        &["[0,0,0,0,0]"],
+                 (SELECT COUNT(*) FROM qa_chunks), (SELECT COUNT(*) FROM vec_chunks))",
+        &["[0,0,0,0]"],
     );
     let indexes =
         "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name";
@@ -155,34 +154,6 @@ pub(crate) fn embeddings(conn: &Connection) -> Vec<(i64, Value)> {
 pub(crate) const SESSIONS_V0_14: &str = "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, source TEXT, file_path TEXT, \
      project TEXT, slug TEXT, timestamp INTEGER, mtime REAL, file_size INTEGER, \
      session_type TEXT, files_scanned INTEGER, chunks_indexed INTEGER)";
-const CHUNKS_V0_14: &str = "id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, \
-     content TEXT NOT NULL, timestamp INTEGER, src_rowid_lo INTEGER, src_rowid_hi INTEGER, \
-     generation INTEGER NOT NULL DEFAULT 0";
-const VECTOR_TABLE_V0_14: &str = "CREATE VIRTUAL TABLE vec_chunks USING vec0(embedding FLOAT[768], +chunk_id INTEGER, +sub_idx INTEGER);";
-const SUPPORT_TABLES_V0_14: &str = "CREATE TABLE parse_diagnostics (
-         file_path TEXT PRIMARY KEY, source TEXT NOT NULL,
-         invalid_json_lines INTEGER NOT NULL DEFAULT 0,
-         invalid_utf8_lines INTEGER NOT NULL DEFAULT 0,
-         incomplete_tail_lines INTEGER NOT NULL DEFAULT 0,
-         read_error INTEGER NOT NULL DEFAULT 0
-     );
-     CREATE TABLE qa_chunk_generation (
-         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-         value INTEGER NOT NULL CHECK (typeof(value) = 'integer' AND value >= 0)
-     );
-     INSERT INTO qa_chunk_generation VALUES (1, 0);
-     CREATE TRIGGER qa_chunks_insert_generation AFTER INSERT ON qa_chunks BEGIN
-         UPDATE qa_chunk_generation SET value = value + 1 WHERE singleton = 1;
-         UPDATE qa_chunks SET generation = (SELECT value FROM qa_chunk_generation)
-         WHERE id = NEW.id;
-     END;
-     CREATE TRIGGER qa_chunks_update_generation
-     AFTER UPDATE OF id, session_id, content ON qa_chunks BEGIN
-         UPDATE qa_chunk_generation SET value = value + 1 WHERE singleton = 1;
-         UPDATE qa_chunks SET generation = (SELECT value FROM qa_chunk_generation)
-         WHERE id = NEW.id;
-     END;";
-
 const BEKKO_WITH_PREFIXES: &str =
     "9c0f62385acd2e15f312fb41a5619d8da289865e3cf47030f03158cc24ac1aa8";
 
@@ -236,30 +207,15 @@ fn open_index_with_vector_ranges(path: &Path, dims: usize) -> Connection {
     conn
 }
 
-pub(crate) fn open_v0_14_index(path: &Path) -> Connection {
-    build_index(path, SESSIONS_V0_14, CHUNKS_V0_14, SUPPORT_TABLES_V0_14)
-}
-
-fn build_index(path: &Path, sessions: &str, chunks: &str, support: &str) -> Connection {
-    ensure_sqlite_vec().unwrap();
-    let conn = Connection::open(path).unwrap();
-    conn.batch(&format!(
-        "{sessions};
-         CREATE VIRTUAL TABLE messages USING fts5(
-             session_id UNINDEXED, role, text, tokenize='trigram'
-         );
-         CREATE TABLE qa_chunks ({chunks});
-         {VECTOR_TABLE_V0_14}
-         CREATE VIRTUAL TABLE messages_vocab USING fts5vocab(messages, row);
-         {support}"
-    ));
-    conn
-}
-
 #[test]
 fn schema_markers_distinguish_unsupported_earlier_vector_layout_incomplete_and_current_indexes() {
-    let tmp = NamedTempFile::new().unwrap();
-    let mut conn = open_v0_14_index(tmp.path());
+    let (_dir, mut conn) = setup_test_db();
+    conn.drop_message_ranges();
+    conn.batch("ALTER TABLE sessions ADD COLUMN files_scanned INTEGER;
+        DROP INDEX idx_qa_chunks_pending;
+        ALTER TABLE qa_chunks DROP COLUMN embedded;
+        DROP TABLE vec_chunks;
+        CREATE VIRTUAL TABLE vec_chunks USING vec0(embedding FLOAT[768], +chunk_id INTEGER, +sub_idx INTEGER);");
     assert_eq!(
         schema_state(&conn).unwrap(),
         SchemaState::Refused(Refusal::VectorLayout)
@@ -297,7 +253,6 @@ fn schema_markers_distinguish_unsupported_earlier_vector_layout_incomplete_and_c
                 "DROP TABLE messages",
                 "DROP TABLE qa_chunks",
                 "DROP TABLE vec_chunks",
-                "DROP TABLE messages_vocab",
                 "DROP TABLE parse_diagnostics",
                 "DROP TABLE qa_chunk_generation",
             ],
@@ -319,37 +274,6 @@ fn schema_markers_distinguish_unsupported_earlier_vector_layout_incomplete_and_c
             tx.rollback().unwrap();
         }
     }
-}
-
-const SESSIONS_V0_13: &str = "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, source TEXT, file_path TEXT, \
-     project TEXT, slug TEXT, timestamp INTEGER, mtime REAL, session_type TEXT, \
-     files_scanned INTEGER)";
-const CHUNKS_V0_13: &str = "id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, \
-     content TEXT NOT NULL, timestamp INTEGER, src_rowid_lo INTEGER, src_rowid_hi INTEGER";
-
-#[test]
-fn opening_a_v0_13_index_for_writing_is_refused_and_leaves_its_schema_rows_and_journal_mode_as_they_were()
- {
-    let tmp = NamedTempFile::new().unwrap();
-    build_index(
-        tmp.path(),
-        SESSIONS_V0_13,
-        CHUNKS_V0_13,
-        "INSERT INTO sessions (session_id) VALUES ('s1');",
-    );
-    let contents = |conn: &Connection| {
-        (
-            schema_snapshot(conn),
-            conn.strings("SELECT session_id FROM sessions"),
-            conn.strings("PRAGMA journal_mode"),
-        )
-    };
-    let before = contents(&Connection::open(tmp.path()).unwrap());
-    assert_eq!(before.1, ["s1"]);
-    assert_eq!(before.2, ["delete"]);
-    assert!(open_db(tmp.path()).is_err());
-    assert_eq!(contents(&Connection::open(tmp.path()).unwrap()), before);
-    assert_eq!(contents(&open_existing_db(tmp.path()).unwrap()), before);
 }
 
 #[test]
@@ -420,13 +344,7 @@ fn removing_chunks_removes_the_vectors_with_their_ids_in_the_same_transaction() 
     };
     for (removal, survivors) in [
         (ChunkRemoval::Session("s1"), [3, 4]),
-        (
-            ChunkRemoval::Unmatched {
-                ids: "[1,3]",
-                has_vectors: true,
-            },
-            [2, 4],
-        ),
+        (ChunkRemoval::Unmatched("[1,3]"), [2, 4]),
     ] {
         let tx = conn.transaction().unwrap();
         assert_eq!(removal.execute(&tx).unwrap(), 2);
@@ -483,4 +401,24 @@ fn compacting_an_index_whose_middle_vector_block_was_removed_keeps_every_vector_
     let after = nearest();
     assert_eq!(after, before);
     assert_eq!(after.map(|ids| ids[0]), targets);
+}
+
+#[test]
+fn refusing_a_pre_generation_index_leaves_the_file_in_delete_mode() {
+    let tmp = NamedTempFile::new().unwrap();
+    let path = tmp.path();
+    Connection::open(path).unwrap().batch(
+        "PRAGMA journal_mode=DELETE;
+         CREATE TABLE sessions(session_id TEXT PRIMARY KEY, source TEXT, file_path TEXT,
+             project TEXT, slug TEXT, timestamp INTEGER, mtime REAL, session_type TEXT, files_scanned INTEGER);
+         INSERT INTO sessions(session_id) VALUES ('s1');
+         CREATE TABLE qa_chunks(id INTEGER PRIMARY KEY, session_id TEXT NOT NULL,
+             content TEXT NOT NULL, timestamp INTEGER, src_rowid_lo INTEGER, src_rowid_hi INTEGER);"
+    );
+    let original = fs::read(path).unwrap();
+    assert!(open_db(path).is_err());
+    let reader = open_existing_db(path).unwrap();
+    reader.assert_strings("PRAGMA journal_mode", &["delete"]);
+    reader.assert_strings("SELECT session_id FROM sessions", &["s1"]);
+    assert!(fs::read(path).unwrap() == original);
 }

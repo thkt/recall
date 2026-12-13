@@ -1,14 +1,14 @@
+use crate::fts_query::KeywordQuery;
 use std::collections::HashMap;
 
-use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, limits::Limit};
 
-use crate::db::{json_ids, read_rows, table_def};
+use crate::db::json_ids;
 
 pub(super) struct TextHit {
     pub(super) rank: f64,
-    pub(super) best_row: i64,
-    pub(super) first_row: i64,
+    pub(super) row: i64,
+    pub(super) branch: usize,
 }
 
 #[derive(Default)]
@@ -30,22 +30,18 @@ impl TextHits {
         json_ids(ids)
     }
 
-    fn record(&mut self, id: &str, rowid: i64, rank: f64) {
+    fn record(&mut self, id: &str, rowid: i64, rank: f64, branch: usize) {
+        let matched = TextHit {
+            rank,
+            row: rowid,
+            branch,
+        };
         if let Some(hit) = self.sessions.get_mut(id) {
-            hit.first_row = hit.first_row.min(rowid);
-            if super::earlier_keyword_hit(rank, &rowid, hit.rank, &hit.best_row) {
-                hit.rank = rank;
-                hit.best_row = rowid;
+            if super::earlier_keyword_hit(rank, &rowid, hit.rank, &hit.row) {
+                *hit = matched;
             }
         } else {
-            self.sessions.insert(
-                id.to_owned(),
-                TextHit {
-                    rank,
-                    best_row: rowid,
-                    first_row: rowid,
-                },
-            );
+            self.sessions.insert(id.to_owned(), matched);
         }
     }
 
@@ -53,110 +49,147 @@ impl TextHits {
         self.errors += 1;
         self.first_error.get_or_insert(error);
     }
-}
 
-pub(super) enum MessageSessions {
-    StoredPerRow,
-    RowidRanges(RangeOwners),
-}
-
-pub(super) struct RangeOwners(Vec<(String, i64, i64)>);
-
-impl RangeOwners {
-    fn disjoint(mut ranges: Vec<(String, i64, i64)>) -> Option<Self> {
-        ranges.retain(|&(_, lo, hi)| lo <= hi);
-        ranges.sort_unstable_by_key(|range| range.1);
-        ranges
-            .windows(2)
-            .all(|pair| pair[0].2 < pair[1].1)
-            .then_some(Self(ranges))
-    }
-
-    fn owner(&self, rowid: i64) -> Option<&str> {
-        let last_start = self
-            .0
-            .partition_point(|range| range.1 <= rowid)
-            .checked_sub(1)?;
-        let (id, _, hi) = &self.0[last_start];
-        (rowid <= *hi).then_some(id)
-    }
-}
-
-impl MessageSessions {
-    pub(super) fn load(conn: &Connection) -> Result<Self> {
-        if !table_def(conn, "sessions")?.is_some_and(|sql| sql.contains("message_rowid_lo")) {
-            return Ok(Self::StoredPerRow);
-        }
-        let ranges: Option<Vec<_>> = read_rows(
-            conn,
-            "SELECT session_id, message_rowid_lo, message_rowid_hi FROM sessions",
-            [],
-            |row| Ok(row.try_into().ok()),
-        )?;
-        Ok(ranges
-            .and_then(RangeOwners::disjoint)
-            .map_or(Self::StoredPerRow, Self::RowidRanges))
-    }
-
-    pub(super) fn matches(&self, conn: &Connection, query: &str) -> TextHits {
-        let mut hits = TextHits::default();
-        if let Err(error) = self.read_matches(conn, query, &mut hits) {
+    pub(super) fn matches(
+        conn: &Connection,
+        queries: &[KeywordQuery],
+        question: Option<&str>,
+    ) -> Self {
+        let mut hits = Self::default();
+        let ranked = queries.iter().all(KeywordQuery::ranked);
+        let question = question.map(KeywordQuery::literal);
+        let shared = ranked && queries.len() > 1 && question.is_some();
+        let (scope, values) = question
+            .as_ref()
+            .map(|q| q.reply_scope(ranked, shared))
+            .unwrap_or_default();
+        let result = if queries.len() > 1 && (!ranked || shared) {
+            hits.batched_matches(conn, queries, &scope, &values, ranked)
+        } else {
+            queries.iter().enumerate().try_for_each(|(branch, query)| {
+                let (predicate, params) = query.condition();
+                let sql = format!("SELECT rowid, coalesce(rank, -1.0), session_id, {branch} FROM messages WHERE {predicate}{scope}");
+                hits.read_matches(conn, &sql, params.chain(values.iter().copied()))
+            })
+        };
+        if let Err(error) = result {
             hits.record_error(error);
         }
         hits
     }
 
-    fn read_matches(
-        &self,
+    fn batched_matches(
+        &mut self,
         conn: &Connection,
-        query: &str,
-        hits: &mut TextHits,
+        queries: &[KeywordQuery],
+        scope: &str,
+        values: &[&String],
+        ranked: bool,
     ) -> rusqlite::Result<()> {
-        let (sql, mut lookup) = match self {
-            Self::StoredPerRow => (
-                "SELECT rowid, rank, session_id FROM messages WHERE messages MATCH ?1",
-                None,
-            ),
-            Self::RowidRanges(owners) => (
-                "SELECT rowid, rank FROM messages WHERE messages MATCH ?1",
-                Some((
-                    owners,
-                    conn.prepare("SELECT session_id FROM messages WHERE rowid = ?1")?,
-                )),
-            ),
+        let max_terms = if ranked {
+            conn.limit(Limit::SQLITE_LIMIT_COMPOUND_SELECT)?.min(32) as usize
+        } else {
+            256
         };
-        let mut stmt = conn.prepare(sql)?;
-        let mut rows = stmt.query([query])?;
-        while let Some(row) = rows.next()? {
-            let result = (|| -> rusqlite::Result<()> {
-                let rowid = row.get(0)?;
-                let rank = row.get(1)?;
-                let mut fallback_rows;
-                let stored = match &mut lookup {
-                    None => row.get_ref(2)?.as_str_or_null(),
-                    Some((owners, _)) if let Some(id) = owners.owner(rowid) => Ok(Some(id)),
-                    Some((_, lookup)) => {
-                        fallback_rows = lookup.query([rowid])?;
-                        match fallback_rows.next()? {
-                            Some(row) => row.get_ref(0)?.as_str_or_null(),
-                            None => Ok(None),
-                        }
-                    }
-                };
-                match stored {
-                    Ok(Some(id)) => hits.record(id, rowid, rank),
-                    Ok(None) => hits.has_null_id = true,
-                    Err(_) => hits.not_text_ids += 1,
+        let max_params = conn.limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER)? as usize;
+        let mut branches = queries.iter().enumerate().peekable();
+        while branches.peek().is_some() {
+            let mut parts = Vec::new();
+            let mut args = Vec::new();
+            while let Some(&(branch, query)) = branches.peek() {
+                let (predicate, params) = query.condition();
+                if !parts.is_empty()
+                    && (parts.len() == max_terms
+                        || values.len() + args.len() + params.clone().count() > max_params)
+                {
+                    break;
                 }
-                Ok(())
-            })();
-            if let Err(error) = result {
-                hits.record_error(error);
+                branches.next();
+                args.extend(params);
+                parts.push(if ranked {
+                    format!("SELECT rowid, coalesce(rank, -1.0), session_id, {branch} FROM messages WHERE {predicate} AND role = 'assistant' AND +rowid IN replies")
+                } else if query.ranked() {
+                    format!("WHEN rowid IN (SELECT rowid FROM messages WHERE {predicate}) THEN {branch}")
+                } else {
+                    format!("WHEN {predicate} THEN {branch}")
+                });
+            }
+            if ranked {
+                let sql = format!("{scope}{}", parts.join(" UNION ALL "));
+                self.read_matches(conn, &sql, values.iter().chain(&args))?;
+            } else {
+                let cases = parts.join(" ");
+                let sql = format!(
+                    "SELECT rowid, -1.0, session_id, CASE {cases} END FROM messages WHERE 1{scope}"
+                );
+                self.read_matches(conn, &sql, args.iter().chain(values))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_matches(
+        &mut self,
+        conn: &Connection,
+        sql: &str,
+        args: impl IntoIterator<Item = impl rusqlite::ToSql>,
+    ) -> rusqlite::Result<()> {
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+        while let Some(row) = rows.next()? {
+            let Some(branch) = row.get::<_, Option<u32>>(3)? else {
+                continue;
+            };
+            let rowid = row.get(0)?;
+            let rank = row.get(1)?;
+            match row.get_ref(2)?.as_str_or_null() {
+                Ok(Some(id)) => self.record(id, rowid, rank, branch as usize),
+                Ok(None) => self.has_null_id = true,
+                Err(_) => self.not_text_ids += 1,
             }
         }
         Ok(())
     }
 }
 
-#[cfg(test)]
-mod tests;
+impl KeywordQuery {
+    fn ranked(&self) -> bool {
+        !matches!(self, Self::Filter { ranked: None, .. })
+    }
+
+    fn reply_scope(&self, ranked_answers: bool, shared: bool) -> (String, Vec<&String>) {
+        let (predicate, params) = self.condition();
+        let replies = format!(
+            "WITH questions AS MATERIALIZED (
+                    SELECT rowid AS id, session_id FROM messages WHERE role = 'user' AND {predicate}
+                ), turns AS (
+                    SELECT rowid AS id, max(rowid) FILTER (WHERE role = 'user')
+                        OVER (PARTITION BY session_id ORDER BY rowid ROWS UNBOUNDED PRECEDING) AS question
+                    FROM messages
+                    WHERE rowid >= (SELECT min(id) FROM questions)
+                      AND session_id IN (SELECT session_id FROM questions)
+                )
+                SELECT id FROM turns WHERE id > question AND question IN (SELECT id FROM questions)"
+        );
+        let sql = if shared {
+            format!("WITH replies AS MATERIALIZED ({replies}) ")
+        } else {
+            let row = if ranked_answers { "+rowid" } else { "rowid" };
+            format!(" AND role = 'assistant' AND {row} IN ({replies})")
+        };
+        (sql, params.collect::<Vec<_>>())
+    }
+
+    fn condition(&self) -> (&str, impl Iterator<Item = &String> + Clone) {
+        let (predicate, params, ranked): (&str, &[String], _) = match self {
+            Self::Fts(expr) => ("text MATCH ?", &[], Some(expr)),
+            Self::Filter {
+                predicate,
+                params,
+                ranked,
+                ..
+            } => (predicate, params, ranked.as_ref()),
+        };
+        (predicate, params.iter().chain(ranked))
+    }
+}

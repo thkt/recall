@@ -1,161 +1,247 @@
+use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::{env, fs, path::Path, process::Command};
+use std::{
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::Command,
+};
 use tempfile::TempDir;
 
-#[path = "support/cli.rs"]
-mod cli;
-use cli::outcome;
+#[path = "support/permissions.rs"]
+mod permissions;
+use permissions::temporary_mode;
+#[path = "model_cli/errors.rs"]
+mod errors;
+#[path = "model_cli/index.rs"]
+mod index;
+#[path = "model_cli/search.rs"]
+mod search;
+#[path = "model_cli/show.rs"]
+mod show;
 
-fn cli(root: &Path) -> Command {
-    cli::isolated_cli(root, "index.db", "model")
-}
-fn public_model_cli(root: &Path) -> Command {
-    let mut command = cli(root);
-    let artifacts = env::var_os("RECALL_TEST_MODEL_DIR").expect("explicit public model directory");
-    command.env("RECALL_MODEL_DIR", artifacts);
-    command
-}
-fn public_json(root: &Path, args: &[&str]) -> Value {
-    cli::json_output(public_model_cli(root).args(args)).0
-}
-
-fn write_session(root: &Path, id: &str, question: &str, answer: &str) {
-    let user = json!({"type":"user","cwd":"/fixture","message":{"role":"user","content":question},"timestamp":"2026-03-01T00:00:00Z"});
-    let assistant = json!({"type":"assistant","message":{"role":"assistant","content":answer}});
-    cli::write_sessions(root, &[(id, &format!("{user}\n{assistant}\n"))]);
+struct Cli {
+    root: TempDir,
+    db: PathBuf,
+    claude: PathBuf,
+    codex: PathBuf,
 }
 
-fn fixture(root: &Path) {
-    write_session(
-        root,
-        "public",
-        "quokka rollback instructions",
-        "Keep the previous database for rollback.",
-    );
-}
-
-#[test]
-fn manifest_validation_and_cache_failures_are_explicit() {
-    let dir = TempDir::new().unwrap();
-    let root = dir.path();
-    let original = cli::manifest(&mut cli(root));
-    let path = root.join("manifest.json");
-    let with_manifest =
-        |args: &[&str]| outcome(cli(root).arg("--model-manifest").arg(&path).args(args));
-    for (field, invalid) in [
-        ("model_sha256", json!("not a checksum")),
-        ("tokenizer_sha256", json!("A".repeat(64))),
-        ("dimensions", json!(1024)),
-        ("revision", json!("main")),
-        ("tokenizer_revision", json!("main")),
-        ("model_id", json!("")),
-        ("pooling", json!("max")),
-        ("implementation", json!("other")),
-        ("model_url", json!("http://example.invalid/model")),
-        ("tokenizer_url", json!("http://example.invalid/tokenizer")),
-        ("unknown_option", json!(true)),
-    ] {
-        let mut spec = original.clone();
-        spec[field] = invalid;
-        fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
-        let (code, stdout, stderr) = with_manifest(&["model", "manifest"]);
-        assert_eq!(code, Some(65), "invalid manifest field accepted: {field}");
-        assert!(
-            stderr.starts_with("error: invalid model manifest: "),
-            "{field}: {stderr}"
-        );
-        assert!(stdout.is_empty(), "{field}");
-        assert!(!root.join("index.db").exists());
+impl Cli {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("recall.db");
+        let claude = root.path().join("claude");
+        let codex = root.path().join("codex");
+        fs::create_dir(&claude).unwrap();
+        fs::create_dir(&codex).unwrap();
+        Self {
+            root,
+            db,
+            claude,
+            codex,
+        }
     }
-    assert_eq!(with_manifest(&["index"]).0, Some(65));
-    assert!(!root.join("index.db").exists());
-    fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
-    assert_eq!(
-        cli::manifest(cli(root).arg("--model-manifest").arg(&path)),
-        original
-    );
-    fixture(root);
-    assert_eq!(outcome(cli(root).arg("index")).0, Some(0));
-    fs::create_dir(root.join("model")).unwrap();
-    fs::write(root.join("model/model.safetensors"), b"not weights").unwrap();
-    fs::write(root.join("model/tokenizer.json"), b"not a tokenizer").unwrap();
-    let out = cli::json_output(cli(root).args(["search", "quokka"])).0;
-    assert_eq!(out["degraded"], true);
-    assert!(out["data"]["results"].as_array().unwrap().len() == 1);
-    let mut spec = original;
-    spec["model_url"] = json!("https://127.0.0.1:9/model.safetensors");
-    fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
-    assert_eq!(with_manifest(&["model", "download"]).0, Some(75));
-    assert_eq!(
-        fs::read(root.join("model/model.safetensors")).unwrap(),
-        b"not weights"
-    );
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_recall"));
+        cmd.env_clear()
+            .current_dir(self.root.path())
+            .env("HOME", self.root.path())
+            .env("RECALL_DB", &self.db)
+            .env("RECALL_MODEL_DIR", self.root.path().join("missing"))
+            .env("RECALL_CLAUDE_DIR", &self.claude)
+            .env("RECALL_CODEX_DIR", &self.codex);
+        if let Some(path) = env::var_os("LLVM_PROFILE_FILE") {
+            cmd.env("LLVM_PROFILE_FILE", path);
+        }
+        cmd
+    }
+
+    fn json(&self, args: &[&str]) -> Command {
+        let mut cmd = self.command();
+        cmd.arg("--json").args(args);
+        cmd
+    }
+
+    #[track_caller]
+    fn run(&self, args: &[&str]) -> Value {
+        envelope(&mut self.json(args))["data"].take()
+    }
+
+    #[track_caller]
+    fn human(&self, args: &[&str], code: i32) -> (String, String) {
+        output(self.command().args(args), code)
+    }
+
+    #[track_caller]
+    fn error(&self, args: &[&str], code: i32) -> String {
+        let (_, err) = output(&mut self.json(args), code);
+        if code != 64 || !err.starts_with("error:") {
+            let report: Value = serde_json::from_str(err.lines().last().unwrap()).unwrap();
+            let error = &report["error"];
+            assert_eq!(
+                error["code"],
+                match code {
+                    64 => "USAGE_ERROR",
+                    65 => "DATA_ERROR",
+                    75 => "TEMP_FAILURE",
+                    _ => panic!("{code}"),
+                }
+            );
+            assert_eq!(error["retryable"], code == 75);
+            assert!(!string(&error["message"]).is_empty());
+        }
+        err
+    }
+
+    #[track_caller]
+    fn search(&self, args: &[&str]) -> Vec<Value> {
+        let mut response = envelope(self.json(&["search"]).args(args));
+        let Value::Array(results) = response["data"]["results"].take() else {
+            panic!("expected search results");
+        };
+        results
+    }
+
+    #[track_caller]
+    fn one(&self, args: &[&str]) -> Value {
+        let [hit] = self
+            .search(args)
+            .try_into()
+            .expect("expected exactly one result");
+        hit
+    }
+
+    fn log(&self, id: &str) -> PathBuf {
+        self.claude.join(format!("{id}.jsonl"))
+    }
+
+    fn pairs(&self, id: &str, pairs: &[(&str, &str)]) {
+        let mut file = fs::File::create(self.log(id)).unwrap();
+        for (question, answer) in pairs {
+            writeln!(
+                file,
+                "{}\n{}",
+                turn("user", question),
+                turn("assistant", answer)
+            )
+            .unwrap();
+        }
+    }
+
+    fn connect(&self) -> Connection {
+        Connection::open(&self.db).unwrap()
+    }
+
+    fn sql(&self, statement: &str) {
+        self.connect().execute_batch(statement).unwrap();
+    }
+}
+
+#[track_caller]
+fn output(cmd: &mut Command, code: i32) -> (String, String) {
+    let result = cmd.output().unwrap();
+    let err = String::from_utf8(result.stderr).unwrap();
+    assert!(!err.contains("secret-"));
+    assert_eq!(result.status.code(), Some(code), "{cmd:?} {err}");
+    if code != 0 {
+        assert!(result.stdout.is_empty() && !err.is_empty());
+    }
+    (String::from_utf8(result.stdout).unwrap(), err)
+}
+
+#[track_caller]
+fn envelope(cmd: &mut Command) -> Value {
+    let (out, _) = output(cmd, 0);
+    let value: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(value.as_object().unwrap().len(), 3);
+    assert!(value.get("data").is_some());
+    let warned = value["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|note| !string(note).contains("automated session(s) matching"));
+    assert_eq!(value["degraded"], warned, "{value}");
+    value
+}
+
+fn string(value: &Value) -> &str {
+    value.as_str().unwrap()
+}
+
+fn turn(role: &str, text: &str) -> Value {
+    json!({"type":role,"message":{"content":text}})
+}
+
+fn inspect(hit: &Value) -> Vec<&str> {
+    string(&hit["inspect"]).split_whitespace().skip(1).collect()
+}
+
+fn texts(data: &Value) -> Vec<&str> {
+    data["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| string(&m["text"]))
+        .collect()
+}
+
+fn ids(hits: &[Value]) -> Vec<&str> {
+    let mut ids: Vec<_> = hits.iter().map(|r| string(&r["session_id"])).collect();
+    ids.sort_unstable();
+    ids
 }
 
 #[test]
-#[ignore = "requires explicitly staged pinned public artifacts; runs under CI coverage"]
+#[ignore = "requires RECALL_TEST_MODEL_DIR"]
 fn public_model_cli_contract() {
-    let dir = TempDir::new().unwrap();
-    let root = dir.path();
-    fixture(root);
-    let (status, _, stderr) = outcome(public_model_cli(root).args(["model", "download"]));
-    assert_eq!(status, Some(0), "{stderr}");
-    let indexed = public_json(root, &["index"]);
-    assert_eq!(indexed["degraded"], false, "{indexed}");
-    assert!(indexed["data"]["embedded"].as_u64().unwrap() > 0);
-    let status = public_json(root, &["status"]);
-    assert_eq!(status["data"]["embedded"], status["data"]["qa_chunks"]);
-    let first = public_json(root, &["search", "quokka"]);
-    assert_eq!(first["degraded"], false, "{first}");
-    assert_eq!(first["data"]["results"].as_array().unwrap().len(), 1);
-    let spec = cli::manifest(&mut cli(root));
-    let path = root.join("archived.json");
-    fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
-    let again = cli::json_output(
-        public_model_cli(root)
-            .arg("--model-manifest")
-            .arg(&path)
-            .args(["search", "quokka"]),
-    )
-    .0;
-    assert_eq!(again["degraded"], false, "{again}");
-    assert_eq!(first["data"], again["data"]);
-}
-
-#[test]
-#[ignore = "requires explicitly staged pinned public artifacts; runs under CI coverage"]
-fn public_model_cli_contract_no_shared_word_ranks_target_first_if_index_is_healthy_else_empty() {
-    let dir = TempDir::new().unwrap();
-    let root = dir.path();
-    write_session(
-        root,
+    let c = Cli::new();
+    let model = env::var_os("RECALL_TEST_MODEL_DIR").unwrap();
+    let run = |args: &[&str]| {
+        let mut response = envelope(c.json(args).env("RECALL_MODEL_DIR", &model));
+        assert_eq!(response["degraded"], false, "{response}");
+        response["data"].take()
+    };
+    c.pairs(
         "password",
-        "How do I reset a forgotten password?",
-        "Open the sign-in page and choose the reset link.",
+        &[(
+            "How do I reset a forgotten password?",
+            "Open the sign-in page and choose the reset link.",
+        )],
     );
-    write_session(
-        root,
+    c.pairs(
         "bread",
-        "What hydration should a sourdough starter have?",
-        "Feed it equal weights of flour and water.",
+        &[(
+            "What hydration should a sourdough starter have?",
+            "Feed it equal weights of flour and water.",
+        )],
     );
     let query = "locked out after losing credentials";
-    let indexed = public_json(root, &["index"]);
-    let keyword = cli::json_output(cli(root).args(["search", query])).0;
+    output(
+        c.command()
+            .args(["model", "download"])
+            .env("RECALL_MODEL_DIR", &model),
+        0,
+    );
+    assert_eq!(run(&["index"])["embedded"], 2);
+    assert!(c.search(&[query]).is_empty());
+    let hits = run(&["search", query]);
+    assert_eq!(hits["results"][0]["session_id"], "password");
+    let spec = c.root.path().join("archived.json");
+    fs::write(&spec, c.run(&["model", "manifest"]).to_string()).unwrap();
     assert_eq!(
-        keyword["data"]["results"],
-        json!([]),
-        "no word of the query occurs in either session"
+        run(&["--model-manifest", spec.to_str().unwrap(), "search", query]),
+        hits
     );
-    let result = public_json(root, &["search", query]);
-    let hits = result["data"]["results"].as_array().unwrap();
-    let ids: Vec<_> = hits
-        .iter()
-        .map(|hit| hit["session_id"].as_str().unwrap())
-        .collect();
-    let degraded = indexed["degraded"].as_bool().unwrap();
-    assert_eq!(ids.first().copied(), (!degraded).then_some("password"));
-    println!(
-        "public model CLI: index degraded={degraded}; query without a shared word found {ids:?}"
-    );
+    assert_eq!(run(&["doctor"])["healthy"], true);
+    assert_eq!(run(&["status"])["embedded"], 2);
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(c.log("bread"))
+        .unwrap();
+    writeln!(file, "{}", turn("user", "Flour?")).unwrap();
+    assert_eq!(c.run(&["index"])["preserved_embedded"], 1);
+    assert_eq!(run(&["index"])["embedded"], 1);
+    assert_eq!(c.run(&["status"])["embedded"], 3);
 }

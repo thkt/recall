@@ -1,11 +1,12 @@
 use crate::{
     ansi, commands::ReadIndex, date::format_timestamp, envelope::CommandOutput, error::RecallError,
+    turn,
 };
 use anyhow::Result;
 use rusqlite::Connection;
 use std::fmt::Write;
 use std::path::Path;
-use std::{borrow::Cow, collections::VecDeque, ops::RangeInclusive};
+use std::{borrow::Cow, ops::RangeInclusive};
 
 mod read;
 
@@ -25,7 +26,7 @@ fn message_body(mut text: String, clip: bool) -> String {
 
 struct Window {
     bounds: RangeInclusive<i64>,
-    radius: usize,
+    radius: i64,
 }
 
 fn render_messages(
@@ -34,42 +35,38 @@ fn render_messages(
     window: Option<&Window>,
     markdown: &mut String,
 ) -> Result<serde_json::Value> {
-    let mut stmt = conn
-        .prepare("SELECT rowid, role, text FROM messages WHERE session_id = ?1 ORDER BY rowid")?;
-    let mut rows = stmt.query([session_id])?;
+    let (lo, hi, radius) = window.map_or((i64::MIN, i64::MAX, 0), |w| {
+        (*w.bounds.start(), *w.bounds.end(), w.radius)
+    });
+    let mut stmt = conn.prepare(
+        "WITH preceding AS (
+            SELECT rowid AS id FROM messages WHERE session_id = ?1 AND rowid < ?2
+            ORDER BY rowid DESC LIMIT ?4
+         ), following AS (
+            SELECT rowid AS id FROM messages WHERE session_id = ?1 AND rowid > ?3
+            ORDER BY rowid LIMIT ?4
+         )
+         SELECT rowid, role, text FROM messages
+         WHERE session_id = ?1 AND rowid BETWEEN ?2 AND ?3
+         UNION ALL
+         SELECT rowid, role, text FROM messages
+         WHERE rowid IN (SELECT id FROM preceding UNION ALL SELECT id FROM following)
+         ORDER BY rowid",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![session_id, lo, hi, radius])?;
     let mut messages = Vec::new();
-    let mut preceding = VecDeque::new();
-    let mut remaining = 0;
     while let Some(record) = rows.next()? {
-        let row: (i64, String, String) = record.try_into()?;
-        if let Some(Window { bounds, radius }) = window {
-            if row.0 < *bounds.start() {
-                preceding.push_back(row);
-                if preceding.len() > *radius {
-                    preceding.pop_front();
-                }
-                continue;
-            }
-            if bounds.contains(&row.0) {
-                remaining = *radius;
-            } else if remaining == 0 {
-                continue;
-            } else {
-                remaining -= 1;
-            }
+        let (id, role, text): (i64, String, String) = record.try_into()?;
+        let inside = window.map(|w| w.bounds.contains(&id));
+        let marker = if inside == Some(true) { " (chunk)" } else { "" };
+        let body = message_body(text, inside == Some(false));
+        writeln!(markdown, "## [{role}]{marker}\n{body}\n")?;
+        let mut message = serde_json::Value::from_iter([("role", role), ("text", body)]);
+        if let Some(inside) = inside {
+            message["rowid"] = id.into();
+            message["in_chunk"] = inside.into();
         }
-        for (id, role, text) in preceding.drain(..).chain([row]) {
-            let inside = window.map(|w| w.bounds.contains(&id));
-            let marker = if inside == Some(true) { " (chunk)" } else { "" };
-            let body = message_body(text, inside.is_some());
-            writeln!(markdown, "## [{role}]{marker}\n{body}\n")?;
-            let mut message = serde_json::Value::from_iter([("role", role), ("text", body)]);
-            if let Some(inside) = inside {
-                message["rowid"] = id.into();
-                message["in_chunk"] = inside.into();
-            }
-            messages.push(message);
-        }
+        messages.push(message);
     }
     Ok(messages.into())
 }
@@ -77,15 +74,12 @@ fn render_messages(
 fn show(
     conn: &Connection,
     prefix: &str,
-    chunk: Option<i64>,
+    turn: Option<(i64, &str)>,
     window: i64,
     verbose: bool,
 ) -> Result<CommandOutput> {
+    let conn = &conn.unchecked_transaction()?;
     let session = read::resolve_session(conn, prefix)?;
-    let window = read::chunk_bounds(conn, &session.session_id, chunk)?.map(|bounds| Window {
-        bounds,
-        radius: window.clamp(0, 50) as usize,
-    });
     let session_id = ansi::strip_control_chars(&session.session_id);
     let mut markdown = format!(
         "# {}\n- session_id: {session_id}\n- date: {}\n- project: {}\n- source: {}\n",
@@ -95,14 +89,16 @@ fn show(
         session.source
     );
     let mut data = serde_json::json!(session);
-    if let Some(id) = chunk {
-        writeln!(markdown, "- chunk: {id}")?;
+    let window = if let Some((id, expected)) = turn {
+        let bounds = turn::verified_bounds(conn, &session.session_id, id, expected)?;
+        let radius = window.clamp(0, 50);
+        writeln!(markdown, "- chunk: {id}\n- window: {radius}")?;
         data["chunk"] = id.into();
-    }
-    if let Some(Window { radius, .. }) = window {
-        writeln!(markdown, "- window: {radius}")?;
         data["window"] = radius.into();
-    }
+        Some(Window { bounds, radius })
+    } else {
+        None
+    };
     if verbose {
         writeln!(
             markdown,
@@ -118,7 +114,7 @@ fn show(
 pub(crate) fn run_show(
     session_id: &str,
     verbose: bool,
-    chunk: Option<i64>,
+    turn: Option<(i64, &str)>,
     window: i64,
     path: &Path,
 ) -> Result<CommandOutput> {
@@ -131,7 +127,7 @@ pub(crate) fn run_show(
     let shown = if index.is_never_indexed()? {
         Err(RecallError::Usage(MISSING.to_owned()).into())
     } else {
-        show(&index.conn, session_id, chunk, window, verbose)
+        show(&index.conn, session_id, turn, window, verbose)
     };
     let out = shown.map_err(|error| index.fail(error))?;
     Ok(out.with_degraded_note(index.stale_note))

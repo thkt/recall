@@ -67,7 +67,7 @@ fn source_diagnostics_preserve_causes_and_suggest_existing_commands() {
         FIX_ORPHAN_CHUNKS,
         FIX_ORPHAN_EMBEDDINGS,
         &inspect_hint("session-id", None),
-        &inspect_hint("session-id", Some(42)),
+        &inspect_hint("session-id", Some(&(42, "a".repeat(64)))),
     ] {
         assert_command_parses(command);
     }

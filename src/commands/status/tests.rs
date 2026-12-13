@@ -32,4 +32,7 @@ fn status_counts_chunks_marked_embedded_and_reports_model_availability_independe
         seed_text_vector(&conn, id, body);
     }
     check(&indexed, [2, 3, 3]);
+
+    conn.batch("ALTER TABLE qa_chunks RENAME COLUMN embedded TO embedded_old");
+    assert!(run_status_with(false, &indexed, || true).is_err());
 }

@@ -46,7 +46,7 @@ fn excerpt_prefers_a_unique_range_then_a_snippet_and_ignores_chunks_without_a_ra
 }
 
 #[test]
-fn chunks_follow_the_best_text_hit_but_snippets_use_the_first_even_with_vector_hits() {
+fn chunks_and_snippets_follow_the_same_best_text_hit_even_with_vector_hits() {
     let (_dir, conn) = setup_test_db();
     let sessions = ["ranged-a", "ranged-b", "unranged", "snippet"];
     for sid in sessions {
@@ -80,8 +80,8 @@ fn chunks_follow_the_best_text_hit_but_snippets_use_the_first_even_with_vector_h
                 ("other", "**authentication** other s...", None),
                 ("ranged-a", "authentication alpha — ranged-a", Some(5)),
                 ("ranged-b", "authentication alpha — ranged-b", Some(6)),
-                ("snippet", "**authentication** earlies...", None),
-                ("unranged", "**authentication** earlies...", None),
+                ("snippet", "**authentication** alpha", None),
+                ("unranged", "**authentication** alpha", None),
             ]
         );
     }
@@ -124,4 +124,199 @@ fn an_unreadable_fts_snippet_falls_back_to_a_readable_vector_chunk_or_an_empty_e
     let unreadable = hybrid();
     assert_eq!(found(&unreadable.results), [("s", "", None)]);
     assert!(!unreadable.results_incomplete && !unreadable.vec_degraded);
+}
+
+#[test]
+fn long_filtered_messages_show_a_compact_match() {
+    for (left, right) in [(0, 3000), (3000, 3000), (3000, 0)] {
+        let text = format!("{}Rust 設定 A%{}", "猫".repeat(left), "犬".repeat(right));
+        let (_dir, mut conn) = db_with_messages(&[("long", &text)]);
+        for indexed in [false, true] {
+            if indexed {
+                index_chunks(&mut conn).unwrap();
+            }
+            for query in ["設定", "rust AND 設定", "a%", "不在 OR 設定"] {
+                let results = search(&conn, query, &at_now()).unwrap();
+                let [hit] = results.as_slice() else {
+                    panic!("{query}")
+                };
+                assert!(
+                    hit.excerpt.len() <= 512,
+                    "{query}: {} bytes",
+                    hit.excerpt.len()
+                );
+                assert!(hit.excerpt.contains("Rust 設定 A%"));
+                assert_eq!(hit.chunk_id, None);
+            }
+        }
+    }
+}
+
+#[test]
+fn filtered_excerpts_keep_the_original_case_of_unicode_fts_matches() {
+    for (body, query) in [
+        ("ПРИВЕТ", "привет NOT zz"),
+        ("ÄÖÜX", "zz OR äöüx"),
+        ("ＡＢＣ", "ａｂｃ NOT zz"),
+        ("ΣΟΣ", "σος NOT zz"),
+    ] {
+        let text = format!("{} {body} {}", "猫".repeat(3000), "犬".repeat(3000));
+        let (_dir, mut conn) = db_with_messages(&[("case", &text)]);
+        index_chunks(&mut conn).unwrap();
+        let results = search(&conn, query, &at_now()).unwrap();
+        let [hit] = results.as_slice() else {
+            panic!("{query}")
+        };
+        assert!(hit.excerpt.contains(body), "{query}");
+        assert!(hit.excerpt.len() <= 512);
+    }
+}
+
+#[test]
+fn filtered_excerpts_follow_a_satisfied_branch_and_include_long_phrases() {
+    let phrase = format!("{}ENDMARKER", "x".repeat(2500));
+    for (text, query, expected) in [
+        (
+            format!(
+                "alpha {} ПРИВЕТ zeta {}",
+                "あ".repeat(2000),
+                "い".repeat(2000)
+            ),
+            "(((alpha AND beta) OR привет) AND ((delta AND epsilon) OR zeta)) NOT zz".to_owned(),
+            "ПРИВЕТ",
+        ),
+        (
+            format!("alpha {} 結論", "あ".repeat(2000)),
+            "(alpha AND 不在) OR 結論".to_owned(),
+            "結論",
+        ),
+        (
+            format!("alpha {} 結論 important", "あ".repeat(2000)),
+            "((alpha AND 不在) OR 結論) AND important".to_owned(),
+            "結論",
+        ),
+        (
+            format!("alpha {} 結論", "あ".repeat(2000)),
+            "((alpha AND 不在) OR 結論) NOT other".to_owned(),
+            "結論",
+        ),
+        (
+            format!("alpha {} ПРИВЕТ", "あ".repeat(2000)),
+            "(alpha AND 不在) OR привет".to_owned(),
+            "ПРИВЕТ",
+        ),
+        (
+            format!("{}{}{}", "a".repeat(5000), phrase, "b".repeat(5000)),
+            format!(r#""{phrase}" NOT xy"#),
+            phrase.as_str(),
+        ),
+    ] {
+        let (_dir, conn) = db_with_messages(&[("long", &text)]);
+        let results = search(&conn, &query, &at_now()).unwrap();
+        let [hit] = results.as_slice() else { panic!() };
+        assert!(
+            hit.excerpt.contains(expected),
+            "missing match of {} bytes",
+            expected.len()
+        );
+        assert!(hit.excerpt.len() <= 4096);
+    }
+}
+
+#[test]
+fn an_unmatched_short_alternative_preserves_fts_highlighting() {
+    let long = format!("{} alpha beta {}", "猫".repeat(2000), "犬".repeat(2000));
+    let (_dir, conn) = db_with_messages(&[("short", "alpha beta"), ("long", &long)]);
+    let baseline = search(&conn, "alpha AND beta", &at_now()).unwrap();
+    assert_eq!(baseline.len(), 2);
+    for query in ["(alpha AND beta) OR 結論", "結論 OR (alpha AND beta)"] {
+        let hits = search(&conn, query, &at_now()).unwrap();
+        assert_eq!(hits.len(), baseline.len());
+        for hit in hits {
+            let original = baseline
+                .iter()
+                .find(|r| r.session.session_id == hit.session.session_id)
+                .unwrap();
+            assert_eq!(hit.excerpt, original.excerpt);
+        }
+    }
+}
+
+#[test]
+fn semantic_previews_keep_both_ends_and_the_inspection_anchor() {
+    let (_dir, conn) = db_with_messages(&[("s", "bread")]);
+    insert_chunk(&conn, 7, "s", "authentication");
+    let body = format!("質問{}結論", "🐈".repeat(800));
+    conn.run("UPDATE qa_chunks SET content = ? WHERE id = 7", [&body]);
+    let hits = hybrid_search(&conn, "authentication").results;
+    let [hit] = hits.as_slice() else { panic!() };
+    assert_eq!(hit.chunk_id, Some(7));
+    assert!(hit.excerpt.len() <= 512);
+    assert!(hit.excerpt.starts_with("質問") && hit.excerpt.ends_with("結論"));
+}
+
+#[test]
+fn long_replies_keep_the_question_and_conclusion_when_the_question_matches() {
+    let (_dir, mut conn) = db_with_messages(&[("s", "OAuth 認証は？"), ("other", "OAuth 認証")]);
+    let reply = format!("採用理由 {} 採用決定", "📚".repeat(650));
+    conn.seed_message("s", "assistant", &reply);
+    index_chunks(&mut conn).unwrap();
+    for query in ["OAuth", "認証"] {
+        let hits = search(&conn, query, &at_now()).unwrap();
+        assert_eq!(hits.len(), 2);
+        let hit = hits.iter().find(|h| h.session.session_id == "s").unwrap();
+        assert!(hit.excerpt.len() <= 512 && hit.chunk_id.is_some());
+        assert!(
+            hit.excerpt.contains("OAuth 認証は？") && hit.excerpt.contains("採用決定"),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn compact_previews_keep_the_specific_match_despite_a_repeated_heading() {
+    let answer = "タイムアウトは42秒、上限は7回";
+    let (_dir, mut conn) = db_with_messages(&[("s", "タイムアウトと上限は？"), ("other", answer)]);
+    let reply = format!(
+        "タイムアウトの説明。{}{}{}",
+        "前".repeat(400),
+        answer,
+        "後".repeat(400)
+    );
+    conn.seed_message("s", "assistant", &reply);
+    index_chunks(&mut conn).unwrap();
+    for query in ["42 AND タイムアウト", "タイムアウト AND 42", "上限 AND 7回"] {
+        let hits = search(&conn, query, &at_now()).unwrap();
+        assert_eq!(hits.len(), 2);
+        let hit = hits.iter().find(|h| h.session.session_id == "s").unwrap();
+        assert!(hit.chunk_id.is_some() && hit.excerpt.len() <= 512);
+        assert!(hit.excerpt.contains(answer), "{query}");
+    }
+}
+
+#[test]
+fn identical_previews_show_where_the_replies_differ() {
+    let (_dir, mut conn) = db_with_messages(&[("a", "OAuth 認証は？"), ("b", "OAuth 認証は？")]);
+    let choices = [("a", "🔵 Blue"), ("b", "🔴 Red")];
+    for (id, choice) in choices {
+        let reply = format!(
+            "{}{}{}共通の注意事項",
+            "前".repeat(200),
+            choice,
+            "後".repeat(600)
+        );
+        conn.seed_message(id, "assistant", &reply);
+    }
+    index_chunks(&mut conn).unwrap();
+    for query in ["OAuth", "認証"] {
+        let hits = search(&conn, query, &at_now()).unwrap();
+        assert_eq!(hits.len(), 2);
+        for (id, choice) in choices {
+            let hit = hits.iter().find(|h| h.session.session_id == id).unwrap();
+            assert!(hit.excerpt.contains("OAuth 認証は？"));
+            assert!(hit.excerpt.contains(choice), "{id}: {}", hit.excerpt);
+            assert!(hit.excerpt.ends_with("共通の注意事項"));
+            assert!(hit.excerpt.len() <= 512 && hit.chunk_id.is_some());
+        }
+    }
 }

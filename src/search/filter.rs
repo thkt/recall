@@ -1,9 +1,10 @@
-use rusqlite::types::Value;
+use rusqlite::{Connection, types::Value};
 
 use super::{CurrentSession, SearchOptions};
 use crate::date::day_cutoff;
+use crate::db::read_scalar;
 
-fn escape_like(s: &str) -> String {
+pub(crate) fn escape_like(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_")
@@ -13,44 +14,47 @@ pub(crate) fn like_prefix(s: &str) -> String {
     format!("{}%", escape_like(s))
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Scope {
-    Results,
-    ExcludedAutomated,
+pub(super) struct SessionQuery {
+    pub sql: String,
+    pub params: Vec<Value>,
+    excluded: Option<String>,
+}
+
+impl SessionQuery {
+    pub fn excluded_automated(&self, conn: &Connection) -> rusqlite::Result<usize> {
+        let Some(sql) = &self.excluded else {
+            return Ok(0);
+        };
+        let count: i64 = read_scalar(conn, sql, rusqlite::params_from_iter(&self.params))?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
 }
 
 impl SearchOptions {
-    pub(super) fn sessions_query(
-        &self,
-        hit_ids: Option<String>,
-        now: i64,
-        scope: Scope,
-    ) -> (String, Vec<Value>) {
+    pub(super) fn sessions_query(&self, hit_ids: Option<String>, now: i64) -> SessionQuery {
         const METADATA: &str =
             "s.session_id, s.source, s.file_path, s.project, s.slug, s.timestamp";
-        let lookup_metadata = hit_ids.is_some();
-        let (column, from, params) = match hit_ids {
-            Some(ids) => ("j.value", "json_each(?) j", vec![ids.into()]),
-            None => ("s.session_id", "sessions s", Vec::new()),
-        };
-        let sql = match scope {
-            Scope::Results if lookup_metadata => format!(
-                "SELECT j.value AS session_id, {METADATA} FROM {from} LEFT JOIN sessions s ON s.session_id = j.value WHERE 1 = 1"
+        match hit_ids {
+            Some(ids) => self.filtered_query(
+                format!("SELECT j.value AS session_id, {METADATA} FROM json_each(?) j LEFT JOIN sessions s ON s.session_id = j.value WHERE 1 = 1"),
+                "j.value", vec![ids.into()], now, Some("json_each(?) j"),
             ),
-            Scope::Results => format!("SELECT {METADATA} FROM {from} WHERE 1 = 1"),
-            Scope::ExcludedAutomated => format!("SELECT COUNT(*) FROM {from} WHERE 1 = 1"),
-        };
-        self.filtered_query(sql, column, params, now, scope)
+            None => self.filtered_query(
+                format!("SELECT {METADATA} FROM sessions s WHERE 1 = 1"),
+                "s.session_id", Vec::new(), now, self.file.as_ref().map(|_| "sessions s"),
+            ),
+        }
     }
 
     pub(super) fn filtered_query(
         &self,
-        mut sql: String,
+        mut select: String,
         column: &'static str,
         mut params: Vec<Value>,
         now: i64,
-        scope: Scope,
-    ) -> (String, Vec<Value>) {
+        count_from: Option<&str>,
+    ) -> SessionQuery {
+        let mut sql = String::new();
         if self.project.is_some() || self.days.is_some() || self.source.is_some() {
             sql.push_str(&format!(
                 " AND {column} IN (SELECT s2.session_id FROM sessions s2 WHERE 1 = 1"
@@ -83,19 +87,27 @@ impl SearchOptions {
             sql.push_str(&format!(" AND {column} {op} ?"));
             params.push(id.clone().into());
         }
-        let label_filter = match scope {
-            Scope::Results if self.include_automated => None,
-            Scope::Results => Some("<>"),
-            Scope::ExcludedAutomated => Some("="),
-        };
-        if let Some(op) = label_filter {
-            sql.push_str(&format!(" AND {column} IN (SELECT session_id FROM sessions WHERE COALESCE(session_type, 'interactive') {op} 'automated')"));
+        let mut excluded = None;
+        if !self.include_automated {
+            let label = |op: &str| {
+                format!(
+                    " AND {column} IN (SELECT session_id FROM sessions WHERE COALESCE(session_type, 'interactive') {op} 'automated')"
+                )
+            };
+            excluded = count_from
+                .map(|from| format!("SELECT COUNT(*) FROM {from} WHERE 1 = 1{sql}{}", label("=")));
+            sql.push_str(&label("<>"));
         }
+        select.push_str(&sql);
         debug_assert_eq!(
             params.len(),
-            sql.matches('?').count(),
+            select.matches('?').count(),
             "param count must match SQL placeholder count"
         );
-        (sql, params)
+        SessionQuery {
+            sql: select,
+            params,
+            excluded,
+        }
     }
 }

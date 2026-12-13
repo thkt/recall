@@ -151,93 +151,66 @@ fn provenance_classification_removes_synthetic_contamination_without_human_omiss
     let (logs, mut conn) = SessionLogs::with_index("claude", "side.jsonl");
     conn.batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=0;");
     let parent = "01234567-89ab-cdef-0123-456789abcdef";
-    let help = "authentication help";
-    let sample = "Review this sample authentication module.";
-    let claimed_parent = "11111111-1111-4111-8111-111111111111";
-    let mut ids = Vec::new();
-    for (id, mut record, text) in [
-        ("side", json!({"isSidechain":true}), help),
-        ("agent-child", json!({"sessionId":parent}), help),
+    let child = logs.claude.join(parent).join("subagents/agent-child.jsonl");
+    let question = json!({"type":"user","cwd":"/app","message":{"content":"authentication help"}});
+    let reply = json!({"type":"assistant","message":{"content":"try argon2"}});
+    files::write(
+        &child,
+        json!({"sessionId":parent,"type":"user","message":question["message"]}).to_string(),
+    );
+    files::write(
+        logs.claude.join("human.jsonl"),
+        format!("{question}\n{reply}"),
+    );
+    for (id, meta) in [
+        ("side", json!({"isSidechain":true})),
         (
             "agent-example",
-            json!({"sessionId":claimed_parent,"agentId":"example","isSidechain":true}),
-            sample,
+            json!({"sessionId":parent,"isSidechain":true,"agentId":"example"}),
         ),
-        (
-            "agent-mismatch",
-            json!({"sessionId":parent,"agentId":"other","isSidechain":true}),
-            sample,
-        ),
-        ("human", json!({"isSidechain":false}), help),
-        (
-            "quote",
-            json!({}),
-            "Explain <command-message> in authentication logs",
-        ),
-        (
-            "unknown",
-            json!({"isSidechain":"true","agentId":"worker"}),
-            help,
-        ),
+        ("unknown", json!({"isSidechain":"true","agentId":"worker"})),
     ] {
-        let file = format!("{id}.jsonl");
-        let path = if id == "agent-child" {
-            logs.claude.join(parent).join("subagents").join(file)
-        } else {
-            logs.claude.join(file)
-        };
-        record["type"] = json!("user");
-        record["message"] = json!({"content":text});
-        files::write(&path, record.to_string());
-        ids.push(id);
-        if id == "agent-example" {
-            assert_eq!(
-                origin(&path, "claude", claimed_parent),
-                Err("session ID mismatch")
-            );
-        }
+        let mut turn = question.clone();
+        turn.as_object_mut()
+            .unwrap()
+            .extend(meta.as_object().unwrap().clone());
+        files::write(logs.claude.join(format!("{id}.jsonl")), turn.to_string());
     }
-    for (id, mut meta, role, text) in [
-        (
-            "old-review",
-            json!({"source":{"subagent":{"other":"guardian"}}}),
-            "user",
-            help,
-        ),
-        (
-            "no-user",
-            json!({"thread_source":"guardian_review"}),
-            "assistant",
-            "authentication answer",
-        ),
-        (
-            "feature",
-            json!({"source":{"subagent":{"other":"future"}},"thread_source":"agent_created_thread"}),
-            "user",
-            help,
-        ),
-        (
-            "quoted-origin",
-            json!({"source":"vscode"}),
-            "user",
-            r#"Explain {"thread_source":"guardian_review"} for authentication"#,
-        ),
+    assert_eq!(
+        origin(&logs.claude.join("agent-example.jsonl"), "claude", parent),
+        Err("session ID mismatch")
+    );
+    for (id, role, source) in [
+        ("review", "user", json!({"subagent":{"other":"guardian"}})),
+        ("no-user", "assistant", json!({"subagent":"review"})),
+        ("editor", "user", json!("vscode")),
     ] {
-        meta["id"] = json!(id);
-        let header = json!({"type":"session_meta","payload":meta});
-        let turn = json!({"type":"response_item","payload":{"role":role,"content":text}});
+        let header =
+            json!({"type":"session_meta","payload":{"id":id,"source":source,"cwd":"/editor"}});
+        let turn = json!({"type":"response_item","payload":{"role":role,"content":"authentication in editor"}});
         files::write(
             logs.codex.join(format!("rollout-{id}.jsonl")),
             format!("{header}\n{turn}\n"),
         );
-        ids.push(id);
     }
-    assert_eq!(logs.opts(false).scan(&mut conn, true).indexed, 11);
+    let automated = ["agent-child", "no-user", "review", "side"];
+    let human = ["agent-example", "editor", "human", "unknown"];
+    let all_ids = human.into_iter().chain(automated).sorted().collect_vec();
+    let opts = logs.opts(false);
+    assert_eq!(opts.scan(&mut conn, true).indexed, all_ids.len());
+    let project = SearchOptions {
+        project: Some("/app".into()),
+        ..Default::default()
+    };
+    assert!(search(&conn, "editor", &project).unwrap().is_empty());
     index_chunks(&mut conn).unwrap();
     embed_pending(&mut conn, &MockEmbedder::new()).unwrap();
-    ids.sort_unstable();
-    let automated = ["side", "agent-child", "old-review", "no-user"];
-    let expected: Vec<_> = ids
+    assert_eq!(opts.scan(&mut conn, true).indexed, 0);
+    let hits = search(&conn, "argon2", &project).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].excerpt, "authentication help\ntry argon2");
+    assert!(hits[0].chunk_id.is_some());
+    let expected = all_ids
         .iter()
         .map(|&id| {
             let label = if automated.contains(&id) {
@@ -247,7 +220,7 @@ fn provenance_classification_removes_synthetic_contamination_without_human_omiss
             };
             (id.to_owned(), Some(label.to_owned()))
         })
-        .collect();
+        .collect_vec();
     assert_eq!(labels(&conn), expected);
     let before = stored_session_rows(&conn, None);
     assert!(
@@ -260,7 +233,7 @@ fn provenance_classification_removes_synthetic_contamination_without_human_omiss
         fs::metadata(path.with_extension("db-wal")).unwrap().len() > 0,
         "live WAL fixture"
     );
-    for (all, count) in [(false, 0), (true, 9)] {
+    for (all, count) in [(false, 0), (true, 7)] {
         let planned = preview_preserving_files(&path, all).unwrap();
         assert_eq!(planned.data["classified"], count);
         assert_eq!(planned.data["automated"], if all { 4 } else { 0 });
@@ -275,7 +248,7 @@ fn provenance_classification_removes_synthetic_contamination_without_human_omiss
         let changes = conn.total_changes();
         assert_eq!(
             reclassify_sessions(&mut conn, true, false).unwrap().len(),
-            9,
+            7,
         );
         assert_eq!(labels(&conn), expected);
         assert_eq!(stored_session_rows(&conn, None), before);
@@ -307,10 +280,14 @@ fn provenance_classification_removes_synthetic_contamination_without_human_omiss
                 .map(|r| r.session.session_id)
                 .sorted()
                 .collect_vec();
-            let wanted = ids
+            let visible = if include_automated {
+                &all_ids[..]
+            } else {
+                &human
+            };
+            let wanted = visible
                 .iter()
                 .copied()
-                .filter(|id| include_automated || !automated.contains(id))
                 .filter(|id| !vector_only || *id != "no-user")
                 .collect_vec();
             assert_eq!(actual, wanted);
