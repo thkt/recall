@@ -63,6 +63,12 @@ const DEFAULT_LIMIT: usize = 10;
 #[derive(Clone, Debug, clap::Parser)]
 #[group(skip)]
 pub struct SearchOptions {
+    #[arg(
+        long,
+        help = "Search replies to a question containing this literal text (text search only)"
+    )]
+    pub question: Option<String>,
+
     /// Filter by project path (prefix match)
     #[arg(long)]
     pub project: Option<String>,
@@ -163,7 +169,7 @@ fn find_keyword_sessions(
     now_ms: i64,
 ) -> Result<KeywordSessions> {
     let mut found = KeywordSessions {
-        hits: TextHits::matches(conn, fts_query),
+        hits: TextHits::matches(conn, fts_query, opts.question.as_deref()),
         ..Default::default()
     };
     let hits = &mut found.hits;
@@ -415,7 +421,7 @@ pub fn search_with_loader<'e, E: Deref<Target = dyn Embed + 'e>, F: FnOnce() -> 
         Query::Empty => return Ok(SearchOutcome::default()),
         Query::Text { keyword, semantic } => (keyword, semantic),
     };
-    let loading = match semantic {
+    let loading = match semantic.filter(|_| opts.question.is_none()) {
         Some(text) => has_vectors(conn).map(|present| present.then(|| (text, start_loading()))),
         None => Ok(None),
     };

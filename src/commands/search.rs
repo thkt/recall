@@ -64,6 +64,14 @@ impl SearchArgs {
             }
             id.map_or(CurrentSession::Ignore, CurrentSession::Exclude)
         };
+        if let Some(question) = &self.options.question
+            && (question.trim().is_empty()
+                || self.query.as_deref().is_none_or(|q| q.trim().is_empty()))
+        {
+            return Err(RecallError::Usage(
+                "--question requires both question text and a reply query".into(),
+            ));
+        }
         Ok((self.query, self.options))
     }
 }

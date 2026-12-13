@@ -27,6 +27,7 @@ macro_rules! offline {
 offline!(
     check_queries,
     query_edges,
+    question_scope,
     inspect_windows,
     inspect_references,
     reject_old_index,

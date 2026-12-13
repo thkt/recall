@@ -152,6 +152,10 @@ pub(crate) enum KeywordQuery {
 }
 
 impl KeywordQuery {
+    pub fn literal(text: &str) -> Self {
+        Node::Term(text).compile_branch()
+    }
+
     pub fn snippet_query(&self) -> Cow<'_, str> {
         match self {
             Self::Fts(expr)

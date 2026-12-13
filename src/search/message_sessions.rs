@@ -51,9 +51,30 @@ impl TextHits {
         self.first_error.get_or_insert(error);
     }
 
-    pub(super) fn matches(conn: &Connection, queries: &[KeywordQuery]) -> Self {
+    pub(super) fn matches(
+        conn: &Connection,
+        queries: &[KeywordQuery],
+        question: Option<&str>,
+    ) -> Self {
         let mut hits = Self::default();
-        let result = if queries.len() > 1 && queries.iter().any(|q| !q.ranked()) {
+        let ranked = queries.iter().all(KeywordQuery::ranked);
+        let question = question.map(KeywordQuery::literal);
+        let scope = question.as_ref().map(|query| {
+            let (predicate, params) = query.condition();
+            let row = if ranked { "+rowid" } else { "rowid" };
+            let sql = format!(
+                " AND role = 'assistant' AND {row} IN (
+                SELECT a.rowid FROM (SELECT rowid AS id, session_id FROM messages
+                    WHERE role = 'user' AND {predicate}) q
+                JOIN qa_chunks c ON c.session_id = q.session_id AND c.src_rowid_lo = q.id
+                JOIN messages a ON a.session_id = q.session_id
+                    AND a.rowid > q.id AND a.rowid <= c.src_rowid_hi
+            )"
+            );
+            (sql, params.collect::<Vec<_>>())
+        });
+        let (suffix, values) = scope.unwrap_or_default();
+        let result = if queries.len() > 1 && !ranked {
             let mut args: Vec<&String> = Vec::new();
             let cases = queries
                 .iter()
@@ -70,13 +91,15 @@ impl TextHits {
                     }
                 })
                 .join(" ");
-            let sql = format!("SELECT rowid, -1.0, session_id, CASE {cases} END FROM messages");
-            hits.read_matches(conn, &sql, &args)
+            let sql = format!(
+                "SELECT rowid, -1.0, session_id, CASE {cases} END FROM messages WHERE 1{suffix}"
+            );
+            hits.read_matches(conn, &sql, args.iter().chain(&values))
         } else {
             queries.iter().enumerate().try_for_each(|(branch, query)| {
                 let (predicate, params) = query.condition();
-                let sql = format!("SELECT rowid, coalesce(rank, -1.0), session_id, {branch} FROM messages WHERE {predicate}");
-                hits.read_matches(conn, &sql, params)
+                let sql = format!("SELECT rowid, coalesce(rank, -1.0), session_id, {branch} FROM messages WHERE {predicate}{suffix}");
+                hits.read_matches(conn, &sql, params.chain(values.iter().copied()))
             })
         };
         if let Err(error) = result {

@@ -324,6 +324,35 @@ def query_edges():
         db.chmod(0o644)
 
 
+def question_scope():
+    for sid, pairs in {
+        "target": [("別件", "確定"), ("Orion 設定", "前" * 2000 + "42日で確定")],
+        "other": [("Orion 設定", "保留"), ("別件", "確定")],
+        "self": [("Orion 設定 確定", "保留")],
+        "wild": [("A% plan", "確定")],
+        "near": [("AB plan", "確定")],
+    }.items():
+        with (claude / f"{sid}.jsonl").open("w") as f:
+            for pair in pairs:
+                for role, text in zip(("user", "assistant"), pair):
+                    print(json.dumps({"type": role, "message": {"content": text}}), file=f)
+    invoke("index")
+    for key in ["orion", "設定", "Orion 設定"]:
+        [hit] = invoke("search", "確定", "--question", key, "--limit", "1")["results"]
+        assert hit["session_id"] == "target"
+        messages = invoke(*hit["inspect"].split()[1:])["messages"]
+        assert [m["text"] for m in messages] == ["Orion 設定", "前" * 2000 + "42日で確定"]
+    for query in ["確定", "(missing AND no) OR 確定"]:
+        [hit] = invoke("search", query, "--question", "A%")["results"]
+        assert hit["session_id"] == "wild"
+    [hit] = invoke("search", "日で確定", "--question", "Orion")["results"]
+    assert hit["session_id"] == "target"
+    assert not invoke("search", "確定 NOT 42", "--question", "Orion")["results"]
+    assert not invoke("search", "確定", "--question", "absent")["results"]
+    invoke("search", "確定", "--question", " ", code=64)
+    invoke("search", "--file", "a", "--question", "Orion", code=64)
+
+
 def inspect_windows():
     decision = "背景の説明。" * 180 + "結論は認証を OAuth に統一する。"
     bodies = ["plain", "\x1b[31mred\x1b[0m", "\x1b]0;hello\x07abc", "界" * 4001, decision]

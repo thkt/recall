@@ -61,6 +61,10 @@ fn tied_search_rows_keep_their_order_fields_excerpts_and_inspect_commands() {
     seed_unrecorded_vector(&conn, 42, "previous owner");
     run().assert_clean_output(&markdown, &data);
     conn.batch("UPDATE qa_chunks SET embedded = 1 WHERE id = 42");
+    let mut replies = search_command("authentication");
+    replies.options.question = Some("authentication".into());
+    let scoped = run_search_with(replies, &path, no_load).unwrap();
+    assert_eq!(scoped.data["results"], serde_json::json!([]));
     let out = run_search_with(search_command("authentication"), &path, || {
         Err(DegradedReason::NotInstalled)
     })

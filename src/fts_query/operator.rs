@@ -195,7 +195,7 @@ impl Node<'_> {
             .collect()
     }
 
-    fn compile_branch(self) -> KeywordQuery {
+    pub(super) fn compile_branch(self) -> KeywordQuery {
         let mut terms = Vec::new();
         let ranked = self.ranked_terms(&mut terms);
         let mut params = Vec::new();
