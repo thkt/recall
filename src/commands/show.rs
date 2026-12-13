@@ -39,19 +39,18 @@ fn render_messages(
         (*w.bounds.start(), *w.bounds.end(), w.radius)
     });
     let mut stmt = conn.prepare(
-        "WITH preceding AS (
-            SELECT rowid AS id FROM messages WHERE session_id = ?1 AND rowid < ?2
-            ORDER BY rowid DESC LIMIT ?4
+        "WITH owned AS NOT MATERIALIZED (
+            SELECT id, c1 AS role, c2 AS text FROM messages_content WHERE c0 = ?1
+         ), preceding AS (
+            SELECT id FROM owned WHERE id < ?2 ORDER BY id DESC LIMIT ?4
          ), following AS (
-            SELECT rowid AS id FROM messages WHERE session_id = ?1 AND rowid > ?3
-            ORDER BY rowid LIMIT ?4
+            SELECT id FROM owned WHERE id > ?3 ORDER BY id LIMIT ?4
          )
-         SELECT rowid, role, text FROM messages
-         WHERE session_id = ?1 AND rowid BETWEEN ?2 AND ?3
+         SELECT id, role, text FROM owned WHERE id BETWEEN ?2 AND ?3
          UNION ALL
-         SELECT rowid, role, text FROM messages
-         WHERE rowid IN (SELECT id FROM preceding UNION ALL SELECT id FROM following)
-         ORDER BY rowid",
+         SELECT id, role, text FROM owned
+         WHERE id IN (SELECT id FROM preceding UNION ALL SELECT id FROM following)
+         ORDER BY id",
     )?;
     let mut rows = stmt.query(rusqlite::params![session_id, lo, hi, radius])?;
     let mut messages = Vec::new();

@@ -1,6 +1,6 @@
 use crate::embedding::{EMBEDDING_DIMS, Embed, EmbedError};
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     array,
     fs::File,
@@ -13,7 +13,14 @@ use std::{
 use tokenizers::Tokenizer;
 
 const WEIGHTS_TENSOR: &str = "embedding.weight";
-const UNKNOWN_TOKEN: &str = "[UNK]";
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub enum Encoder {
+    #[serde(rename = "recall-static-safetensors-f16-v1")]
+    F16,
+    #[serde(rename = "recall-static-safetensors-f32-v1")]
+    F32,
+}
 
 #[derive(Deserialize)]
 struct TensorInfo {
@@ -22,11 +29,16 @@ struct TensorInfo {
     data_offsets: [u64; 2],
 }
 
-type WeightRow = [u16; EMBEDDING_DIMS];
+enum Weights {
+    F16 {
+        rows: Vec<[u16; EMBEDDING_DIMS]>,
+        halves: Vec<f32>,
+    },
+    F32(Vec<[f32; EMBEDDING_DIMS]>),
+}
 
 pub struct StaticEmbedding {
-    rows: Vec<WeightRow>,
-    halves: Vec<f32>,
+    weights: Weights,
     unknown: u32,
     tokenizer: Tokenizer,
 }
@@ -43,7 +55,23 @@ fn f16_to_f32(bits: u16) -> f32 {
     if negative { -magnitude } else { magnitude }
 }
 
-fn read_rows(path: &Path) -> Result<Vec<WeightRow>> {
+fn read_rows<T, const N: usize>(
+    mut file: impl Read,
+    vocab: usize,
+    width: usize,
+    decode: fn([u8; N]) -> T,
+) -> Result<Vec<[T; EMBEDDING_DIMS]>> {
+    let mut row = vec![0; width * N];
+    let mut rows = Vec::with_capacity(vocab);
+    for _ in 0..vocab {
+        file.read_exact(&mut row)?;
+        let (cells, _) = row.as_chunks::<N>();
+        rows.push(array::from_fn(|i| decode(cells[i])));
+    }
+    Ok(rows)
+}
+
+fn read_weights(path: &Path, encoder: Encoder, unknown: u32) -> Result<Weights> {
     let mut file = BufReader::with_capacity(1 << 20, File::open(path)?);
     let mut length = [0; 8];
     file.read_exact(&mut length)?;
@@ -64,43 +92,58 @@ fn read_rows(path: &Path) -> Result<Vec<WeightRow>> {
     let [vocab, width] = info.shape[..] else {
         anyhow::bail!("{WEIGHTS_TENSOR} must be a matrix, not {:?}", info.shape);
     };
+    let (dtype, bytes) = match encoder {
+        Encoder::F16 => ("F16", 2),
+        Encoder::F32 => ("F32", 4),
+    };
     ensure!(
-        info.dtype == "F16" && width >= EMBEDDING_DIMS && vocab > 0,
-        "{WEIGHTS_TENSOR} must be F16 with at least {EMBEDDING_DIMS} columns, not {} {:?}",
+        info.dtype == dtype && width >= EMBEDDING_DIMS && vocab > 0,
+        "{WEIGHTS_TENSOR} must be {dtype} with at least {EMBEDDING_DIMS} columns, not {} {:?}",
         info.dtype,
         info.shape
     );
-    let [start, end] = info.data_offsets;
     ensure!(
-        end.checked_sub(start) == u64::try_from(vocab * width * 2).ok(),
+        usize::try_from(unknown)? < vocab,
+        "unknown token is outside the weights"
+    );
+    let [start, end] = info.data_offsets;
+    let size = vocab
+        .checked_mul(width)
+        .and_then(|n| n.checked_mul(bytes))
+        .context("weight matrix size overflow")?;
+    ensure!(
+        end.checked_sub(start) == Some(u64::try_from(size)?),
         "{WEIGHTS_TENSOR} offsets do not match its shape"
     );
+    let data_len = file
+        .get_ref()
+        .metadata()?
+        .len()
+        .saturating_sub(8 + u64::try_from(header_len)?);
+    ensure!(end <= data_len, "weight data is truncated");
     io::copy(&mut (&mut file).take(start), &mut io::sink())?;
-    let mut row = vec![0; width * 2];
-    let mut rows = Vec::with_capacity(vocab);
-    for _ in 0..vocab {
-        file.read_exact(&mut row)?;
-        let (halves, _) = row.as_chunks::<2>();
-        rows.push(array::from_fn(|i| u16::from_le_bytes(halves[i])));
-    }
-    Ok(rows)
+    Ok(match encoder {
+        Encoder::F16 => Weights::F16 {
+            rows: read_rows(file, vocab, width, u16::from_le_bytes)?,
+            halves: (0..=u16::MAX).map(f16_to_f32).collect(),
+        },
+        Encoder::F32 => Weights::F32(read_rows(file, vocab, width, f32::from_le_bytes)?),
+    })
 }
 
 impl StaticEmbedding {
-    pub fn load(weights: &Path, tokenizer: &Path) -> Result<Self> {
-        let rows = read_rows(weights)?;
+    pub fn load(weights: &Path, tokenizer: &Path, encoder: Encoder) -> Result<Self> {
         let mut tokenizer = Tokenizer::from_file(tokenizer).map_err(anyhow::Error::from_boxed)?;
         tokenizer.with_padding(None);
+        let token = match encoder {
+            Encoder::F16 => "[UNK]",
+            Encoder::F32 => "<unk>",
+        };
         let unknown = tokenizer
-            .token_to_id(UNKNOWN_TOKEN)
-            .with_context(|| format!("tokenizer has no {UNKNOWN_TOKEN} token"))?;
-        ensure!(
-            usize::try_from(unknown)? < rows.len(),
-            "{UNKNOWN_TOKEN} is outside the weights"
-        );
+            .token_to_id(token)
+            .with_context(|| format!("tokenizer has no {token} token"))?;
         Ok(Self {
-            rows,
-            halves: (0..=u16::MAX).map(f16_to_f32).collect(),
+            weights: read_weights(weights, encoder, unknown)?,
             unknown,
             tokenizer,
         })
@@ -118,12 +161,18 @@ impl StaticEmbedding {
         let mut sum = vec![0.0_f32; EMBEDDING_DIMS];
         for &id in ids {
             let id = usize::try_from(id)?;
-            let row = self
-                .rows
-                .get(id)
-                .with_context(|| format!("token id {id} is outside the weights"))?;
-            for (total, &half) in sum.iter_mut().zip(row) {
-                *total += self.halves[usize::from(half)];
+            let missing = || format!("token id {id} is outside the weights");
+            match &self.weights {
+                Weights::F16 { rows, halves } => {
+                    for (total, &half) in sum.iter_mut().zip(rows.get(id).with_context(missing)?) {
+                        *total += halves[usize::from(half)];
+                    }
+                }
+                Weights::F32(rows) => {
+                    for (total, &value) in sum.iter_mut().zip(rows.get(id).with_context(missing)?) {
+                        *total += value;
+                    }
+                }
             }
         }
         let norm = sum.iter().map(|x| x * x).sum::<f32>().sqrt();

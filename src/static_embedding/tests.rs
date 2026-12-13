@@ -89,6 +89,7 @@ impl Fixture {
         StaticEmbedding::load(
             &self.dir.path().join("model.safetensors"),
             &self.dir.path().join("tokenizer.json"),
+            Encoder::F16,
         )
     }
 
@@ -217,7 +218,7 @@ fn malformed_weights_are_rejected_with_the_reason() {
         ),
         (
             safetensors(&tensor("F16", json!([4, WIDTH]), len), &data[..len - 1]),
-            "failed to fill whole buffer",
+            "weight data is truncated",
         ),
         (
             {
@@ -328,6 +329,7 @@ fn public_model_contract_matches_the_reference_int8_embeddings() {
     let model = StaticEmbedding::load(
         &root.join("model.safetensors"),
         &root.join("tokenizer.json"),
+        Encoder::F16,
     )
     .unwrap();
     for (text, hex) in REFERENCE_INT8 {
@@ -352,4 +354,38 @@ fn public_model_contract_matches_the_reference_int8_embeddings() {
         model.embed_query(ZERO_WIDTH_JOINER),
         Err(EmbedError::NoTokens)
     ));
+}
+
+#[test]
+fn japanese_weights_use_float_rows_and_the_sentencepiece_unknown_token() {
+    let fixture = Fixture::new(false);
+    let root = fixture.dir.path();
+    let mut data = vec![0u8; 4 * WIDTH * 4];
+    for (row, col, value) in [
+        (0, 0, 1.0_f32),
+        (1, 1, 3.0),
+        (2, 2, 4.0),
+        (1, EMBEDDING_DIMS, 8.0),
+    ] {
+        let offset = (row * WIDTH + col) * 4;
+        data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let tensor = json!({"dtype":"F32","shape":[4, WIDTH],"data_offsets":[0,data.len()]});
+    fs::write(root.join("model.safetensors"), safetensors(&tensor, &data)).unwrap();
+    fs::write(
+        root.join("tokenizer.json"),
+        tokenizer_json(false).to_string().replace("[UNK]", "<unk>"),
+    )
+    .unwrap();
+    let model = StaticEmbedding::load(
+        &root.join("model.safetensors"),
+        &root.join("tokenizer.json"),
+        Encoder::F32,
+    )
+    .unwrap();
+    let expected = unit(&[(1, 3.0), (2, 4.0)]);
+    assert_eq!(model.embed_query("hello world").unwrap(), expected);
+    assert_eq!(document(&model, "hello world"), expected);
+    assert_eq!(document(&model, ""), unit(&[(0, 1.0)]));
+    assert!(matches!(model.embed_query(""), Err(EmbedError::NoTokens)));
 }

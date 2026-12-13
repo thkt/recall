@@ -6,6 +6,7 @@ fn excerpt_prefers_a_unique_range_then_a_snippet_and_ignores_chunks_without_a_ra
     let message = "authentication middleware configuration";
     let snippet = "**authentication** **middlew**...";
     let mut expected = Vec::new();
+    let mut first_fragment = None;
     for (sid, ranges, excerpt) in [
         ("empty", 0, snippet),
         ("range-overlap", 2, snippet),
@@ -15,6 +16,9 @@ fn excerpt_prefers_a_unique_range_then_a_snippet_and_ignores_chunks_without_a_ra
     ] {
         let row = insert_user_session(&conn, sid, NOW_MS, message);
         let id = 10 * row;
+        if ranges > 1 {
+            first_fragment = Some(id);
+        }
         for i in 0..ranges {
             insert_chunk_over(&conn, id + i, sid, "ranged answer", row, row);
         }
@@ -33,14 +37,18 @@ fn excerpt_prefers_a_unique_range_then_a_snippet_and_ignores_chunks_without_a_ra
     let (results, warnings) =
         capture_warnings(|| search(&conn, "authentication middleware", &at_now()).unwrap());
     assert_eq!(sorted(found(&results)), expected);
+    let split = results
+        .iter()
+        .find(|h| h.session.session_id == "range-overlap")
+        .unwrap();
+    assert_eq!(split.turn.as_ref().map(|t| t.0), first_fragment);
     let failures: Vec<_> = warnings
         .lines()
         .filter(|line| line.contains("snippet extraction failed"))
         .collect();
     assert_eq!(failures.len(), 1, "{warnings}");
     assert!(
-        failures[0].contains("unreadable-range")
-            && failures[0].contains("at index: 0, name: MAX(c.content)"),
+        failures[0].contains("unreadable-range") && failures[0].contains("name: content"),
         "{warnings}"
     );
 }
@@ -114,7 +122,8 @@ fn an_unreadable_fts_snippet_falls_back_to_a_readable_vector_chunk_or_an_empty_e
     insert_session(&conn, "s", "claude", "/proj", NOW_MS);
     conn.batch("INSERT INTO messages(session_id,role,text) VALUES ('s','user',CAST(x'ff' AS TEXT) || ' needle')");
     insert_chunk(&conn, 7, "s", "nearest chunk");
-    let text = search(&conn, "needle", &at_now()).unwrap();
+    let (text, warnings) = capture_warnings(|| search(&conn, "needle", &at_now()).unwrap());
+    assert!(warnings.contains("snippet extraction failed"), "{warnings}");
     assert_eq!(found(&text), [("s", "", None)]);
     let hybrid = || hybrid_search(&conn, "needle");
     assert_eq!(found(&hybrid().results), [("s", "nearest chunk", Some(7))]);
@@ -319,4 +328,28 @@ fn identical_previews_show_where_the_replies_differ() {
             assert!(hit.excerpt.len() <= 512 && hit.chunk_id.is_some());
         }
     }
+}
+
+#[test]
+fn a_long_reply_keeps_its_own_match_and_reference_when_the_question_repeats_the_term() {
+    let (_dir, mut conn) =
+        db_with_messages(&[("s", "設定の変更は？"), ("other", "設定の変更は？")]);
+    let reply = format!("{}設定は維持する。{}", "前".repeat(300), "後".repeat(300));
+    conn.seed_message("s", "assistant", &reply);
+    conn.seed_message("other", "assistant", "別の設定");
+    index_chunks(&mut conn).unwrap();
+    let opts = SearchOptions {
+        question: Some("設定の変更".into()),
+        ..at_now()
+    };
+    let results = search(&conn, "設定", &opts).unwrap();
+    assert_eq!(results.len(), 2);
+    let hit = results
+        .iter()
+        .find(|h| h.session.session_id == "s")
+        .unwrap();
+    assert!(hit.excerpt.contains("設定は維持する。"));
+    assert!(hit.excerpt.len() <= 512);
+    assert!(hit.chunk_id.is_some());
+    assert_eq!(hit.turn.as_ref().map(|turn| turn.0), hit.chunk_id);
 }

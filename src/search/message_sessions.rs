@@ -1,7 +1,7 @@
 use crate::fts_query::KeywordQuery;
 use std::collections::HashMap;
 
-use rusqlite::{Connection, limits::Limit};
+use rusqlite::{Connection, limits::Limit, types::ValueRef};
 
 use crate::db::json_ids;
 
@@ -45,17 +45,12 @@ impl TextHits {
         }
     }
 
-    pub(super) fn record_error(&mut self, error: rusqlite::Error) {
-        self.errors += 1;
-        self.first_error.get_or_insert(error);
-    }
-
-    pub(super) fn matches(
+    pub(super) fn collect_matches(
+        &mut self,
         conn: &Connection,
         queries: &[KeywordQuery],
         question: Option<&str>,
-    ) -> Self {
-        let mut hits = Self::default();
+    ) {
         let ranked = queries.iter().all(KeywordQuery::ranked);
         let question = question.map(KeywordQuery::literal);
         let shared = ranked && queries.len() > 1 && question.is_some();
@@ -64,18 +59,96 @@ impl TextHits {
             .map(|q| q.reply_scope(ranked, shared))
             .unwrap_or_default();
         let result = if queries.len() > 1 && (!ranked || shared) {
-            hits.batched_matches(conn, queries, &scope, &values, ranked)
+            self.batched_matches(conn, queries, &scope, &values, ranked)
         } else {
             queries.iter().enumerate().try_for_each(|(branch, query)| {
                 let (predicate, params) = query.condition();
                 let sql = format!("SELECT rowid, coalesce(rank, -1.0), session_id, {branch} FROM messages WHERE {predicate}{scope}");
-                hits.read_matches(conn, &sql, params.chain(values.iter().copied()))
+                self.read_matches(conn, &sql, params.chain(values.iter().copied()))
             })
         };
         if let Err(error) = result {
-            hits.record_error(error);
+            self.errors += 1;
+            self.first_error.get_or_insert(error);
         }
-        hits
+    }
+
+    pub(super) fn collect_turns(
+        &mut self,
+        conn: &Connection,
+        terms: &[KeywordQuery],
+    ) -> rusqlite::Result<()> {
+        let (anchor, values) = terms[0].condition();
+        let mut args = values.collect::<Vec<_>>();
+        let mut hits = vec!["SELECT id, 1 AS mask, score FROM anchor".to_owned()];
+        let mut short = Vec::new();
+        for (i, term) in terms.iter().enumerate().skip(1) {
+            let (predicate, params) = term.condition();
+            args.extend(params);
+            if term.ranked() {
+                hits.push(format!(
+                    "SELECT rowid, 1 << {i}, rank FROM messages WHERE {predicate}"
+                ));
+            } else if short.is_empty() && i + 1 == terms.len() {
+                hits.push(format!(
+                    "SELECT rowid, 1 << {i}, 0.0 FROM scoped WHERE {predicate}"
+                ));
+            } else {
+                short.push(format!("(({predicate}) << {i})"));
+            }
+        }
+        if !short.is_empty() {
+            let mask = short.join(" | ");
+            hits.push(format!("SELECT rowid, {mask}, 0.0 FROM scoped"));
+        }
+        let hits = hits.join(" UNION ALL ");
+        let all = (1 << terms.len()) - 1;
+        let sql = format!(
+            "WITH anchor AS MATERIALIZED (
+                SELECT rowid AS id, session_id, coalesce(rank, 0.0) AS score FROM messages WHERE {anchor}
+            ), scoped AS NOT MATERIALIZED (
+                SELECT id AS rowid, c2 AS text
+                FROM messages_content WHERE c0 IN (SELECT session_id FROM anchor)
+            ), hits AS ({hits})
+            SELECT id, sum(mask), sum(score) FROM hits GROUP BY id HAVING sum(mask) > 0"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+        let mut matches = HashMap::new();
+        let mut anchors = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let mask: u32 = row.get(1)?;
+            if mask & 1 != 0 {
+                anchors.push(id);
+            }
+            matches.insert(id, (mask, row.get::<_, f64>(2)?));
+        }
+        if anchors.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, question FROM (
+                SELECT id, c0 AS session_id, c1 AS role, max(id) FILTER (WHERE c1 = 'user')
+                    OVER (PARTITION BY c0 ORDER BY id ROWS UNBOUNDED PRECEDING) AS question
+                FROM messages_content WHERE c0 IN (
+                    SELECT c0 FROM messages_content WHERE id IN (SELECT value FROM json_each(?))
+                )
+            ) WHERE role = 'assistant' AND question IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([json_ids(anchors.iter())])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            if let Some(&(reply, score)) = matches.get(&id)
+                && let Some(&(question, rank)) = matches.get(&row.get::<_, i64>(2)?)
+                && question | reply == all
+            {
+                let score = rank + score;
+                let rank = if score == 0.0 { -1.0 } else { score };
+                self.record_match(row.get_ref(1)?, id, rank, reply.trailing_zeros() as usize);
+            }
+        }
+        Ok(())
     }
 
     fn batched_matches(
@@ -142,13 +215,17 @@ impl TextHits {
             };
             let rowid = row.get(0)?;
             let rank = row.get(1)?;
-            match row.get_ref(2)?.as_str_or_null() {
-                Ok(Some(id)) => self.record(id, rowid, rank, branch as usize),
-                Ok(None) => self.has_null_id = true,
-                Err(_) => self.not_text_ids += 1,
-            }
+            self.record_match(row.get_ref(2)?, rowid, rank, branch as usize);
         }
         Ok(())
+    }
+
+    fn record_match(&mut self, session: ValueRef<'_>, rowid: i64, rank: f64, branch: usize) {
+        match session.as_str_or_null() {
+            Ok(Some(id)) => self.record(id, rowid, rank, branch),
+            Ok(None) => self.has_null_id = true,
+            Err(_) => self.not_text_ids += 1,
+        }
     }
 }
 

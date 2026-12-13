@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::{self, Write},
+    io::{self, BufRead, BufReader, Write},
     os::unix::process::ExitStatusExt,
     path::Path,
     process::{self, Command},
@@ -36,25 +36,12 @@ impl Event {
             return false;
         };
         let data = &output["data"];
-        match self.args.first().map(String::as_str) {
-            Some("search") => data["results"].as_array().is_some_and(|hits| {
-                hits.iter().any(|hit| {
-                    hit["session_id"] == session
-                        && hit["excerpt"]
-                            .as_str()
-                            .is_some_and(|s| s.replace("**", "").contains(quote))
-                })
-            }),
-            Some("show") => {
-                data["session_id"] == session
-                    && data["messages"].as_array().is_some_and(|messages| {
-                        messages
-                            .iter()
-                            .any(|m| m["text"].as_str().is_some_and(|s| s.contains(quote)))
-                    })
-            }
-            _ => false,
-        }
+        data["session_id"] == session
+            && data["messages"].as_array().is_some_and(|messages| {
+                messages
+                    .iter()
+                    .any(|m| m["text"].as_str().is_some_and(|s| s.contains(quote)))
+            })
     }
 }
 
@@ -76,66 +63,70 @@ struct Cost {
     ms: f64,
 }
 
-#[derive(Serialize)]
-struct TaskScore {
+#[derive(Default, Serialize)]
+struct TaskScore<'a> {
     correct: bool,
     supported: bool,
     #[serde(flatten)]
     cost: Cost,
+    #[serde(skip)]
+    ns: u128,
+    #[serde(skip)]
+    citation: Option<(&'static str, &'a str)>,
 }
 
-fn score(events: &[Event], answers: &Value) -> Result<Value> {
+fn score_trace(trace: impl BufRead, answers: &Value) -> Result<Value> {
     let answers = answers
         .as_object()
         .filter(|map| !map.is_empty() && map.keys().all(|k| valid_task(k)))
         .context("Expected a nonempty object keyed by task number")?;
     let mut tasks = BTreeMap::new();
-    let mut total = Cost::default();
     for task in &TASKS {
-        let mut ns = 0u64;
-        let mut cost = Cost::default();
-        let mut rows = events.iter().filter(|e| e.task == task.id);
-        for event in rows.clone() {
-            match event.args.first().map(String::as_str) {
-                Some("search") => cost.search += 1,
-                Some("show") => cost.show += 1,
-                _ => anyhow::bail!("Invalid trace command"),
+        let mut row = TaskScore::default();
+        if let Some(reply) = answers.get(task.id) {
+            let [answer, sid, quote] =
+                <[&str; 3]>::deserialize(reply).context("Expected [answer, session_id, quote]")?;
+            row.correct = answer == task.answer;
+            if row.correct && sid == task.session && quote.contains(task.fact) {
+                row.citation = Some((task.session, quote));
             }
-            cost.errors += usize::from(event.code != 0);
-            for text in [&event.stdout, &event.stderr] {
-                cost.chars += text.chars().count();
-                cost.bytes += text.len();
-            }
-            ns += event.ns;
         }
-        cost.ms = round_ms(ns as f64 / 1e6);
+        tasks.insert(task.id, row);
+    }
+
+    for line in trace.lines() {
+        let event: Event = serde_json::from_str(&line?)?;
+        let Some(row) = tasks.get_mut(event.task.as_str()) else {
+            continue;
+        };
+        match event.args.first().map(String::as_str) {
+            Some("search") => row.cost.search += 1,
+            Some("show") => {
+                row.cost.show += 1;
+                if let Some((session, quote)) = row.citation {
+                    row.supported = row.supported || event.contains(session, quote);
+                }
+            }
+            _ => anyhow::bail!("Invalid trace command"),
+        }
+        row.cost.errors += usize::from(event.code != 0);
+        for text in [&event.stdout, &event.stderr] {
+            row.cost.chars += text.chars().count();
+            row.cost.bytes += text.len();
+        }
+        row.ns += u128::from(event.ns);
+    }
+
+    let mut total = Cost::default();
+    for row in tasks.values_mut() {
+        let cost = &mut row.cost;
+        cost.ms = round_ms(row.ns as f64 / 1e6);
         total.search += cost.search;
         total.show += cost.show;
         total.errors += cost.errors;
         total.chars += cost.chars;
         total.bytes += cost.bytes;
         total.ms += cost.ms;
-        let (correct, supported) = if let Some(reply) = answers.get(task.id) {
-            let [answer, sid, quote] =
-                <[&str; 3]>::deserialize(reply).context("Expected [answer, session_id, quote]")?;
-            let quote = quote.replace("**", "");
-            let correct = answer == task.answer;
-            let supported = correct
-                && sid == task.session
-                && quote.contains(task.fact)
-                && rows.any(|e| e.contains(sid, &quote));
-            (correct, supported)
-        } else {
-            (false, false)
-        };
-        tasks.insert(
-            task.id,
-            TaskScore {
-                correct,
-                supported,
-                cost,
-            },
-        );
     }
     total.ms = round_ms(total.ms);
     let mut report = json!(total);
@@ -161,7 +152,7 @@ fn recall(root: &Path) -> Command {
 fn init(root: &Path, binary: &str) -> Result<()> {
     fs::create_dir(root)?;
     fs::copy(binary, root.join("recall"))?;
-    let count = fixtures::seed(&root.join("input"))?;
+    let count = fixtures::seed(root)?;
     let result = recall(root).arg("index").output()?;
     ensure!(
         result.status.success(),
@@ -195,8 +186,8 @@ const HELP: &str = r#"AIによる会話復元の評価
   agent DIR TASK show SESSION_ID [OPTIONS]
   agent DIR score < answers.json
 
-DIR は評価用ディレクトリ、TASK は問番号（1〜6）です。
-15件の合成会話から、似た案件、撤回、保留、環境の違い、長文の途中や分割された発言に関する6問を調べます。埋め込みモデルは使いません。
+DIR は評価用ディレクトリ、TASK は問番号（1〜10）です。
+Claude Code と Codex の合成21会話を使います。会話内や別の日の変更、改名、言い換えも調べます。埋め込みモデルは使いません。
 
 リポジトリ直下でビルドし、評価ごとに新しいディレクトリを使います。
   cargo build --locked --bin recall --example agent
@@ -210,13 +201,12 @@ init は質問をJSONで表示します。新しい会話で評価者に渡す�
   target/debug/examples/agent "$run" score < answers.json
 
 回答は {"1":["答え","セッションID","根拠の一文"]} の形式で1問以上必要です。
-空の入力、不正なJSON、範囲外の問番号、形式の違う回答は拒否します。省略した問は不正解で、分母は常に6問です。
+空の入力、不正なJSON、範囲外の問番号、形式の違う回答は拒否します。省略した問は不正解で、分母は常に10問です。
 
 結果の読み方
   correct    答えが一致した問数。
-  supported  正答のうち、会話IDも一致し、その問で取得した同じ会話の抜粋か発言に引用全体があり、
-             引用が正解の文を含む問数。検索抜粋と引用の強調記号（**）は無視します。
-             前後の文を含む引用も認めます。抜粋が途中で切れていたら show で確認します。
+  supported  正答のうち会話IDも一致し、正解の文を含む引用全体が、その問で成功した show の
+             同じ会話の一発言にある問数。検索抜粋は採点に使いません。旧版とは直接比較できません。
   search, show  失敗を含む実行回数。実行前に拒否した入力は除きます。
   errors     終了コードが非ゼロの回数。
   chars, bytes  標準出力と標準エラーの合計文字数とUTF-8バイト数。トークン数は測りません。
@@ -224,7 +214,7 @@ init は質問をJSONで表示します。新しい会話で評価者に渡す�
 
 trace.jsonl に各回の問番号、引数、標準出力、標準エラー、終了コード、実行時間を記録します。
 比較時はモデル、依頼文、ビルド設定を揃え、実行順を入れ替えて繰り返します。
-固定6問の得点を実運用の正答率として扱わないでください。
+固定10問の得点を実運用の正答率として扱わないでください。
 採点処理のテストは cargo test --locked --example agent で実行できます。"#;
 
 fn prompt(binary: &Path, root: &Path) -> Result<String> {
@@ -243,11 +233,14 @@ fn prompt(binary: &Path, root: &Path) -> Result<String> {
         r#"各問を独立に調べ、根拠を確認できたら終了してください。使えるのは次の2つのコマンドだけです。問番号は各質問の番号に置き換えてください。
 {prefix} 問番号 search '語'
 {prefix} 問番号 show セッションID
-inspect の recall を必ず上記の接頭部と問番号に置き換え、指定されたオプションを付けてください。
+検索の抜粋は対象や環境で候補を絞るために使い、根拠は show で確認してください。複数語は同じ発言内で照合されます。根拠が足りなければ、まず候補に出た固有名や同義語を単独で検索し、それでも不明で元の検索が10件なら --limit 20 で再検索してください。
+改名が原文で分かったら、旧名で答えが見つかっても新名称だけで再検索し、同じ対象の続きか確認してください。
+特定のやり取りだけを確かめるときは、inspect の recall を上記のコマンドと問番号に置き換え、show 以降の引数をそのまま使ってください。
+最終判断や現状を問われたとき、候補が食い違うとき、根拠が足りないときは、該当する候補ごとに show セッションID で会話全体を読み、日付と訂正・撤回を確認してください。提案と決定を区別してください。
 他のファイルやコードは読まず、JSONだけで回答してください。
 形式は {{"1":["答え","セッションID","根拠の一文"]}} です。
 答えは単位込みの値か名詞のみ、保留は「未決定」、不明は「不明」としてください。
-各問で実際に取得した原文から句点まで一文を正確に引用してください。
+各問で実際に取得した原文から答えの根拠となる一文を単位も含めて句点まで正確に引用してください。
 
 {questions}"#
     ))
@@ -282,15 +275,12 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if action == "score" {
-        let events = fs::read_to_string(trace)?
-            .lines()
-            .map(serde_json::from_str)
-            .collect::<Result<Vec<Event>, _>>()?;
+        let trace = BufReader::new(fs::File::open(trace)?);
         let answers =
             serde_json::from_reader(io::stdin().lock()).context("Invalid answers JSON")?;
         println!(
             "{}",
-            serde_json::to_string_pretty(&score(&events, &answers)?)?
+            serde_json::to_string_pretty(&score_trace(trace, &answers)?)?
         );
         return Ok(());
     }

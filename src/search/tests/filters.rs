@@ -259,3 +259,40 @@ fn duplicate_metadata_counts_each_keyword_row_but_displays_the_owner_once() {
     insert_chunk(&conn, 2, "shared", q);
     assert_outcome(&hybrid_search(&conn, q), &["shared", "other"], COMPLETE);
 }
+
+#[test]
+fn semantic_search_filters_before_the_cutoff_and_expands_repeated_candidates() {
+    let (_dir, conn) = setup_test_db();
+    insert_session(&conn, "noise", "codex", "/other", NOW_MS);
+    insert_session(&conn, "target", "claude", "/project", NOW_MS);
+    for i in 1..=VEC_CANDIDATE_COUNT {
+        insert_chunk(&conn, i as i64, "noise", "refund");
+    }
+    insert_chunk(
+        &conn,
+        1 + SQLITE_VEC_VEC0_K_MAX as i64,
+        "target",
+        "reimbursement",
+    );
+    let model = MockEmbedder::new();
+    let check = |opts: SearchOptions, expected: &[&str]| {
+        let out = search_with_embedder(&conn, "refund", &opts, Some(&model)).unwrap();
+        assert_outcome(&out, expected, (false, false));
+        assert_eq!(out.results.last().unwrap().excerpt, "reimbursement");
+    };
+    check(at_now(), &["noise", "target"]);
+    let tx = conn.unchecked_transaction().unwrap();
+    for i in VEC_CANDIDATE_COUNT + 1..=SQLITE_VEC_VEC0_K_MAX {
+        insert_chunk(&tx, i as i64, "noise", "refund");
+    }
+    tx.commit().unwrap();
+    check(
+        SearchOptions {
+            project: Some("/project".into()),
+            ..at_now()
+        },
+        &["target"],
+    );
+    mark_automated(&conn, &["noise"]);
+    check(at_now(), &["target"]);
+}

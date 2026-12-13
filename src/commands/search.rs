@@ -23,6 +23,9 @@ pub(crate) struct SearchArgs {
     #[arg(required_unless_present = "file")]
     pub(crate) query: Option<String>,
 
+    #[arg(long, conflicts_with_all = ["question", "partial"], help = "Match all 2–16 distinct plain terms across a question and one reply, at least one on each side (text only)")]
+    pub(crate) turn: bool,
+
     #[command(flatten)]
     pub(crate) options: search::SearchOptions,
 
@@ -81,6 +84,10 @@ pub(crate) fn run_search_with(
     db_path: &Option<PathBuf>,
     load_embedder: impl FnOnce() -> EmbedderLoad + Send,
 ) -> Result<CommandOutput> {
+    let turn = args
+        .turn
+        .then(|| search::Query::turn(args.query.as_deref().unwrap_or_default()))
+        .transpose()?;
     let (query, options) = args.into_query(env::var("CLAUDE_CODE_SESSION_ID").ok())?;
     let path = resolve_db_path(db_path)?;
 
@@ -96,7 +103,10 @@ pub(crate) fn run_search_with(
         return Ok(search_idle_output().with_degraded_note(index.stale_note));
     }
 
-    let query = search::Query::parse(query.as_deref())?;
+    let query = match turn {
+        Some(turn) => turn,
+        None => search::Query::parse(query.as_deref())?,
+    };
     let mut notes = Vec::new();
     let outcome = thread::scope(|scope| {
         search::search_with_loader(conn, &query, &options, || {

@@ -166,3 +166,57 @@ fn loader_panics_are_not_silenced() {
         panic!("model load panicked")
     });
 }
+
+#[test]
+fn a_literal_name_skips_the_model_but_plain_search_can_find_a_renamed_decision() {
+    let (_dir, path) = command_index(|conn| {
+        conn.seed_session("old");
+        conn.seed_session("new");
+        conn.seed_message("old", "user", "Orion closes at 18:00");
+        conn.seed_message("new", "user", "Atlas now closes at 16:00");
+        conn.batch("INSERT INTO qa_chunks (id, session_id, content) VALUES (1, 'new', 'Atlas now closes at 16:00')");
+        seed_text_vector(conn, 1, "Orion");
+    });
+    let path = Some(path);
+    let quoted = run_search_with(search_command(r#""Orion""#), &path, no_load).unwrap();
+    assert!(!quoted.degraded);
+    let hits = quoted.data["results"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["session_id"], "old");
+
+    let plain = run_search_with(search_command("Orion"), &path, mock_loader).unwrap();
+    assert!(!plain.degraded);
+    let hits = plain.data["results"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().any(|h| h["session_id"] == "old"));
+    assert!(
+        hits.iter()
+            .any(|h| h["session_id"] == "new" && h["excerpt"] == "Atlas now closes at 16:00")
+    );
+}
+
+#[test]
+fn turn_matches_require_text_even_when_an_unrelated_vector_matches() {
+    let query = "Orion approved";
+    let (_dir, path) = command_index(|conn| {
+        conn.seed_session("pair");
+        conn.seed_session("vector");
+        conn.seed_message("pair", "user", "Orion");
+        conn.seed_message("pair", "assistant", "approved");
+        conn.batch(
+            "INSERT INTO qa_chunks (id, session_id, content) VALUES (1, 'vector', 'unrelated')",
+        );
+        seed_text_vector(conn, 1, query);
+    });
+    let path = Some(path);
+    let mut args = search_command(query);
+    args.turn = true;
+    let out = run_search_with(args, &path, no_load).unwrap();
+    assert!(!out.degraded);
+    let hits = out.data["results"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["session_id"], "pair");
+    assert_eq!(hits[0]["inspect"], "recall show pair");
+    let plain = run_search_with(search_command(query), &path, mock_loader).unwrap();
+    assert_eq!(plain.data["results"][0]["session_id"], "vector");
+}

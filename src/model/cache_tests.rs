@@ -1,4 +1,5 @@
 use super::*;
+use crate::static_embedding::Encoder;
 use crate::test_support::{files::write as seed, test_process, wait_for};
 use std::{
     io::ErrorKind,
@@ -111,7 +112,7 @@ fn cache_key_ignores_encoder_identity_but_separates_different_artifacts() {
         "0477fc9ddbff8cf5374f877d4c2fa015a5d7ec4061bd615fd745e7aca40e36eb"
     );
     let mut other = original.clone();
-    other.implementation = "other-implementation".into();
+    other.implementation = Encoder::F32;
     other.revision = "0".repeat(40);
     other.model_url.push_str("?mirror");
     assert_ne!(original.identity(), other.identity());
