@@ -376,6 +376,19 @@ def question_scope():
     invoke("index")
     check_reply(turns[:3])
 
+    with sqlite3.connect(db) as conn:
+        conn.executemany("INSERT INTO messages(session_id, role, text) VALUES (?, ?, ?)", [
+            ("target", "user", "Atlas"),
+            ("other", "assistant", "approved"),
+            ("target", "assistant", "approved"),
+            ("other", "user", "Atlas approved"),
+            ("other", "user", "別件"),
+            ("other", "assistant", "approved"),
+        ])
+    for query in ["approved", "ap", "(approved AND ok) OR ap"]:
+        hits = invoke("search", query, "--question", "Atlas")["results"]
+        assert [hit["session_id"] for hit in hits] == ["target"]
+
 
 def inspect_windows():
     decision = "背景の説明。" * 180 + "結論は認証を OAuth に統一する。"

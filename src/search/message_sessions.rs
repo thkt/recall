@@ -59,26 +59,10 @@ impl TextHits {
         let mut hits = Self::default();
         let ranked = queries.iter().all(KeywordQuery::ranked);
         let question = question.map(KeywordQuery::literal);
-        let scope = question.as_ref().map(|query| {
-            let (predicate, params) = query.condition();
-            let row = if ranked { "+rowid" } else { "rowid" };
-            let sql = format!(
-                " AND role = 'assistant' AND {row} IN (
-                    WITH questions AS MATERIALIZED (
-                        SELECT rowid AS id, session_id FROM messages WHERE role = 'user' AND {predicate}
-                    ), turns AS (
-                        SELECT rowid AS id, max(rowid) FILTER (WHERE role = 'user')
-                            OVER (PARTITION BY session_id ORDER BY rowid) AS question
-                        FROM messages
-                        WHERE rowid >= (SELECT min(id) FROM questions)
-                          AND session_id IN (SELECT session_id FROM questions)
-                    )
-                    SELECT id FROM turns WHERE question IN (SELECT id FROM questions)
-                )"
-            );
-            (sql, params.collect::<Vec<_>>())
-        });
-        let (suffix, values) = scope.unwrap_or_default();
+        let (suffix, values) = question
+            .as_ref()
+            .map(|q| q.reply_scope(ranked))
+            .unwrap_or_default();
         let result = if queries.len() > 1 && !ranked {
             let mut args: Vec<&String> = Vec::new();
             let cases = queries
@@ -140,6 +124,26 @@ impl TextHits {
 impl KeywordQuery {
     fn ranked(&self) -> bool {
         !matches!(self, Self::Filter { ranked: None, .. })
+    }
+
+    fn reply_scope(&self, ranked_answers: bool) -> (String, Vec<&String>) {
+        let (predicate, params) = self.condition();
+        let row = if ranked_answers { "+rowid" } else { "rowid" };
+        let sql = format!(
+            " AND role = 'assistant' AND {row} IN (
+                WITH questions AS MATERIALIZED (
+                    SELECT rowid AS id, session_id FROM messages WHERE role = 'user' AND {predicate}
+                ), turns AS (
+                    SELECT rowid AS id, max(rowid) FILTER (WHERE role = 'user')
+                        OVER (PARTITION BY session_id ORDER BY rowid ROWS UNBOUNDED PRECEDING) AS question
+                    FROM messages
+                    WHERE rowid >= (SELECT min(id) FROM questions)
+                      AND session_id IN (SELECT session_id FROM questions)
+                )
+                SELECT id FROM turns WHERE id > question AND question IN (SELECT id FROM questions)
+            )"
+        );
+        (sql, params.collect::<Vec<_>>())
     }
 
     fn condition(&self) -> (&str, impl Iterator<Item = &String>) {
