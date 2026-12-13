@@ -1,6 +1,6 @@
-use crate::db::turn_digest;
 use crate::{
     ansi, commands::ReadIndex, date::format_timestamp, envelope::CommandOutput, error::RecallError,
+    turn,
 };
 use anyhow::Result;
 use rusqlite::Connection;
@@ -90,13 +90,7 @@ fn show(
     );
     let mut data = serde_json::json!(session);
     let window = if let Some((id, expected)) = turn {
-        let changed = || {
-            RecallError::Usage("The indexed conversation changed. Run recall search again.".into())
-        };
-        let bounds = read::chunk_bounds(conn, &session.session_id, id)?.ok_or_else(changed)?;
-        if turn_digest(conn, &session.session_id, &bounds)?.as_deref() != Some(expected) {
-            return Err(changed().into());
-        }
+        let bounds = turn::verified_bounds(conn, &session.session_id, id, expected)?;
         let radius = window.clamp(0, 50);
         writeln!(markdown, "- chunk: {id}\n- window: {radius}")?;
         data["chunk"] = id.into();

@@ -1,7 +1,4 @@
-use itertools::Itertools;
-use sha2::{Digest, Sha256};
 use std::mem::transmute;
-use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -14,32 +11,6 @@ use rusqlite::ffi::{SQLITE_OK, sqlite3_auto_extension};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Params, Row, TransactionBehavior, types::FromSql,
 };
-
-pub(crate) fn turn_digest(
-    conn: &Connection,
-    session: &str,
-    bounds: &RangeInclusive<i64>,
-) -> Result<Option<String>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT role, text FROM messages WHERE session_id = ?1 AND rowid BETWEEN ?2 AND ?3 ORDER BY rowid"
-    )?;
-    let mut rows = stmt.query((session, bounds.start(), bounds.end()))?;
-    let mut hash = Sha256::new();
-    hash.update((session.len() as u64).to_be_bytes());
-    hash.update(session);
-    let mut found = false;
-    while let Some(row) = rows.next()? {
-        found = true;
-        for i in [0, 1] {
-            let Ok(value) = row.get_ref(i)?.as_str() else {
-                return Ok(None);
-            };
-            hash.update((value.len() as u64).to_be_bytes());
-            hash.update(value);
-        }
-    }
-    Ok(found.then(|| format!("{:02x}", hash.finalize().iter().format(""))))
-}
 
 pub(crate) fn execute_rows<P: Params>(
     stmt: &mut rusqlite::Statement<'_>,

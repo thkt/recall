@@ -7,7 +7,6 @@ use crate::{
 use anyhow::Result;
 use itertools::Itertools;
 use rusqlite::{Connection, OptionalExtension};
-use std::ops::RangeInclusive;
 use tracing::warn;
 
 pub(super) fn resolve_session(conn: &Connection, session_id: &str) -> Result<SessionData> {
@@ -46,31 +45,4 @@ pub(super) fn resolve_session(conn: &Connection, session_id: &str) -> Result<Ses
             )).into())
         }
     })?
-}
-
-pub(super) fn chunk_bounds(
-    conn: &Connection,
-    session_id: &str,
-    chunk_id: i64,
-) -> Result<Option<RangeInclusive<i64>>> {
-    let (chunk_session, lo, hi): (String, Option<i64>, Option<i64>) = conn
-        .query_row(
-            "SELECT session_id, src_rowid_lo, src_rowid_hi \
-         FROM qa_chunks WHERE id = ?1",
-            [chunk_id],
-            |row| row.try_into(),
-        )
-        .optional()?
-        .ok_or_else(|| RecallError::Usage(format!("No chunk found with id {chunk_id}")))?;
-
-    if chunk_session != session_id {
-        return Err(RecallError::Usage(format!(
-            "chunk {chunk_id} belongs to session '{}', not '{}'",
-            ansi::strip_control_chars(&chunk_session),
-            ansi::strip_control_chars(session_id)
-        ))
-        .into());
-    }
-
-    Ok(lo.zip(hi).map(|(lo, hi)| lo..=hi))
 }

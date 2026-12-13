@@ -456,6 +456,12 @@ def inspect_references():
     saved = inspect('"solar"')
     for cmd in [saved, inspect('"最終決定"')]:
         assert [m["text"] for m in invoke(*cmd)["messages"]] == ["solar", answer]
+    anchor = int(saved[saved.index("--chunk") + 1])
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE qa_chunks SET src_rowid_hi=src_rowid_hi+1 WHERE id=?", (anchor,))
+    assert inspect('"solar"') == ["show", "alpha"]
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE qa_chunks SET src_rowid_hi=src_rowid_hi-1 WHERE id=?", (anchor,))
     write(lunar, earlier, ("solar", answer + "撤回"), ("other", "end"))
     invoke("index")
     invoke(*saved, code=64)

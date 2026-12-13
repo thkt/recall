@@ -459,7 +459,7 @@ pub fn search_with_loader<'e, E: Deref<Target = dyn Embed + 'e>, F: FnOnce() -> 
             now_ms,
             Some(found.hits.session_ids_json()),
         )?,
-        results: excerpt::fetch_chunks(conn, keyword, &found.hits, sessions)?,
+        results: excerpt::search_results(conn, keyword, &found.hits, sessions)?,
         vec_degraded: vectors.is_err(),
         results_incomplete: metadata_incomplete
             || found.hits.errors > 0

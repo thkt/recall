@@ -4,6 +4,7 @@ use serde_json::json;
 use crate::commands::open_or_create_db;
 use crate::db;
 use crate::test_support::command_index;
+use crate::turn::{Anchor, reference};
 
 use super::*;
 
@@ -49,7 +50,7 @@ fn show_resolves_session_prefixes_and_renders_control_characters_in_all_views() 
             .as_object_mut()
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
-        let digest = turn_digest(&conn, "abc\x07-123", &(1..=2))
+        let (_, digest) = reference(&conn, "abc\x07-123", Anchor::Chunk(1))
             .unwrap()
             .unwrap();
         for (id, verbose, file) in [
@@ -118,7 +119,7 @@ fn only_displayed_messages_must_be_readable() {
     conn.seed_session("s1");
     conn.batch("INSERT INTO messages (rowid, session_id, role, text) VALUES (1, 's1', 'user', 'q'), (2, 's1', 'assistant', 'outside');
         INSERT INTO qa_chunks (id, session_id, content, src_rowid_lo, src_rowid_hi) VALUES (1, 's1', 'q', 1, 1);");
-    let digest = turn_digest(&conn, "s1", &(1..=1)).unwrap().unwrap();
+    let (_, digest) = reference(&conn, "s1", Anchor::Chunk(1)).unwrap().unwrap();
     let turn = Some((1, digest.as_str()));
     for (bad_row, column, index) in [(2, "role", 1), (2, "text", 2), (0, "text", 2)] {
         conn.run(
@@ -157,7 +158,7 @@ fn window_counts_session_messages_and_requires_a_matching_row() {
         INSERT INTO qa_chunks (id, session_id, content, src_rowid_lo, src_rowid_hi) VALUES
         (1, 's1', 'answer', 10, 10), (2, 's1', 'missing', 9, 9);",
     );
-    let digest = turn_digest(&conn, "s1", &(10..=10)).unwrap().unwrap();
+    let (_, digest) = reference(&conn, "s1", Anchor::Chunk(1)).unwrap().unwrap();
     let read = |id| show(&conn, "s1", Some((id, &digest)), 1, false);
     assert_eq!(
         read(1).unwrap().data["messages"],
