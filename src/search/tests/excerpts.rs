@@ -213,3 +213,22 @@ fn filtered_excerpts_follow_a_satisfied_branch_and_include_long_phrases() {
         assert!(hit.excerpt.len() <= 4096);
     }
 }
+
+#[test]
+fn an_unmatched_short_alternative_preserves_fts_highlighting() {
+    let long = format!("{} alpha beta {}", "猫".repeat(2000), "犬".repeat(2000));
+    let (_dir, conn) = db_with_messages(&[("short", "alpha beta"), ("long", &long)]);
+    let baseline = search(&conn, "alpha AND beta", &at_now()).unwrap();
+    assert_eq!(baseline.len(), 2);
+    for query in ["(alpha AND beta) OR 結論", "結論 OR (alpha AND beta)"] {
+        let hits = search(&conn, query, &at_now()).unwrap();
+        assert_eq!(hits.len(), baseline.len());
+        for hit in hits {
+            let original = baseline
+                .iter()
+                .find(|r| r.session.session_id == hit.session.session_id)
+                .unwrap();
+            assert_eq!(hit.excerpt, original.excerpt);
+        }
+    }
+}

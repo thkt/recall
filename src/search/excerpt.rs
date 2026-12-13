@@ -63,11 +63,8 @@ pub(super) fn fetch_chunks(
             let text = hits.sessions.get(session_id).and_then(|hit| {
                 let best = params![session_id, hit.best_row];
                 lookup(&mut ranged, best, session_id).or_else(|| {
-                    let query = match queries {
-                        [single] => single,
-                        _ => &queries[hit.first_branch],
-                    };
-                    if let Some(terms) = query.terms(hit.first_branch) {
+                    let query = &queries[hit.first_branch];
+                    if let KeywordQuery::Filter { terms, .. } = query {
                         let (text, _) = lookup(&mut message, [hit.first_row], session_id)?;
                         if let Some(excerpt) = filtered_excerpt(text, terms) {
                             return Some((excerpt, None));
@@ -75,10 +72,7 @@ pub(super) fn fetch_chunks(
                     }
                     lookup(
                         &mut snippet,
-                        params![
-                            query.snippet_query(hit.first_branch).as_ref(),
-                            hit.first_row
-                        ],
+                        params![query.snippet_query().as_ref(), hit.first_row],
                         session_id,
                     )
                 })

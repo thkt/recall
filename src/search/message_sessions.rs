@@ -1,6 +1,7 @@
 use crate::fts_query::KeywordQuery;
 use std::{collections::HashMap, slice};
 
+use itertools::Itertools;
 use rusqlite::Connection;
 
 use crate::db::json_ids;
@@ -61,11 +62,34 @@ impl TextHits {
 
     pub(super) fn matches(conn: &Connection, queries: &[KeywordQuery]) -> Self {
         let mut hits = Self::default();
-        for (branch, query) in queries.iter().enumerate() {
-            if let Err(error) = hits.read_matches(conn, query, branch) {
-                hits.record_error(error);
-                break;
-            }
+        let result = if queries.len() > 1 && queries.iter().any(|q| !q.ranked()) {
+            let mut args: Vec<&String> = Vec::new();
+            let cases = queries
+                .iter()
+                .enumerate()
+                .map(|(i, query)| {
+                    let (predicate, params) = query.condition();
+                    args.extend(params);
+                    if query.ranked() {
+                        format!(
+                            "WHEN rowid IN (SELECT rowid FROM messages WHERE {predicate}) THEN {i}"
+                        )
+                    } else {
+                        format!("WHEN {predicate} THEN {i}")
+                    }
+                })
+                .join(" ");
+            let sql = format!("SELECT rowid, -1.0, session_id, CASE {cases} END FROM messages");
+            hits.read_matches(conn, &sql, &args)
+        } else {
+            queries.iter().enumerate().try_for_each(|(branch, query)| {
+                let (predicate, params) = query.condition();
+                let sql = format!("SELECT rowid, coalesce(rank, -1.0), session_id, {branch} FROM messages WHERE {predicate}");
+                hits.read_matches(conn, &sql, params)
+            })
+        };
+        if let Err(error) = result {
+            hits.record_error(error);
         }
         hits
     }
@@ -73,44 +97,38 @@ impl TextHits {
     fn read_matches(
         &mut self,
         conn: &Connection,
-        query: &KeywordQuery,
-        branch: usize,
+        sql: &str,
+        args: impl IntoIterator<Item = impl rusqlite::ToSql>,
     ) -> rusqlite::Result<()> {
-        let filter_sql;
-        let (sql, args) = match query {
-            KeywordQuery::Fts(expr) => (
-                "SELECT rowid, rank, session_id, 0 FROM messages WHERE text MATCH ?",
-                slice::from_ref(expr),
-            ),
-            KeywordQuery::Alternatives { cases, params, .. } => {
-                filter_sql = format!(
-                    "SELECT rowid, -1.0, session_id, CASE {cases} END AS matched_branch \
-                    FROM messages WHERE matched_branch IS NOT NULL"
-                );
-                (filter_sql.as_str(), params.as_slice())
-            }
-            KeywordQuery::Filter {
-                predicate, params, ..
-            } => {
-                filter_sql = format!(
-                    "SELECT rowid, coalesce(rank, -1.0), session_id, 0 FROM messages WHERE {predicate}"
-                );
-                (filter_sql.as_str(), params.as_slice())
-            }
-        };
         let mut stmt = conn.prepare(sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
         while let Some(row) = rows.next()? {
+            let Some(branch) = row.get::<_, Option<u32>>(3)? else {
+                continue;
+            };
             let rowid = row.get(0)?;
             let rank = row.get(1)?;
             match row.get_ref(2)?.as_str_or_null() {
-                Ok(Some(id)) => {
-                    self.record(id, rowid, rank, branch + row.get::<_, u16>(3)? as usize)
-                }
+                Ok(Some(id)) => self.record(id, rowid, rank, branch as usize),
                 Ok(None) => self.has_null_id = true,
                 Err(_) => self.not_text_ids += 1,
             }
         }
         Ok(())
+    }
+}
+
+impl KeywordQuery {
+    fn ranked(&self) -> bool {
+        !matches!(self, Self::Filter { ranked: false, .. })
+    }
+
+    fn condition(&self) -> (&str, &[String]) {
+        match self {
+            Self::Fts(expr) => ("text MATCH ?", slice::from_ref(expr)),
+            Self::Filter {
+                predicate, params, ..
+            } => (predicate, params),
+        }
     }
 }

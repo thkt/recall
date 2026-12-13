@@ -188,38 +188,16 @@ impl Node<'_> {
         if !self.needs_scan() {
             return vec![KeywordQuery::Fts(self.render(None))];
         }
-        let branches = self.alternatives().unwrap_or_else(|| vec![self]);
-        let mut terms = vec![Vec::new(); branches.len()];
-        let ranks: Vec<_> = branches
-            .iter()
-            .zip(&mut terms)
-            .map(|(branch, words)| branch.ranked_terms(words))
-            .collect();
-        if branches.len() > 1 && ranks.contains(&None) {
-            let mut params = Vec::new();
-            let cases = branches
-                .iter()
-                .enumerate()
-                .map(|(i, branch)| {
-                    let predicate = branch.render(Some(&mut params));
-                    format!("WHEN {predicate} THEN {i}")
-                })
-                .join(" ");
-            return vec![KeywordQuery::Alternatives {
-                cases,
-                params,
-                terms,
-            }];
-        }
-        branches
+        self.alternatives()
+            .unwrap_or_else(|| vec![self])
             .into_iter()
-            .zip(terms)
-            .zip(ranks)
-            .map(|((branch, terms), rank)| branch.compile_branch(terms, rank))
+            .map(Self::compile_branch)
             .collect()
     }
 
-    fn compile_branch(self, terms: Vec<String>, ranked: Option<String>) -> KeywordQuery {
+    fn compile_branch(self) -> KeywordQuery {
+        let mut terms = Vec::new();
+        let ranked = self.ranked_terms(&mut terms);
         let filter = match self {
             Self::Group(Junction::And, mut nodes) => {
                 nodes.retain(|node| !node.is_positive_fts());
@@ -233,11 +211,13 @@ impl Node<'_> {
         };
         let mut params = Vec::new();
         let mut predicate = filter.render(Some(&mut params));
+        let has_rank = ranked.is_some();
         if let Some(expr) = ranked {
             params.push(expr);
             predicate.push_str(" AND text MATCH ?");
         }
         KeywordQuery::Filter {
+            ranked: has_rank,
             terms,
             predicate,
             params,
