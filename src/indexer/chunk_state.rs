@@ -12,8 +12,11 @@ macro_rules! chunks_pending {
 }
 pub(super) use chunks_pending;
 
-pub(super) fn is_current(value: Option<i64>) -> bool {
-    value == Some(INDEX_RULES_VERSION)
+pub(super) fn parser_is_current(value: Option<i64>) -> bool {
+    matches!(
+        value,
+        Some(INDEX_RULES_VERSION | PARSED_WITH_CHUNKS_PENDING)
+    )
 }
 
 pub(super) fn has_current_chunks(tx: &Transaction, session_id: &str) -> Result<bool> {

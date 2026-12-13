@@ -7,7 +7,7 @@ use tracing::{debug, info};
 use super::ReuseStats;
 use super::chunk_state::{self, chunks_pending};
 use super::chunker::visit_chunks;
-use crate::db::{ChunkRemoval, chunk_pending, json_ids, read_tuples};
+use crate::db::{ChunkRemoval, chunk_pending, json_ids, read_rows};
 use crate::index_observer::Observer;
 use crate::parser::{Message, Role};
 use std::time::Instant;
@@ -21,7 +21,10 @@ pub(crate) struct ChunkStats {
 
 pub(super) const PENDING_ROWS: &str = concat!(
     "SELECT s.session_id, m.rowid FROM messages m
-     CROSS JOIN sessions s ON s.session_id = m.session_id WHERE ",
+     CROSS JOIN sessions s ON s.session_id = m.session_id
+     WHERE m.rowid BETWEEN ?1 AND ?2
+       AND (s.message_rowid_lo IS NULL OR s.message_rowid_hi IS NULL
+            OR m.rowid BETWEEN s.message_rowid_lo AND s.message_rowid_hi) AND ",
     chunks_pending!(),
     " ORDER BY s.session_id, m.rowid"
 );
@@ -42,13 +45,24 @@ pub(super) fn index_chunks_observed(
         ("chunks_created_committed", 0),
     ]);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let sessions: Vec<(String, Option<i64>)> = read_tuples(
+    let (mut start, mut end) = (i64::MAX, i64::MIN);
+    let sessions: Vec<(String, Option<i64>)> = read_rows(
         &tx,
         concat!(
-            "SELECT session_id, timestamp FROM sessions WHERE ",
+            "SELECT session_id, timestamp, message_rowid_lo, message_rowid_hi FROM sessions WHERE ",
             chunks_pending!(),
             " ORDER BY session_id"
         ),
+        [],
+        |row| {
+            let (id, timestamp, lo, hi): (_, _, Option<i64>, Option<i64>) = row.try_into()?;
+            let (lo, hi) = lo.zip(hi).unwrap_or((i64::MIN, i64::MAX));
+            if lo <= hi {
+                start = start.min(lo);
+                end = end.max(hi);
+            }
+            Ok((id, timestamp))
+        },
     )?;
     let total = sessions.len();
     observer.set_counts([
@@ -66,7 +80,7 @@ pub(super) fn index_chunks_observed(
     {
         let mut keys = tx.prepare(PENDING_ROWS)?;
         let mut read = tx.prepare(READ_MESSAGE)?;
-        let mut rows = keys.query([])?;
+        let mut rows = keys.query([start, end])?;
         let mut next = rows.next()?;
         for (i, (session_id, timestamp)) in sessions.iter().enumerate() {
             let mut body = Vec::new();

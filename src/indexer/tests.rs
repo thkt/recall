@@ -133,6 +133,10 @@ fn a_new_session_replaces_orphan_chunks_and_files_but_leaves_messages_outside_it
     assert!(conn.strings(CHUNK_CONTENT).is_empty());
     assert!(embeddings(&conn).is_empty());
     assert!(conn.strings("SELECT path FROM session_files").is_empty());
+    conn.seed_session("unbounded");
+    conn.seed_message("unbounded", "user", "another question");
+    assert_chunk_pass(&mut conn, 2, 0, 2);
+    conn.assert_strings(CHUNK_CONTENT, &["original question", "another question"]);
 }
 
 #[test]
@@ -517,10 +521,10 @@ fn interleaved_sessions_preserve_message_order_and_search_ranges() {
         assert_eq!(actual, expected, "{sql}");
     }
     assert_eq!(stats.messages_read, 260);
-    let plan = conn.query_plan(PENDING_ROWS, []);
+    let plan = conn.query_plan(PENDING_ROWS, [1, 260]);
     assert_eq!(
         plan.iter()
-            .filter(|step| step.starts_with("SCAN m VIRTUAL TABLE "))
+            .filter(|step| step.starts_with("SCAN m VIRTUAL TABLE ") && step.contains("><"))
             .count(),
         1,
         "{plan:?}"

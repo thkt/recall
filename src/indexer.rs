@@ -250,7 +250,7 @@ fn index_file_with_parser(
     let previous = ctx.existing.get(fpath_str);
     if let Some(entry) = previous {
         if !ctx.force
-            && chunk_state::is_current(entry.chunks_indexed)
+            && chunk_state::parser_is_current(entry.chunks_indexed)
             && let Some((mtime, size)) = entry.stored_stamp
             && size == before.size
             && before

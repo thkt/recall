@@ -146,6 +146,20 @@ fn edits_reuse_matching_vectors_only_under_current_rules_and_recompute_message_r
 }
 
 #[test]
+fn interrupted_chunking_resumes_without_parsing_an_unchanged_log_again() {
+    let (log, mut conn) = indexed_reuse_log();
+    conn.batch("CREATE TEMP TRIGGER fail_chunks BEFORE INSERT ON qa_chunks BEGIN SELECT RAISE(ABORT, 'pause'); END");
+    assert_eq!(index_chunks(&mut conn).unwrap_err().to_string(), "pause");
+    drop(conn);
+    let mut conn = log.open_index();
+    assert_eq!(log.opts(false).scan(&mut conn, true).indexed, 0);
+    assert_chunk_pass(&mut conn, 1, 0, 3);
+    assert_eq!(conn.strings(CHUNK_CONTENT), ORIGINAL);
+    assert_resume(&mut conn, 3, &Observer::default());
+    assert_vectors_match_a_rebuild(&mut conn, &log);
+}
+
+#[test]
 fn the_parser_version_before_offline_chunking_decides_whether_vectors_can_be_reused() {
     for marker in [None, Some(-99), Some(-2)] {
         let (log, mut conn) = indexed_reuse_log();

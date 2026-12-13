@@ -77,6 +77,7 @@ pub(crate) fn read_rows<T, C: FromIterator<T>>(
     conn.prepare(sql)?.query_map(params, decode)?.collect()
 }
 
+#[cfg(test)]
 pub(crate) fn read_tuples<T>(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<T>>
 where
     for<'a> T: TryFrom<&'a Row<'a>, Error = rusqlite::Error>,
