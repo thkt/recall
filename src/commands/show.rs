@@ -46,12 +46,13 @@ fn render_messages(
             ORDER BY rowid LIMIT ?4
          )
          SELECT rowid, role, text FROM messages
-         WHERE session_id = ?1
-           AND rowid BETWEEN coalesce((SELECT min(id) FROM preceding), ?2)
-                         AND coalesce((SELECT max(id) FROM following), ?3)
-           AND (?4 = 0 OR EXISTS (
-               SELECT 1 FROM messages WHERE session_id = ?1 AND rowid BETWEEN ?2 AND ?3
-           ))
+         WHERE session_id = ?1 AND rowid BETWEEN ?2 AND ?3
+         UNION ALL
+         SELECT rowid, role, text FROM messages
+         WHERE rowid IN (SELECT id FROM preceding UNION ALL SELECT id FROM following)
+           AND (
+               SELECT 1 FROM messages WHERE session_id = ?1 AND rowid BETWEEN ?2 AND ?3 LIMIT 1
+           )
          ORDER BY rowid",
     )?;
     let mut rows = stmt.query(rusqlite::params![session_id, lo, hi, radius])?;
