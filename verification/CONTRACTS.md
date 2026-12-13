@@ -46,10 +46,12 @@ flowchart LR
     B -->|commit| C["Current 2"]
     B -->|rollback or unchanged log| B
     D["NULL or other negative"] -->|commit| E["Legacy 0"]
-    C -->|reparse| B
+    C -->|replace without reuse| B
+    C -->|reuse existing chunks unless forced| C
     E -->|reparse| B
-    C -->|has chunks and not forced| F[Eligible for reuse]
 ```
+
+[Indexing](../src/indexer.rs) commits new messages before the [pending chunk pass](../src/indexer/chunks.rs). If that pass fails, text search can still find the new messages. Combining the two commits would lose this recovery point. For an edit with reusable chunks, [reconciliation](../src/indexer/tests/reuse.rs) updates the old chunk ranges in the same transaction as the messages. A failure rolls back every file in that transaction, including unrelated additions. Embedding runs after both commits.
 
 [Markers](../src/indexer/chunk_state.rs) −2 and 2 both indicate a current parse. An [interrupted pass](../src/indexer/tests/reuse.rs) resumes at chunking when the log is unchanged. Only 2 indicates completed chunking under current rules, even when zero chunks were produced. Calling the completion update unconditionally twice gives −2 → 2 → 0. The pending predicate makes the guarded pass idempotent, as proved in [IndexScan](IndexScan.lean). [State exploration](../src/indexer/tests/chunk_states.rs) covers commit, rollback, append and reopen.
 
