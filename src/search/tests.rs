@@ -572,15 +572,21 @@ fn reused_chunk_ids_cannot_attach_old_vectors_to_pending_text() {
 }
 
 #[test]
-fn pending_vectors_cannot_fill_the_nearest_neighbor_window() {
+fn pending_and_orphan_vectors_cannot_fill_the_nearest_neighbor_window() {
     let (_dir, conn) = db_with_messages(&[("pending", "bread"), ("ready", "reset password")]);
     for id in 1..=300 {
         insert_chunk(&conn, id, "pending", "authentication");
     }
     conn.batch("UPDATE qa_chunks SET embedded = 0, content = 'bread'");
     insert_chunk(&conn, 301, "ready", "reset password");
-    assert_eq!(
-        ids(&hybrid_search(&conn, "authentication").results),
-        ["ready"]
-    );
+    for state in ["pending", "orphan"] {
+        if state == "orphan" {
+            conn.batch("DELETE FROM qa_chunks WHERE embedded = 0");
+        }
+        assert_eq!(
+            ids(&hybrid_search(&conn, "authentication").results),
+            ["ready"],
+            "{state}"
+        );
+    }
 }

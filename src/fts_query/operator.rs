@@ -115,6 +115,14 @@ impl Node<'_> {
         }
     }
 
+    fn is_positive_fts(&self) -> bool {
+        match self {
+            Self::Term(text) => has_trigram(text),
+            Self::Group(_, nodes) => nodes.iter().all(Self::is_positive_fts),
+            Self::Not(_) => false,
+        }
+    }
+
     fn ranked_terms(&self, terms: &mut Vec<String>) -> Option<String> {
         match self {
             Self::Term(text) => {
@@ -125,7 +133,7 @@ impl Node<'_> {
             Self::Group(Junction::Or, nodes)
                 if nodes.iter().any(|n| !matches!(n, Self::Term(_))) =>
             {
-                None
+                self.is_positive_fts().then(|| self.render(None))
             }
             Self::Group(junction, nodes) => {
                 let parts: Vec<_> = nodes.iter().filter_map(|n| n.ranked_terms(terms)).collect();
@@ -159,6 +167,7 @@ impl Node<'_> {
             Self::Group(Junction::And, nodes) => nodes
                 .iter()
                 .enumerate()
+                .filter(|(_, node)| !node.is_positive_fts())
                 .find_map(|(i, node)| Some((nodes, i, node.alternatives()?)))?,
         };
         let mut branches = Vec::with_capacity(choices.len());
@@ -213,7 +222,7 @@ impl Node<'_> {
     fn compile_branch(self, terms: Vec<String>, ranked: Option<String>) -> KeywordQuery {
         let filter = match self {
             Self::Group(Junction::And, mut nodes) => {
-                nodes.retain(|node| !matches!(node, Self::Term(s) if has_trigram(s)));
+                nodes.retain(|node| !node.is_positive_fts());
                 if nodes.is_empty() {
                     return KeywordQuery::Fts(ranked.unwrap());
                 }

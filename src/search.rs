@@ -304,11 +304,10 @@ fn query_vectors(
     opts: &SearchOptions,
     now_ms: i64,
 ) -> Result<Option<Vec<VecHit>>> {
-    let (present, pending): (bool, bool) = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM vec_chunks), EXISTS (SELECT 1 FROM qa_chunks WHERE embedded = 0)",
-            [],
-            |row| row.try_into(),
-        )
+    let present: bool = conn
+        .query_row("SELECT EXISTS (SELECT 1 FROM vec_chunks)", [], |row| {
+            row.get(0)
+        })
         .context("Failed to probe vec_chunks for embeddings")
         .inspect_err(|e| warn!(error = %e, "vec_chunks probe failed, using text search only"))?;
     if !present {
@@ -324,21 +323,17 @@ fn query_vectors(
     };
     let embedding_bytes = quantize_int8(embedding);
 
-    let eligible = if pending {
-        "AND rowid IN (SELECT id FROM qa_chunks WHERE embedded = 1)"
-    } else {
-        ""
-    };
-    let sql = format!(
+    let sql = String::from(
         "SELECT session_id, id, d FROM (SELECT c.session_id, c.id, v.distance AS d, row_number() OVER ( \
          PARTITION BY c.session_id ORDER BY v.distance, c.id) AS n \
          FROM qa_chunks c \
          JOIN ( \
              SELECT rowid, distance FROM vec_chunks \
-             WHERE embedding MATCH vec_int8(?) {eligible} \
+             WHERE embedding MATCH vec_int8(?) \
+               AND rowid IN (SELECT id FROM qa_chunks WHERE embedded = 1) \
              ORDER BY distance \
              LIMIT ? \
-         ) v ON c.id = v.rowid AND c.embedded = 1 \
+         ) v ON c.id = v.rowid \
          WHERE 1 = 1",
     );
     let (mut sql, params) = opts.filtered_query(

@@ -430,3 +430,24 @@ fn mixed_alternatives_without_a_common_rank_keep_recency_order() {
         assert_eq!(ids(&results), ["new", "middle", "old"], "{query}");
     }
 }
+
+#[test]
+fn independent_alternatives_keep_the_relevance_of_required_fts_groups() {
+    let (_dir, conn) = db_with_messages(&[
+        ("a", "結論 Python foo bar baz qux"),
+        ("m", "結論 Python Python foo"),
+        ("z", "結論 Python Python Python Python Python"),
+    ]);
+    let expected = search(&conn, "結論 AND Python", &at_now()).unwrap();
+    assert_eq!(ids(&expected), ["z", "m", "a"]);
+    for query in [
+        "((alpha AND 不在) OR 結論) AND ((beta AND absent) OR Python)",
+        "((beta AND absent) OR Python) AND ((alpha AND 不在) OR 結論)",
+    ] {
+        assert_eq!(
+            ids(&search(&conn, query, &at_now()).unwrap()),
+            ids(&expected),
+            "{query}"
+        );
+    }
+}
