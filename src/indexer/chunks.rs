@@ -166,26 +166,20 @@ pub(super) fn reconcile_chunks(
     stats: &mut ReuseStats,
 ) -> Result<()> {
     let start = Instant::now();
-    let mut copies = HashMap::<String, [Vec<i64>; 2]>::new();
+    let mut copies = HashMap::<String, Vec<(i64, bool)>>::new();
     {
         let mut stmt = tx.prepare_cached(concat!(
             "SELECT content, id, NOT ",
             chunk_pending!(),
-            " FROM qa_chunks WHERE session_id = ?1 ORDER BY id DESC"
+            " AS has_vector FROM qa_chunks WHERE session_id = ?1 ORDER BY has_vector, id DESC"
         ))?;
         for row in stmt.query_map([session_id], |r| r.try_into())? {
             let (text, id, has_vector): (_, _, bool) = row?;
-            copies.entry(text).or_default()[usize::from(has_vector)].push(id);
+            copies.entry(text).or_default().push((id, has_vector));
         }
     }
     visit_chunks(messages, |text, lo, hi| {
-        let reused = copies.get_mut(text).and_then(|[plain, embedded]| {
-            embedded
-                .pop()
-                .map(|id| (id, true))
-                .or_else(|| plain.pop().map(|id| (id, false)))
-        });
-        if let Some((id, has_vector)) = reused {
+        if let Some((id, has_vector)) = copies.get_mut(text).and_then(Vec::pop) {
             tx.prepare_cached("UPDATE qa_chunks SET timestamp = ?1, src_rowid_lo = ?2, src_rowid_hi = ?3 WHERE id = ?4")?.execute(
                 rusqlite::params![timestamp, lo, hi, id])?;
             stats.matched += 1;
@@ -196,16 +190,10 @@ pub(super) fn reconcile_chunks(
         }
         Ok(())
     })?;
-    let has_vectors = copies.values().any(|[_, embedded]| !embedded.is_empty());
-    let ids = json_ids(copies.into_values().flatten().flatten());
-    if ids != "[]" {
-        stats.removed += ChunkRemoval::Unmatched {
-            ids: &ids,
-            has_vectors,
-        }
-        .execute(tx)?;
+    let mut unused = copies.into_values().flatten().map(|(id, _)| id).peekable();
+    if unused.peek().is_some() {
+        stats.removed += ChunkRemoval::Unmatched(&json_ids(unused)).execute(tx)?;
     }
-
     chunk_state::record_chunked(tx, session_id)?;
     stats.seconds += start.elapsed().as_secs_f64();
     Ok(())

@@ -173,11 +173,8 @@ impl Model for EmbeddedChunks {
                 next[at] = Chunk::Absent;
             }
             Action::RemoveUnmatched(at) => {
-                let removal = ChunkRemoval::Unmatched {
-                    ids: &json_ids([IDS[at]].into_iter()),
-                    has_vectors: state[at] == Chunk::Embedded,
-                };
-                remove(&mut conn, removal);
+                let ids = json_ids([IDS[at]].into_iter());
+                remove(&mut conn, ChunkRemoval::Unmatched(&ids));
                 next[at] = Chunk::Absent;
             }
         }

@@ -239,32 +239,30 @@ pub(crate) const DELETE_CHUNK_VECTOR: &str = "DELETE FROM vec_chunks WHERE rowid
 
 pub(crate) enum ChunkRemoval<'a> {
     Session(&'a str),
-    Unmatched { ids: &'a str, has_vectors: bool },
+    Unmatched(&'a str),
 }
 
 impl ChunkRemoval<'_> {
     pub(crate) fn execute(self, tx: &rusqlite::Transaction) -> Result<usize> {
-        let (predicate, key, has_vectors) = match self {
-            Self::Session(session) => ("session_id = ?1", session, true),
-            Self::Unmatched { ids, has_vectors } => {
-                ("id IN (SELECT value FROM json_each(?1))", ids, has_vectors)
-            }
+        let (sql, key) = match self {
+            Self::Session(session) => (
+                "DELETE FROM qa_chunks WHERE session_id = ?1 RETURNING id",
+                session,
+            ),
+            Self::Unmatched(ids) => (
+                "DELETE FROM qa_chunks WHERE id IN (SELECT value FROM json_each(?1)) RETURNING id",
+                ids,
+            ),
         };
-        if has_vectors {
-            let ids: Vec<i64> = read_rows(
-                tx,
-                &format!("SELECT id FROM qa_chunks WHERE {predicate}"),
-                [key],
-                |row| row.get(0),
-            )?;
-            execute_rows(
-                &mut *tx.prepare_cached(DELETE_CHUNK_VECTOR)?,
-                ids.into_iter().map(|id| [id]),
-            )?;
+        let mut chunks = tx.prepare_cached(sql)?;
+        let mut vectors = tx.prepare_cached(DELETE_CHUNK_VECTOR)?;
+        let mut removed = 0;
+        let mut rows = chunks.query([key])?;
+        while let Some(row) = rows.next()? {
+            vectors.execute([row.get::<_, i64>(0)?])?;
+            removed += 1;
         }
-        Ok(tx
-            .prepare_cached(&format!("DELETE FROM qa_chunks WHERE {predicate}"))?
-            .execute([key])?)
+        Ok(removed)
     }
 }
 

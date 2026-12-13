@@ -129,36 +129,27 @@ fn save_embeddings<'a>(
     embeddings: impl IntoIterator<Item = &'a Vec<f32>>,
 ) -> Result<usize> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let current: Vec<_> = {
-        let mut check = tx.prepare_cached(
-            "SELECT 1 FROM qa_chunks WHERE id = ?1 AND content = ?2 AND generation = ?3",
-        )?;
-        collect_present(embeddings.into_iter().zip(batch).map(|(embedding, chunk)| {
-            let id = chunk.identity.id;
-            check
-                .query_row((id, &chunk.content, chunk.identity.generation), |_| {
-                    Ok((embedding, id))
-                })
-                .optional()
-        }))?
-    };
-    if current.is_empty() {
-        return Ok(0);
-    }
+    let mut saved = 0;
     {
+        let mut mark = tx.prepare_cached(
+            "UPDATE qa_chunks SET embedded = 1 WHERE id = ?1 AND content = ?2 AND generation = ?3",
+        )?;
         let mut delete = tx.prepare_cached(DELETE_CHUNK_VECTOR)?;
         let mut insert = tx.prepare_cached(
             "INSERT INTO vec_chunks (rowid, embedding) VALUES (?1, vec_int8(?2))",
         )?;
-        let mut mark = tx.prepare_cached("UPDATE qa_chunks SET embedded = 1 WHERE id = ?1")?;
-        for (vector, id) in &current {
+        for (vector, chunk) in embeddings.into_iter().zip(batch) {
+            let id = chunk.identity.id;
+            if mark.execute((id, &chunk.content, chunk.identity.generation))? == 0 {
+                continue;
+            }
             delete.execute([id])?;
             insert.execute((id, quantize_int8(vector.iter().copied())))?;
-            mark.execute([id])?;
+            saved += 1;
         }
     }
     tx.commit()?;
-    Ok(current.len())
+    Ok(saved)
 }
 
 const PENDING_IDENTITIES: &str = concat!(

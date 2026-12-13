@@ -253,3 +253,18 @@ fn reconciliation_rollback_and_failed_inference_preserve_reusable_work_for_resum
         ["stable\nanswer", "tail\nnew tail"]
     );
 }
+
+#[test]
+fn removing_pending_chunks_also_removes_vectors_left_on_their_ids() {
+    let (log, mut conn) = embedded_reuse_conversation();
+    let tail = conn.scalar::<i64>("SELECT id FROM qa_chunks WHERE content = ?", [TAIL]);
+    conn.run("UPDATE qa_chunks SET embedded = 0 WHERE id = ?", [tail]);
+    rewrite_reuse_conversation(&log.file, &[DUPLICATE, DUPLICATE]);
+    log.opts(false).scan_and_chunk(&mut conn, true);
+    conn.assert_count("qa_chunks", 2);
+    conn.assert_count("vec_chunks", 2);
+    assert_eq!(
+        conn.scalar::<i64>("SELECT count(*) FROM vec_chunks WHERE rowid = ?", [tail]),
+        0
+    );
+}

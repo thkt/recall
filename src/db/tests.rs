@@ -344,13 +344,7 @@ fn removing_chunks_removes_the_vectors_with_their_ids_in_the_same_transaction() 
     };
     for (removal, survivors) in [
         (ChunkRemoval::Session("s1"), [3, 4]),
-        (
-            ChunkRemoval::Unmatched {
-                ids: "[1,3]",
-                has_vectors: true,
-            },
-            [2, 4],
-        ),
+        (ChunkRemoval::Unmatched("[1,3]"), [2, 4]),
     ] {
         let tx = conn.transaction().unwrap();
         assert_eq!(removal.execute(&tx).unwrap(), 2);
