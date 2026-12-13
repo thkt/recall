@@ -8,7 +8,7 @@ use crate::fts_query::KeywordQuery;
 pub(crate) use crate::fts_query::Query;
 use anyhow::{Context, Result};
 use clap::builder::TypedValueParser as _;
-use itertools::{Either, Itertools};
+use itertools::Either;
 use rusqlite::Connection;
 use tracing::warn;
 
@@ -24,7 +24,7 @@ mod excerpt;
 mod hybrid;
 mod message_sessions;
 
-use hybrid::{MAX_RECENCY_FACTOR, rrf_merge_sessions};
+use hybrid::rrf_merge_sessions;
 use message_sessions::TextHits;
 
 pub(crate) const MAX_LIMIT: u16 = 100;
@@ -413,7 +413,7 @@ pub fn search_with_loader<'e, E: Deref<Target = dyn Embed + 'e>, F: FnOnce() -> 
         Some(text) => has_vectors(conn).map(|present| present.then(|| (text, start_loading()))),
         None => Ok(None),
     };
-    let found = model::timed("keyword search", || {
+    let mut found = model::timed("keyword search", || {
         find_keyword_sessions(conn, opts, keyword, now_ms)
     })?;
     let vectors = loading.and_then(|pending| {
@@ -425,81 +425,32 @@ pub fn search_with_loader<'e, E: Deref<Target = dyn Embed + 'e>, F: FnOnce() -> 
         };
         query_vectors(conn, &*model, text, opts, now_ms)
     });
-    found.into_outcome(conn, keyword, &vectors, opts.limit, now_ms)
-}
-
-impl KeywordSessions {
-    fn into_outcome(
-        mut self,
-        conn: &Connection,
-        keyword: &[KeywordQuery],
-        vectors: &Result<Option<Vec<VecHit>>>,
-        limit: usize,
-        now_ms: i64,
-    ) -> Result<SearchOutcome> {
-        let scores = if let Ok(Some(hits)) = vectors {
-            let (merged, wanted) = rrf_merge_sessions(&mut self.ranks, hits);
-            load_vector_only_sessions(conn, &mut self.candidates, wanted)?;
-            Either::Left(
-                merged
-                    .into_iter()
-                    .map(|(id, (score, chunk))| (id, score, score, chunk)),
-            )
-        } else {
-            Either::Right(
-                self.ranks
-                    .iter()
-                    .map(|(id, rank)| (id.as_ref(), -rank, 0.0, None)),
-            )
-        };
-        let (sessions, metadata_incomplete) =
-            ranked_sessions(scores, self.candidates, limit, now_ms);
-        Ok(SearchOutcome {
-            excluded_automated: self.excluded_automated,
-            results: excerpt::search_results(conn, keyword, &self.hits, sessions)?,
-            vec_degraded: vectors.is_err(),
-            results_incomplete: metadata_incomplete
-                || self.hits.errors > 0
-                || self.hits.not_text_ids > 0,
-        })
-    }
-}
-
-fn ranked_sessions<'a>(
-    scores: impl Iterator<Item = (&'a str, f64, f64, Option<i64>)>,
-    mut candidates: HashMap<Rc<str>, DecodedSession>,
-    limit: usize,
-    now_ms: i64,
-) -> (
-    impl ExactSizeIterator<Item = (SessionData, Option<i64>)>,
-    bool,
-) {
-    let mut best_skipped: Option<f64> = None;
-    let readable = scores.filter_map(|(id, score, tie_break, chunk)| {
-        let bound = match candidates.remove(id) {
-            Some(DecodedSession::Known(session)) => {
-                let adjusted = score * hybrid::recency_factor(now_ms, session.timestamp);
-                return Some(((session, chunk), adjusted, tie_break));
-            }
-            Some(DecodedSession::UnknownSource { timestamp }) => {
-                score * hybrid::recency_factor(now_ms, timestamp)
-            }
-            None => score.max(score * MAX_RECENCY_FACTOR),
-        };
-        best_skipped = Some(best_skipped.map_or(bound, |best| best.max(bound)));
-        None
-    });
-    let top = readable.k_smallest_by(limit, |(left, a, raw_a), (right, b, raw_b)| {
-        b.total_cmp(a)
-            .then_with(|| raw_b.total_cmp(raw_a))
-            .then_with(|| left.0.session_id.cmp(&right.0.session_id))
-    });
-    let results_incomplete = best_skipped.is_some_and(|best| {
-        top.as_slice()
-            .get(limit - 1)
-            .is_none_or(|(_, cut, _)| best >= *cut)
-    });
-    (top.map(|(session, _, _)| session), results_incomplete)
+    let scores = if let Ok(Some(hits)) = &vectors {
+        let (merged, wanted) = rrf_merge_sessions(&mut found.ranks, hits);
+        load_vector_only_sessions(conn, &mut found.candidates, wanted)?;
+        Either::Left(
+            merged
+                .into_iter()
+                .map(|(id, (score, chunk))| (id, score, score, chunk)),
+        )
+    } else {
+        Either::Right(
+            found
+                .ranks
+                .iter()
+                .map(|(id, rank)| (id.as_ref(), -rank, 0.0, None)),
+        )
+    };
+    let (sessions, metadata_incomplete) =
+        hybrid::ranked_sessions(scores, found.candidates, opts.limit, now_ms);
+    Ok(SearchOutcome {
+        excluded_automated: found.excluded_automated,
+        results: excerpt::search_results(conn, keyword, &found.hits, sessions)?,
+        vec_degraded: vectors.is_err(),
+        results_incomplete: metadata_incomplete
+            || found.hits.errors > 0
+            || found.hits.not_text_ids > 0,
+    })
 }
 
 fn file_list_outcome(

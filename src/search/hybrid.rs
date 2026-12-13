@@ -1,15 +1,18 @@
-use std::f64::consts::LN_2;
-
 use std::collections::HashMap;
+use std::f64::consts::LN_2;
+use std::rc::Rc;
 
+use itertools::Itertools;
+
+use super::{DecodedSession, SessionData};
 use crate::date::MS_PER_DAY;
 
-pub(crate) const RECENCY_HALF_LIFE_DAYS: f64 = 30.0;
-pub(crate) const RECENCY_BOOST_WEIGHT: f64 = 0.2;
+const RECENCY_HALF_LIFE_DAYS: f64 = 30.0;
+const RECENCY_BOOST_WEIGHT: f64 = 0.2;
 
-pub(crate) const MAX_RECENCY_FACTOR: f64 = 1.0 + RECENCY_BOOST_WEIGHT;
+const MAX_RECENCY_FACTOR: f64 = 1.0 + RECENCY_BOOST_WEIGHT;
 
-pub(crate) fn recency_factor(now_ms: i64, ts: Option<i64>) -> f64 {
+fn recency_factor(now_ms: i64, ts: Option<i64>) -> f64 {
     let Some(ts) = ts else { return 1.0 };
     let age_days = ((now_ms as f64 - ts as f64) / MS_PER_DAY as f64).max(0.0);
     1.0 + RECENCY_BOOST_WEIGHT * (-LN_2 * age_days / RECENCY_HALF_LIFE_DAYS).exp()
@@ -52,6 +55,43 @@ fn weighted_hits<T>(hits: &[T], rank: impl Fn(&T) -> f64) -> impl Iterator<Item 
             let weight = 1.0 / (60.0 + mean);
             tie.iter().map(move |hit| (hit, weight))
         })
+}
+
+pub(super) fn ranked_sessions<'a>(
+    scores: impl Iterator<Item = (&'a str, f64, f64, Option<i64>)>,
+    mut candidates: HashMap<Rc<str>, DecodedSession>,
+    limit: usize,
+    now_ms: i64,
+) -> (
+    impl ExactSizeIterator<Item = (SessionData, Option<i64>)>,
+    bool,
+) {
+    let mut best_skipped: Option<f64> = None;
+    let readable = scores.filter_map(|(id, score, tie_break, chunk)| {
+        let bound = match candidates.remove(id) {
+            Some(DecodedSession::Known(session)) => {
+                let adjusted = score * recency_factor(now_ms, session.timestamp);
+                return Some(((session, chunk), adjusted, tie_break));
+            }
+            Some(DecodedSession::UnknownSource { timestamp }) => {
+                score * recency_factor(now_ms, timestamp)
+            }
+            None => score.max(score * MAX_RECENCY_FACTOR),
+        };
+        best_skipped = Some(best_skipped.map_or(bound, |best| best.max(bound)));
+        None
+    });
+    let top = readable.k_smallest_by(limit, |(left, a, raw_a), (right, b, raw_b)| {
+        b.total_cmp(a)
+            .then_with(|| raw_b.total_cmp(raw_a))
+            .then_with(|| left.0.session_id.cmp(&right.0.session_id))
+    });
+    let results_incomplete = best_skipped.is_some_and(|best| {
+        top.as_slice()
+            .get(limit - 1)
+            .is_none_or(|(_, cut, _)| best >= *cut)
+    });
+    (top.map(|(session, _, _)| session), results_incomplete)
 }
 
 #[cfg(test)]
