@@ -550,3 +550,23 @@ fn hybrid_search_returns_the_nearest_chunk_on_writable_and_read_only_indexes() {
         "read-only search changed the database"
     );
 }
+
+#[test]
+fn reused_chunk_ids_cannot_attach_old_vectors_to_pending_text() {
+    let (_dir, conn) = db_with_messages(&[("new", "bread recipe")]);
+    insert_chunk(&conn, 1, "new", "authentication");
+    assert_eq!(
+        ids(&hybrid_search(&conn, "authentication").results),
+        ["new"]
+    );
+    conn.batch(
+        "DELETE FROM qa_chunks;
+        INSERT INTO qa_chunks (session_id,content) VALUES ('new','bread recipe');",
+    );
+    assert_eq!(
+        conn.scalar::<i64>("SELECT id FROM qa_chunks WHERE embedded=0", []),
+        1
+    );
+    assert!(hybrid_search(&conn, "authentication").results.is_empty());
+    assert_eq!(ids(&hybrid_search(&conn, "bread").results), ["new"]);
+}

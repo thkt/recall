@@ -329,7 +329,7 @@ fn query_vectors(
              WHERE embedding MATCH vec_int8(?) \
              ORDER BY distance \
              LIMIT ? \
-         ) v ON c.id = v.rowid \
+         ) v ON c.id = v.rowid AND c.embedded = 1 \
          WHERE 1 = 1",
     );
     let (mut sql, params) = opts.filtered_query(
