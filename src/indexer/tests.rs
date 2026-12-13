@@ -895,6 +895,7 @@ fn pending_sessions_with_gaps_skip_completed_messages_and_keep_empty_sessions() 
     db.seed_message("d", "assistant", "reply");
     db.batch(
         "UPDATE sessions SET chunks_indexed=2 WHERE session_id='c';
+              UPDATE sessions SET message_rowid_lo='invalid', message_rowid_hi=2.5 WHERE session_id='d';
               INSERT INTO messages VALUES ('c','user',x'ff'),('unknown','user',x'ff')",
     );
     assert_chunk_pass(&mut db, 5, 3, 2);
