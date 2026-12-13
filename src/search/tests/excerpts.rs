@@ -272,3 +272,19 @@ fn long_replies_keep_the_question_and_conclusion_when_the_question_matches() {
         );
     }
 }
+
+#[test]
+fn compact_previews_locate_the_match_in_the_reply_even_when_the_question_repeats_a_term() {
+    let answer = "タイムアウトは42秒、上限は7回";
+    let (_dir, mut conn) = db_with_messages(&[("s", "タイムアウトと上限は？"), ("other", answer)]);
+    let reply = format!("{}{}{}", "前".repeat(400), answer, "後".repeat(400));
+    conn.seed_message("s", "assistant", &reply);
+    index_chunks(&mut conn).unwrap();
+    for query in ["タイムアウト AND 42", "上限 AND 7回", "42 AND タイムアウト"] {
+        let hits = search(&conn, query, &at_now()).unwrap();
+        assert_eq!(hits.len(), 2);
+        let hit = hits.iter().find(|h| h.session.session_id == "s").unwrap();
+        assert!(hit.chunk_id.is_some() && hit.excerpt.len() <= 512);
+        assert!(hit.excerpt.contains(answer), "{query}");
+    }
+}

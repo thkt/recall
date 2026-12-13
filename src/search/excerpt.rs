@@ -92,12 +92,19 @@ pub(super) fn fetch_chunks(
                 }
                 let query = &queries[matched.branch];
                 if let KeywordQuery::Filter { terms, .. } = query {
-                    let folded = text.to_ascii_lowercase();
-                    if let Some(focus) = terms
+                    let message_body =
+                        chunk.and_then(|_| lookup(&mut message, [matched.row], session_id));
+                    let (body, offset) = message_body
+                        .as_ref()
+                        .and_then(|(body, _)| text.find(body).map(|at| (body, at)))
+                        .unwrap_or((&text, 0));
+                    let folded = body.to_ascii_lowercase();
+                    if let Some((at, len)) = terms
                         .iter()
-                        .find_map(|t| folded.find(t).map(|at| (at, t.len())))
+                        .filter_map(|t| folded.find(t).map(|at| (at, t.len())))
+                        .max_by_key(|&(_, len)| len)
                     {
-                        return Some((preview(text, Some(focus)), chunk));
+                        return Some((preview(text, Some((offset + at, len))), chunk));
                     }
                 }
                 let expr = query.snippet_query();
