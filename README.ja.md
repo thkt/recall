@@ -38,7 +38,7 @@ recall show abc-123                # セッションIDまたは一意に特定�
 - **最新の決定や撤回を調べる**ときは、候補ごとに最初から `recall show <会話ID>` で会話全体を読みます。抜粋や前後の数発言だけでは、離れた訂正や長い回答の末尾を見落とします。
 - **一致したやり取りだけを照合する**には、検索結果の `inspect` を引数ごと実行します。
 
-`show --chunk` に必須の `--verify` は、索引内の該当するやり取りだけを照合します。内容が変わっていたら再検索してください。前後の発言（各4,000文字まで）やディスク上のログは照合しません。複数チャンクに分かれて `chunk` が null でも、範囲が分かれば該当のやり取りを省略せずに表示します。範囲が分からない場合、`inspect` は会話全体を開きます。
+`show --chunk` に必須の `--verify` は、索引内の該当するやり取りだけを照合します。同じ会話で話者と本文が同じ順序で繰り返されると、`--verify` だけでは何回目のやり取りかを区別できません。内容が変わっていたら再検索してください。前後の発言（各4,000文字まで）やディスク上のログは照合しません。複数チャンクに分かれて `chunk` が null でも、範囲が分かれば該当のやり取りを省略せずに表示します。範囲が分からない場合、`inspect` は会話全体を開きます。
 
 絞り込み条件は `recall search --help` で確認できます。スクリプトでは `--json` を付け、終了コードが0でも `degraded` と `notes` を確認してください。
 
@@ -67,8 +67,14 @@ cargo build --release --locked
 cargo test --locked
 ```
 
-CLIテストにはPython 3と、標準のsqlite3モジュールから使えるSQLite 3.35以上が必要です。テスト用のログと索引は一時ディレクトリに作ります。
+RustのCLIテストは一時ディレクトリにログと索引を作り、ビルドしたバイナリを実行します。[索引のテスト](tests/model_cli/index.rs)では既知の制約を2件再現します。ファイルサイズと更新時刻が変わらない編集は、再構築まで見落とすことがあります。挿入トリガーが欠けると、異なるチャンクに同じIDと世代番号が付くことがあります。[ベクトルの保存処理](src/embedder.rs)では本文も照合するため、この衝突だけでは誤ったチャンクにベクトルが保存されたとは言えません。どちらも自動修復の根拠にはなりません。
 
-[ベンチマーク](benchmarks/)・[ClippyとCIの検査](.github/workflows/ci.yml)
+`make -f verification/Makefile check` で[形式検証](verification/)、単体テストとCLIテスト（`cargo-nextest` が必要）を実行します。Lean はモデルの性質を証明し、Kani は各検証用コードの前提のもとで Rust の実装を検査します。SQLite やファイル操作は CLI テストで確認します。任意の長さのバッチの証明は `make -f verification/Makefile verus` で別途実行します。
+
+CI では Lean とテストを実行します。Kani と Verus は手元で実行します。順位の証明は順序と丸めの単調性を仮定し、SQLite の並び順や浮動小数点演算自体は検証しません。
+
+会話復元ベンチマーク（6問）の実行手順は `cargo run --locked --example agent -- --help` で確認できます。
+
+[ベンチマークのソースコード](benchmarks/)・[ClippyとCIの検査](.github/workflows/ci.yml)
 
 [arjunkmrm/recall](https://github.com/arjunkmrm/recall) に着想を得て開発しました。[MITライセンス](LICENSE)で公開しています。

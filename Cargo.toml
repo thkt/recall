@@ -8,6 +8,11 @@ license = "MIT"
 repository = "https://github.com/thkt/recall"
 
 [[example]]
+name = "agent"
+path = "benchmarks/agent/main.rs"
+test = true
+
+[[example]]
 name = "measure-search"
 path = "benchmarks/measure-search/main.rs"
 test = true

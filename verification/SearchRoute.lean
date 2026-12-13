@@ -10,12 +10,12 @@ inductive Route
   | files | text | hybrid | degraded
   deriving DecidableEq
 
-inductive Query | files | literal | plain
+inductive Query | files | literal | question | plain
   deriving DecidableEq
 
 def route (query : Query) (model : Model) (vector : Vector) : Route :=
   if query = .files then .files else
-  if query = .literal ∨ vector = .empty then .text else
+  if query = .literal ∨ query = .question ∨ vector = .empty then .text else
   match model with
   | .incompatible | .unavailable => .degraded
   | .ready =>
@@ -23,6 +23,9 @@ def route (query : Query) (model : Model) (vector : Vector) : Route :=
     | .empty | .noTokens => .text
     | .hits => .hybrid
     | .failure => .degraded
+
+theorem question_search_is_text_only (m : Model) (v : Vector) :
+    route .question m v = .text := by simp [route]
 
 theorem fusion_guard (q : Query) (m : Model) (v : Vector) :
     route q m v = .hybrid ↔ q = .plain ∧ m = .ready ∧ v = .hits := by

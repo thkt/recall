@@ -61,4 +61,23 @@ theorem enclosed_after_inserts (bounds : Int × Int) (rows : List Int) (id : Int
 
 example : [10, 3, 8].foldl extend (10, 10) = (3, 10) := rfl
 
+def Messages.removes (id : Int) : Messages → Prop
+  | .keep => False
+  | .allOwned => True
+  | .interval lo hi => lo ≤ id ∧ id ≤ hi
+
+theorem clear_removes_inserted_rows (first : Int) (rest : List Int) (id : Int)
+    (inserted : id ∈ first :: rest) (reuse remove : Bool) :
+    let bounds := rest.foldl extend (first, first)
+    let stored : Stored := ⟨none, some bounds.1, some bounds.2⟩
+    (clear (some stored) reuse remove).messages.removes id := by
+  apply (enclosed_after_inserts (first, first) rest id).mpr
+  rcases List.mem_cons.mp inserted with rfl | h
+  · simp
+  · exact ⟨.inr (List.any_eq_true.mpr ⟨id, h, by simp⟩),
+           .inr (List.any_eq_true.mpr ⟨id, h, by simp⟩)⟩
+
+example : ¬(clear (some ⟨none, some 1, some 2⟩) false false).messages.removes 3 := by
+  simp [clear, Messages.removes]
+
 end SessionClear

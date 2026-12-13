@@ -1,48 +1,247 @@
-use std::process::Command;
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::Command,
+};
+use tempfile::TempDir;
 
-fn scenario(name: &str) {
-    let status = Command::new("python3")
-        .args([
-            "-I",
-            "tests/scenarios.py",
-            env!("CARGO_BIN_EXE_recall"),
-            name,
-        ])
-        .status()
-        .expect("Python 3 is required for the CLI tests");
-    assert!(status.success(), "{name} failed: {status}");
+#[path = "support/permissions.rs"]
+mod permissions;
+use permissions::temporary_mode;
+#[path = "model_cli/errors.rs"]
+mod errors;
+#[path = "model_cli/index.rs"]
+mod index;
+#[path = "model_cli/search.rs"]
+mod search;
+#[path = "model_cli/show.rs"]
+mod show;
+
+struct Cli {
+    root: TempDir,
+    db: PathBuf,
+    claude: PathBuf,
+    codex: PathBuf,
 }
 
-macro_rules! offline {
-    ($($case:ident),*) => {
-        $(
-            #[test]
-            fn $case() {
-                scenario(stringify!($case));
-            }
-        )*
-    };
+impl Cli {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("recall.db");
+        let claude = root.path().join("claude");
+        let codex = root.path().join("codex");
+        fs::create_dir(&claude).unwrap();
+        fs::create_dir(&codex).unwrap();
+        Self {
+            root,
+            db,
+            claude,
+            codex,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_recall"));
+        cmd.env_clear()
+            .current_dir(self.root.path())
+            .env("HOME", self.root.path())
+            .env("RECALL_DB", &self.db)
+            .env("RECALL_MODEL_DIR", self.root.path().join("missing"))
+            .env("RECALL_CLAUDE_DIR", &self.claude)
+            .env("RECALL_CODEX_DIR", &self.codex);
+        if let Some(path) = env::var_os("LLVM_PROFILE_FILE") {
+            cmd.env("LLVM_PROFILE_FILE", path);
+        }
+        cmd
+    }
+
+    fn json(&self, args: &[&str]) -> Command {
+        let mut cmd = self.command();
+        cmd.arg("--json").args(args);
+        cmd
+    }
+
+    #[track_caller]
+    fn run(&self, args: &[&str]) -> Value {
+        envelope(&mut self.json(args))["data"].take()
+    }
+
+    #[track_caller]
+    fn human(&self, args: &[&str], code: i32) -> (String, String) {
+        output(self.command().args(args), code)
+    }
+
+    #[track_caller]
+    fn error(&self, args: &[&str], code: i32) -> String {
+        let (_, err) = output(&mut self.json(args), code);
+        if code != 64 || !err.starts_with("error:") {
+            let report: Value = serde_json::from_str(err.lines().last().unwrap()).unwrap();
+            let error = &report["error"];
+            assert_eq!(
+                error["code"],
+                match code {
+                    64 => "USAGE_ERROR",
+                    65 => "DATA_ERROR",
+                    75 => "TEMP_FAILURE",
+                    _ => panic!("{code}"),
+                }
+            );
+            assert_eq!(error["retryable"], code == 75);
+            assert!(!string(&error["message"]).is_empty());
+        }
+        err
+    }
+
+    #[track_caller]
+    fn search(&self, args: &[&str]) -> Vec<Value> {
+        let mut response = envelope(self.json(&["search"]).args(args));
+        let Value::Array(results) = response["data"]["results"].take() else {
+            panic!("expected search results");
+        };
+        results
+    }
+
+    #[track_caller]
+    fn one(&self, args: &[&str]) -> Value {
+        let [hit] = self
+            .search(args)
+            .try_into()
+            .expect("expected exactly one result");
+        hit
+    }
+
+    fn log(&self, id: &str) -> PathBuf {
+        self.claude.join(format!("{id}.jsonl"))
+    }
+
+    fn pairs(&self, id: &str, pairs: &[(&str, &str)]) {
+        let mut file = fs::File::create(self.log(id)).unwrap();
+        for (question, answer) in pairs {
+            writeln!(
+                file,
+                "{}\n{}",
+                turn("user", question),
+                turn("assistant", answer)
+            )
+            .unwrap();
+        }
+    }
+
+    fn connect(&self) -> Connection {
+        Connection::open(&self.db).unwrap()
+    }
+
+    fn sql(&self, statement: &str) {
+        self.connect().execute_batch(statement).unwrap();
+    }
 }
 
-offline!(
-    check_queries,
-    query_edges,
-    question_scope,
-    inspect_windows,
-    inspect_references,
-    reject_old_index,
-    lifecycle,
-    invalid_indexes,
-    scan_changes,
-    stale,
-    corrupt_rows,
-    manifest,
-    streams,
-    preview
-);
+#[track_caller]
+fn output(cmd: &mut Command, code: i32) -> (String, String) {
+    let result = cmd.output().unwrap();
+    let err = String::from_utf8(result.stderr).unwrap();
+    assert!(!err.contains("secret-"));
+    assert_eq!(result.status.code(), Some(code), "{cmd:?} {err}");
+    if code != 0 {
+        assert!(result.stdout.is_empty() && !err.is_empty());
+    }
+    (String::from_utf8(result.stdout).unwrap(), err)
+}
+
+#[track_caller]
+fn envelope(cmd: &mut Command) -> Value {
+    let (out, _) = output(cmd, 0);
+    let value: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(value.as_object().unwrap().len(), 3);
+    assert!(value.get("data").is_some());
+    let warned = value["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|note| !string(note).contains("automated session(s) matching"));
+    assert_eq!(value["degraded"], warned, "{value}");
+    value
+}
+
+fn string(value: &Value) -> &str {
+    value.as_str().unwrap()
+}
+
+fn turn(role: &str, text: &str) -> Value {
+    json!({"type":role,"message":{"content":text}})
+}
+
+fn inspect(hit: &Value) -> Vec<&str> {
+    string(&hit["inspect"]).split_whitespace().skip(1).collect()
+}
+
+fn texts(data: &Value) -> Vec<&str> {
+    data["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| string(&m["text"]))
+        .collect()
+}
+
+fn ids(hits: &[Value]) -> Vec<&str> {
+    let mut ids: Vec<_> = hits.iter().map(|r| string(&r["session_id"])).collect();
+    ids.sort_unstable();
+    ids
+}
 
 #[test]
 #[ignore = "requires RECALL_TEST_MODEL_DIR"]
 fn public_model_cli_contract() {
-    scenario("semantic");
+    let c = Cli::new();
+    let model = env::var_os("RECALL_TEST_MODEL_DIR").unwrap();
+    let run = |args: &[&str]| {
+        let mut response = envelope(c.json(args).env("RECALL_MODEL_DIR", &model));
+        assert_eq!(response["degraded"], false, "{response}");
+        response["data"].take()
+    };
+    c.pairs(
+        "password",
+        &[(
+            "How do I reset a forgotten password?",
+            "Open the sign-in page and choose the reset link.",
+        )],
+    );
+    c.pairs(
+        "bread",
+        &[(
+            "What hydration should a sourdough starter have?",
+            "Feed it equal weights of flour and water.",
+        )],
+    );
+    let query = "locked out after losing credentials";
+    output(
+        c.command()
+            .args(["model", "download"])
+            .env("RECALL_MODEL_DIR", &model),
+        0,
+    );
+    assert_eq!(run(&["index"])["embedded"], 2);
+    assert!(c.search(&[query]).is_empty());
+    let hits = run(&["search", query]);
+    assert_eq!(hits["results"][0]["session_id"], "password");
+    let spec = c.root.path().join("archived.json");
+    fs::write(&spec, c.run(&["model", "manifest"]).to_string()).unwrap();
+    assert_eq!(
+        run(&["--model-manifest", spec.to_str().unwrap(), "search", query]),
+        hits
+    );
+    assert_eq!(run(&["doctor"])["healthy"], true);
+    assert_eq!(run(&["status"])["embedded"], 2);
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(c.log("bread"))
+        .unwrap();
+    writeln!(file, "{}", turn("user", "Flour?")).unwrap();
+    assert_eq!(c.run(&["index"])["preserved_embedded"], 1);
+    assert_eq!(run(&["index"])["embedded"], 1);
+    assert_eq!(c.run(&["status"])["embedded"], 3);
 }

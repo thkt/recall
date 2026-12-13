@@ -38,7 +38,7 @@ If the terms are split across a question and its reply, use `recall search "appr
 - **To check the latest decision or a reversal**, open each relevant session in full with `recall show <session-id>` from the start. Excerpts and nearby messages can miss later corrections or the end of a long reply.
 - **To verify just the matching exchange**, run the result’s `inspect` command with all its arguments.
 
-`show --chunk` requires `--verify`, which checks only the matching exchange in the index. Search again if the content has changed. The check excludes neighboring messages (limited to 4,000 characters each) and the log on disk. When the range is known, you get the full exchange even if it spans several chunks and the result’s `chunk` field is null. When the range is unknown, `inspect` opens the full session.
+`show --chunk` requires `--verify`, which checks only the matching exchange in the index. If the same sequence of roles and messages appears more than once in a session, `--verify` alone cannot tell which occurrence you opened. Search again if the content has changed. The check excludes neighboring messages (limited to 4,000 characters each) and the log on disk. When the range is known, you get the full exchange even if it spans several chunks and the result’s `chunk` field is null. When the range is unknown, `inspect` opens the full session.
 
 For filters, run `recall search --help`. In scripts, use `--json` and check `degraded` and `notes` even on exit code 0.
 
@@ -67,8 +67,14 @@ cargo build --release --locked
 cargo test --locked
 ```
 
-The CLI tests run Python 3 with the standard library and SQLite 3.35 or later. They create temporary logs and indexes.
+The Rust CLI tests run the compiled binary against temporary logs and indexes. Two [indexing tests](tests/model_cli/index.rs) reproduce known limitations. An edit that preserves file size and modification time can go undetected until a rebuild. Without the insert trigger, different chunks can share an ID and generation. The [embedding writer](src/embedder.rs) also checks the content, so this collision alone does not show that a vector was saved to the wrong chunk. Neither case justifies automatic repair.
 
-[Benchmarks](benchmarks/) · [Clippy and CI checks](.github/workflows/ci.yml)
+Run `make -f verification/Makefile check` for the [Lean models and Kani harnesses](verification/) and the CLI and unit tests (requires `cargo-nextest`). Lean proves properties of the models. Kani checks Rust under each harness’s assumptions. The CLI tests exercise SQLite and the filesystem. Run `make -f verification/Makefile verus` separately for the general batch-length proof.
+
+CI runs Lean and the tests. Kani and Verus run separately on your machine. The ranking proofs assume an ordering and monotone rounding. They do not verify SQLite ordering or floating-point arithmetic.
+
+Run `cargo run --locked --example agent -- --help` for instructions in Japanese on running the six-question conversation retrieval benchmark.
+
+[Benchmark source code](benchmarks/) · [Clippy and CI checks](.github/workflows/ci.yml)
 
 Inspired by [arjunkmrm/recall](https://github.com/arjunkmrm/recall). [MIT license](LICENSE).
