@@ -12,7 +12,9 @@ from tempfile import TemporaryDirectory
 binary = Path(sys.argv[1]).resolve()
 
 
-def invoke(*args, code=0, current=None, model=False, human=False, errors=False, variables=None):
+def invoke(
+    *args, code=0, current=None, model=False, human=False, errors=False, variables=None, incomplete=None
+):
     env = {
         "HOME": str(root),
         "RECALL_DB": str(db),
@@ -47,6 +49,9 @@ def invoke(*args, code=0, current=None, model=False, human=False, errors=False, 
     assert set(envelope) == {"degraded", "notes", "data"}
     warnings = [note for note in envelope["notes"] if "automated session(s) matching" not in note]
     assert envelope["degraded"] == bool(warnings), (args, envelope["notes"])
+    if incomplete is not None:
+        assert any("results may be incomplete" in note for note in warnings) == incomplete
+        assert envelope["degraded"] == incomplete
     if model:
         assert not envelope["degraded"], envelope["notes"]
     return envelope["data"]
@@ -294,7 +299,18 @@ def query_edges():
         con.execute("UPDATE sessions SET source='unknown' WHERE session_id='suffix'")
     assert invoke("show", "suffix")["source"] == "claude"
     assert len(invoke("search", "--file", "a_b.rs")["results"]) == 1
-    assert len(invoke("search", "認証")["results"]) == 2
+    assert len(invoke("search", '"認証"', incomplete=True)["results"]) == 2
+    with sqlite3.connect(db) as con:
+        con.executemany(
+            "INSERT INTO messages(session_id,role,text) VALUES (?, 'user', ?)",
+            [("exact", "needle"), ("suffix", "needle in a much longer message")],
+        )
+    assert invoke("search", '"needle"', "--limit", "1", incomplete=False)["results"][0][
+        "session_id"
+    ] == "exact"
+    (claude / "suffix.jsonl").unlink()
+    assert not invoke("index")["skipped_roots"]
+    assert invoke("show", "suffix")["messages"]
     with closing(sqlite3.connect(db)) as con:
         (other,) = con.execute("SELECT id FROM qa_chunks WHERE session_id='wildcard'").fetchone()
     for chunk in (other, 999):
@@ -424,13 +440,20 @@ def scan_changes():
     codex.rename(root / "hidden")
     assert invoke("index", variables={"RECALL_CODEX_ARCHIVED_DIR": str(claude)})["skipped_roots"]
     (root / "hidden").rename(codex)
-    (codex / ("d/" * 10)).mkdir(parents=True)
     date.chmod(0)
     try:
         assert invoke("index")["skipped_roots"]
         assert invoke("status")["sessions"] == len(sources) + 1
     finally:
         date.chmod(0o755)
+    edge = claude / ("d/" * 9)
+    deep = edge / "d"
+    deep.mkdir(parents=True)
+    for folder, name in [(edge, "edge"), (deep, "deep")]:
+        (folder / f"{name}.jsonl").write_text('{"type":"user","message":{"content":"boundary"}}')
+    skipped = invoke("index")["skipped_roots"]
+    assert [row["reason"] for row in skipped] == ["incomplete_enumeration"], skipped
+    assert [r["session_id"] for r in invoke("boundary")["results"]] == ["edge"]
     path = date / f"rollout-{parent}-0.jsonl"
     write(path, "replacement", {"internal": "other"})
     invoke("index")
