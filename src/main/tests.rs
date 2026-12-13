@@ -66,8 +66,8 @@ fn source_diagnostics_preserve_causes_and_suggest_existing_commands() {
         model::DOWNLOAD_COMMAND,
         FIX_ORPHAN_CHUNKS,
         FIX_ORPHAN_EMBEDDINGS,
-        &inspect_hint("session-id", None),
-        &inspect_hint("session-id", Some(42)),
+        &inspect_hint("session-id", None, None),
+        &inspect_hint("session-id", Some(42), None),
     ] {
         assert_command_parses(command);
     }

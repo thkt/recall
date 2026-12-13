@@ -28,6 +28,7 @@ offline!(
     check_queries,
     query_edges,
     inspect_windows,
+    inspect_references,
     reject_old_index,
     lifecycle,
     invalid_indexes,

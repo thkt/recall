@@ -365,6 +365,45 @@ def inspect_windows():
         assert [m["text"] for m in shown["messages"]] == [decision]
 
 
+def inspect_references():
+    path = claude / "alpha.jsonl"
+
+    def write(*pairs):
+        with path.open("w") as f:
+            for question, answer in pairs:
+                for role, text in [("user", question), ("assistant", answer)]:
+                    print(json.dumps({"type": role, "message": {"content": text}}), file=f)
+
+    def inspect(query):
+        [hit] = invoke("search", query)["results"]
+        return hit["inspect"].split()[1:]
+
+    lunar = ("lunar", "moon")
+    solar = ("solar", "sun")
+    write(lunar, solar)
+    invoke("index")
+    saved = inspect('"solar"')
+    write(("intro", "start"), lunar, solar)
+    invoke("index")
+    assert [m["text"] for m in invoke(*saved)["messages"]] == list(solar)
+    invoke("rebuild")
+    assert "search" in invoke(*saved, code=64)
+
+    answer = "界" * 5500 + "最終決定は37秒。"
+    write(lunar, ("solar", answer), ("other", "end"))
+    invoke("rebuild")
+    saved = inspect('"solar"')
+    for cmd in [saved, inspect('"最終決定"')]:
+        assert [m["text"] for m in invoke(*cmd)["messages"]] == ["solar", answer]
+    write(lunar, ("solar", answer + "撤回"), ("other", "end"))
+    invoke("index")
+    invoke(*saved, code=64)
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE messages SET role=NULL WHERE text='moon'")
+    hits = invoke("search", '"lunar"')["results"]
+    assert [h["session_id"] for h in hits] == ["alpha"]
+
+
 def invalid_indexes():
     db.touch()
     assert invoke("status")["sessions"] == 0

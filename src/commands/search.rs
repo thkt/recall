@@ -183,12 +183,12 @@ fn render_results(results: Vec<search::SearchResult>) -> Result<(String, serde_j
         for line in excerpt.trim().lines() {
             writeln!(markdown, "    > {line}")?;
         }
-        let hint = inspect_hint(&session_id, r.chunk_id);
+        let hint = inspect_hint(&session_id, r.chunk_id, r.turn.as_ref());
         writeln!(markdown, "    inspect: {hint}\n")?;
         let mut row = serde_json::json!(s);
         row["inspect"] = match session_id {
             Cow::Borrowed(_) => hint,
-            Cow::Owned(_) => inspect_hint(&s.session_id, r.chunk_id),
+            Cow::Owned(_) => inspect_hint(&s.session_id, r.chunk_id, r.turn.as_ref()),
         }
         .into();
         row["excerpt"] = r.excerpt.into();
@@ -198,7 +198,14 @@ fn render_results(results: Vec<search::SearchResult>) -> Result<(String, serde_j
     Ok((markdown, serde_json::Value::from_iter([("results", rows)])))
 }
 
-pub(crate) fn inspect_hint(session_id: &str, chunk_id: Option<i64>) -> String {
+pub(crate) fn inspect_hint(
+    session_id: &str,
+    chunk_id: Option<i64>,
+    turn: Option<&(i64, String)>,
+) -> String {
+    if let Some((id, digest)) = turn {
+        return format!("recall show {session_id} --chunk {id} --window 0 --verify {digest}");
+    }
     match chunk_id {
         Some(id) => format!("recall show {session_id} --chunk {id} --window 0"),
         None => format!("recall show {session_id}"),

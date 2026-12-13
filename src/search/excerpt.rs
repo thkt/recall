@@ -1,3 +1,4 @@
+use crate::db::turn_digest;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Params, Statement, params};
 use std::collections::HashMap;
@@ -67,6 +68,12 @@ pub(super) fn fetch_chunks(
     )?;
     let mut message = conn.prepare("SELECT text, NULL FROM messages WHERE rowid = ?1")?;
     let mut vector = conn.prepare("SELECT content, ?1 FROM qa_chunks WHERE id = ?1")?;
+    let mut anchor = conn.prepare(
+        "SELECT min(id), min(src_rowid_lo), min(src_rowid_hi) FROM qa_chunks
+         WHERE session_id = ?1 AND (id = ?2 OR ?3 BETWEEN src_rowid_lo AND src_rowid_hi)
+           AND src_rowid_lo IS NOT NULL AND src_rowid_hi IS NOT NULL
+         HAVING min(src_rowid_lo) = max(src_rowid_lo) AND min(src_rowid_hi) = max(src_rowid_hi)",
+    )?;
     let mut endings = HashMap::<String, Vec<usize>>::new();
     let mut results: Vec<_> = sessions
         .enumerate()
@@ -134,13 +141,24 @@ pub(super) fn fetch_chunks(
                         .map(|(s, id)| (preview(s, None), id))
                 })
                 .unwrap_or_default();
-            SearchResult {
+            let row = hits.sessions.get(session_id).map(|hit| hit.first.row);
+            let args = (session_id, chunk_id, row.filter(|_| chunk_id.is_none()));
+            let range: Option<(i64, i64, i64)> =
+                anchor.query_row(args, |r| r.try_into()).optional()?;
+            let turn = match range {
+                Some((id, lo, hi)) => {
+                    turn_digest(conn, session_id, &(lo..=hi))?.map(|digest| (id, digest))
+                }
+                None => None,
+            };
+            Ok(SearchResult {
                 session,
                 excerpt,
                 chunk_id,
-            }
+                turn,
+            })
         })
-        .collect();
+        .collect::<Result<_>>()?;
     for group in endings.values() {
         preview_replies(&mut results, group);
     }

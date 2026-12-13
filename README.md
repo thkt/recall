@@ -27,7 +27,11 @@ Quote a phrase to look it up literally, for example `recall search '"IS NOT NULL
 
 Quotes and uppercase `AND`, `OR`, or `NOT` search message bodies without loading the model. Plain queries can also return semantically similar sessions when the model is available. Terms of one or two characters require checking message text directly, which can be slow on large indexes. Case folding for short terms applies only to ASCII letters.
 
-Search returns up to 10 sessions by default. Start with `--limit 5` for a shorter list. Lists use short excerpts (normally up to 512 UTF-8 bytes). A single text result with a unique matching chunk includes that chunk, up to 4,096 bytes. Long literal matches can also exceed 512 bytes. Use the result’s `inspect` command to read the matching exchange. Increase `--window` to include neighboring messages. Without a chunk ID, `inspect` opens the session.
+Search returns up to 10 sessions by default. Start with `--limit 5` for a shorter list. Lists use short excerpts (normally up to 512 UTF-8 bytes). A single text result with a unique matching chunk includes that chunk, up to 4,096 bytes. Long literal matches can also exceed 512 bytes.
+
+Run the result’s `inspect` command as printed. When the matching exchange is known, it includes `--verify` and reads the entire exchange, even if it spans several chunks and the result's `chunk` field is null. If the indexed text changes, search again. Increase `--window` for neighboring messages. Verification covers the selected exchange only. It checks the index, not the original log on disk.
+
+When the exchange cannot be identified, `inspect` can open the whole session. Older commands without `--verify` cannot detect reused chunk IDs. Manual `show --chunk` without verification still clips each message to 4,000 characters.
 
 For filters, run `recall search --help`. In scripts, use `--json` and check `degraded` and `notes` even on exit code 0.
 

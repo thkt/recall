@@ -37,6 +37,7 @@ pub struct SearchResult {
     pub session: SessionData,
     pub excerpt: String,
     pub chunk_id: Option<i64>,
+    pub turn: Option<(i64, String)>,
 }
 
 #[cfg_attr(test, derive(Debug, PartialEq))]
@@ -505,6 +506,7 @@ fn file_list_outcome(
                         session,
                         excerpt: String::new(),
                         chunk_id: None,
+                        turn: None,
                     });
                 }
                 Ok(DecodedSession::UnknownSource { .. }) => {}

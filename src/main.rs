@@ -82,6 +82,12 @@ enum Command {
         /// Anchor on a qa_chunk id and show only its message range plus neighbors
         #[arg(long)]
         chunk: Option<i64>,
+        #[arg(
+            long,
+            requires = "chunk",
+            help = "Verify the original turn from a search result and read it in full"
+        )]
+        verify: Option<String>,
         /// Per-side neighbor count around the anchored chunk (requires --chunk)
         #[arg(long, default_value_t = commands::show::DEFAULT_WINDOW)]
         window: i64,
@@ -191,8 +197,16 @@ fn dispatch(
         Some(Command::Show {
             session_id,
             chunk,
+            verify,
             window,
-        }) => commands::show::run_show(&session_id, cli.verbose, chunk, window, &db_path()?),
+        }) => commands::show::run_show(
+            &session_id,
+            cli.verbose,
+            chunk,
+            window,
+            verify.as_deref(),
+            &db_path()?,
+        ),
         Some(Command::Classify { all, dry_run }) => {
             commands::classify::run_classify(all, dry_run, &db_path()?)
         }

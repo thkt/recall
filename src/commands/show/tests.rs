@@ -63,7 +63,7 @@ fn show_resolves_session_prefixes_and_renders_control_characters_in_all_views() 
                 ("abc", false, ""),
                 ("abc\x07-123", true, "- file: /logs/f.jsonl\n"),
             ] {
-                let out = run_show(id, verbose, chunk, 3, &path).unwrap();
+                let out = run_show(id, verbose, chunk, 3, None, &path).unwrap();
                 out.assert_clean_output(&format!("{header}{extra}{file}\n{body}"), &expected);
             }
         };
@@ -91,7 +91,7 @@ fn show_resolves_session_prefixes_and_renders_control_characters_in_all_views() 
         "UPDATE sessions SET source='bogus' WHERE session_id=?1",
         [literal],
     );
-    let out = run_show(literal, false, None, 0, &path).unwrap();
+    let out = run_show(literal, false, None, 0, None, &path).unwrap();
     assert_eq!(out.data["session_id"], literal);
     assert!(out.markdown.contains("- source: claude\n"));
     assert_eq!(out.data["source"], "claude");
@@ -110,14 +110,14 @@ fn show_resolves_session_prefixes_and_renders_control_characters_in_all_views() 
             "Multiple sessions match 'abc':\n  abc-123  fix-login\n  abc-456  other\n  abc-789  slug\nNarrow the session ID prefix to match exactly one session",
         ),
     ] {
-        let error = run_show(id, false, chunk, 0, &path).unwrap_err();
+        let error = run_show(id, false, chunk, 0, None, &path).unwrap_err();
         assert!(
             matches!(error.downcast_ref(), Some(RecallError::Usage(message)) if message == expected),
             "{error:#}"
         );
     }
     conn.batch("UPDATE sessions SET project=NULL WHERE session_id='abc-789'");
-    let err = run_show("abc", false, None, 0, &path).unwrap_err();
+    let err = run_show("abc", false, None, 0, None, &path).unwrap_err();
     assert_eq!(
         err.to_string(),
         "Invalid column type Null at index: 3, name: project"
@@ -138,13 +138,13 @@ fn only_displayed_messages_must_be_readable() {
         conn.batch(&format!(
             "UPDATE messages SET {column} = NULL WHERE rowid={bad_row}"
         ));
-        let out = show(&conn, "s1", Some(1), 0, false).unwrap();
+        let out = show(&conn, "s1", Some(1), 0, false, None).unwrap();
         assert_eq!(
             out.data["messages"],
             json!([{"rowid":1,"role":"user","text":"q","in_chunk":true}])
         );
         for chunk in [None, Some(1)] {
-            let error = show(&conn, "s1", chunk, 1, false).unwrap_err();
+            let error = show(&conn, "s1", chunk, 1, false, None).unwrap_err();
             assert_eq!(
                 error.to_string(),
                 format!("Invalid column type Null at index: {index}, name: {column}")
@@ -167,7 +167,8 @@ fn window_counts_session_messages_and_requires_a_matching_row() {
         INSERT INTO qa_chunks (id, session_id, content, src_rowid_lo, src_rowid_hi) VALUES
         (1, 's1', 'answer', 10, 10), (2, 's1', 'missing', 9, 9);",
     );
-    let messages = |id| show(&conn, "s1", Some(id), 1, false).unwrap().data["messages"].take();
+    let messages =
+        |id| show(&conn, "s1", Some(id), 1, false, None).unwrap().data["messages"].take();
     assert_eq!(
         messages(1),
         json!([
