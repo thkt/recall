@@ -352,6 +352,11 @@ def question_scope():
         [reply] = invoke("search", query, "--question", "Orion")["results"]
         assert reply["session_id"] == "target" and "42日で確定" in reply["excerpt"]
         assert reply["inspect"] == hit["inspect"]
+    mixed = " OR ".join(["仮"] + ["(missing AND 仮)"] * 1000 + ["(日で確定 AND 42)"])
+    for options in [(), ("--question", "Orion")]:
+        expected = invoke("search", "仮 OR (日で確定 AND 42)", *options)["results"]
+        assert [row["session_id"] for row in expected] == ["target"]
+        assert invoke("search", mixed, *options)["results"] == expected
     assert not invoke("search", "確定 NOT 42", "--question", "Orion")["results"]
     assert not invoke("search", "確定", "--question", "absent")["results"]
     invoke("search", "確定", "--question", " ", code=64)

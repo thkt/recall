@@ -454,7 +454,7 @@ fn independent_alternatives_keep_the_relevance_of_required_fts_groups() {
 }
 
 #[test]
-fn ranked_replies_reserve_a_parameter_for_the_question_in_each_batch() {
+fn reply_batches_reserve_a_parameter_for_the_question() {
     let (_dir, conn) = db_with_messages(&[("s", "Orion")]);
     conn.seed_message("s", "assistant", "approved 42");
     conn.set_limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 16)
@@ -464,5 +464,6 @@ fn ranked_replies_reserve_a_parameter_for_the_question_in_each_batch() {
         ..at_now()
     };
     let query = format!("{}(approved AND 42)", "(missing AND 仮) OR ".repeat(7));
-    check_queries(&conn, &opts, &[(&query, &["s"])]);
+    let mixed = format!("仮 OR {query}");
+    check_queries(&conn, &opts, &[(&query, &["s"]), (&mixed, &["s"])]);
 }

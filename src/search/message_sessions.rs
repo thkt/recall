@@ -1,7 +1,6 @@
 use crate::fts_query::KeywordQuery;
 use std::collections::HashMap;
 
-use itertools::Itertools;
 use rusqlite::{Connection, limits::Limit};
 
 use crate::db::json_ids;
@@ -64,29 +63,8 @@ impl TextHits {
             .as_ref()
             .map(|q| q.reply_scope(ranked, shared))
             .unwrap_or_default();
-        let result = if queries.len() > 1 && !ranked {
-            let mut args: Vec<&String> = Vec::new();
-            let cases = queries
-                .iter()
-                .enumerate()
-                .map(|(i, query)| {
-                    let (predicate, params) = query.condition();
-                    args.extend(params);
-                    if query.ranked() {
-                        format!(
-                            "WHEN rowid IN (SELECT rowid FROM messages WHERE {predicate}) THEN {i}"
-                        )
-                    } else {
-                        format!("WHEN {predicate} THEN {i}")
-                    }
-                })
-                .join(" ");
-            let sql = format!(
-                "SELECT rowid, -1.0, session_id, CASE {cases} END FROM messages WHERE 1{scope}"
-            );
-            hits.read_matches(conn, &sql, args.iter().chain(&values))
-        } else if shared {
-            hits.ranked_replies(conn, queries, &scope, &values)
+        let result = if queries.len() > 1 && (!ranked || shared) {
+            hits.batched_matches(conn, queries, &scope, &values, ranked)
         } else {
             queries.iter().enumerate().try_for_each(|(branch, query)| {
                 let (predicate, params) = query.condition();
@@ -100,35 +78,54 @@ impl TextHits {
         hits
     }
 
-    fn ranked_replies(
+    fn batched_matches(
         &mut self,
         conn: &Connection,
         queries: &[KeywordQuery],
         scope: &str,
         values: &[&String],
+        ranked: bool,
     ) -> rusqlite::Result<()> {
-        let max_terms = conn.limit(Limit::SQLITE_LIMIT_COMPOUND_SELECT)?.min(32) as usize;
+        let max_terms = if ranked {
+            conn.limit(Limit::SQLITE_LIMIT_COMPOUND_SELECT)?.min(32) as usize
+        } else {
+            256
+        };
         let max_params = conn.limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER)? as usize;
-        let mut sql = scope.to_owned();
-        let mut args = values.to_vec();
-        let mut terms = 0;
-        for (branch, query) in queries.iter().enumerate() {
-            let (predicate, params) = query.condition();
-            if terms > 0 && (terms == max_terms || args.len() + params.clone().count() > max_params)
-            {
-                self.read_matches(conn, &sql, &args)?;
-                sql.truncate(scope.len());
-                args.truncate(values.len());
-                terms = 0;
+        let mut branches = queries.iter().enumerate().peekable();
+        while branches.peek().is_some() {
+            let mut parts = Vec::new();
+            let mut args = Vec::new();
+            while let Some(&(branch, query)) = branches.peek() {
+                let (predicate, params) = query.condition();
+                if !parts.is_empty()
+                    && (parts.len() == max_terms
+                        || values.len() + args.len() + params.clone().count() > max_params)
+                {
+                    break;
+                }
+                branches.next();
+                args.extend(params);
+                parts.push(if ranked {
+                    format!("SELECT rowid, coalesce(rank, -1.0), session_id, {branch} FROM messages WHERE {predicate} AND role = 'assistant' AND +rowid IN replies")
+                } else if query.ranked() {
+                    format!("WHEN rowid IN (SELECT rowid FROM messages WHERE {predicate}) THEN {branch}")
+                } else {
+                    format!("WHEN {predicate} THEN {branch}")
+                });
             }
-            if terms > 0 {
-                sql.push_str(" UNION ALL ");
+            if ranked {
+                let sql = format!("{scope}{}", parts.join(" UNION ALL "));
+                self.read_matches(conn, &sql, values.iter().chain(&args))?;
+            } else {
+                let cases = parts.join(" ");
+                let sql = format!(
+                    "SELECT rowid, -1.0, session_id, CASE {cases} END FROM messages WHERE 1{scope}"
+                );
+                self.read_matches(conn, &sql, args.iter().chain(values))?;
             }
-            sql.push_str(&format!("SELECT rowid, coalesce(rank, -1.0), session_id, {branch} FROM messages WHERE {predicate} AND role = 'assistant' AND +rowid IN replies"));
-            args.extend(params);
-            terms += 1;
         }
-        self.read_matches(conn, &sql, &args)
+        Ok(())
     }
 
     fn read_matches(
