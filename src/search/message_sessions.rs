@@ -2,7 +2,7 @@ use crate::fts_query::KeywordQuery;
 use std::collections::HashMap;
 
 use itertools::Itertools;
-use rusqlite::Connection;
+use rusqlite::{Connection, limits::Limit};
 
 use crate::db::json_ids;
 
@@ -59,9 +59,10 @@ impl TextHits {
         let mut hits = Self::default();
         let ranked = queries.iter().all(KeywordQuery::ranked);
         let question = question.map(KeywordQuery::literal);
-        let (suffix, values) = question
+        let shared = ranked && queries.len() > 1 && question.is_some();
+        let (scope, values) = question
             .as_ref()
-            .map(|q| q.reply_scope(ranked))
+            .map(|q| q.reply_scope(ranked, shared))
             .unwrap_or_default();
         let result = if queries.len() > 1 && !ranked {
             let mut args: Vec<&String> = Vec::new();
@@ -81,13 +82,15 @@ impl TextHits {
                 })
                 .join(" ");
             let sql = format!(
-                "SELECT rowid, -1.0, session_id, CASE {cases} END FROM messages WHERE 1{suffix}"
+                "SELECT rowid, -1.0, session_id, CASE {cases} END FROM messages WHERE 1{scope}"
             );
             hits.read_matches(conn, &sql, args.iter().chain(&values))
+        } else if shared {
+            hits.ranked_replies(conn, queries, &scope, &values)
         } else {
             queries.iter().enumerate().try_for_each(|(branch, query)| {
                 let (predicate, params) = query.condition();
-                let sql = format!("SELECT rowid, coalesce(rank, -1.0), session_id, {branch} FROM messages WHERE {predicate}{suffix}");
+                let sql = format!("SELECT rowid, coalesce(rank, -1.0), session_id, {branch} FROM messages WHERE {predicate}{scope}");
                 hits.read_matches(conn, &sql, params.chain(values.iter().copied()))
             })
         };
@@ -95,6 +98,37 @@ impl TextHits {
             hits.record_error(error);
         }
         hits
+    }
+
+    fn ranked_replies(
+        &mut self,
+        conn: &Connection,
+        queries: &[KeywordQuery],
+        scope: &str,
+        values: &[&String],
+    ) -> rusqlite::Result<()> {
+        let max_terms = conn.limit(Limit::SQLITE_LIMIT_COMPOUND_SELECT)?.min(32) as usize;
+        let max_params = conn.limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER)? as usize;
+        let mut sql = scope.to_owned();
+        let mut args = values.to_vec();
+        let mut terms = 0;
+        for (branch, query) in queries.iter().enumerate() {
+            let (predicate, params) = query.condition();
+            if terms > 0 && (terms == max_terms || args.len() + params.clone().count() > max_params)
+            {
+                self.read_matches(conn, &sql, &args)?;
+                sql.truncate(scope.len());
+                args.truncate(values.len());
+                terms = 0;
+            }
+            if terms > 0 {
+                sql.push_str(" UNION ALL ");
+            }
+            sql.push_str(&format!("SELECT rowid, coalesce(rank, -1.0), session_id, {branch} FROM messages WHERE {predicate} AND role = 'assistant' AND +rowid IN replies"));
+            args.extend(params);
+            terms += 1;
+        }
+        self.read_matches(conn, &sql, &args)
     }
 
     fn read_matches(
@@ -126,12 +160,10 @@ impl KeywordQuery {
         !matches!(self, Self::Filter { ranked: None, .. })
     }
 
-    fn reply_scope(&self, ranked_answers: bool) -> (String, Vec<&String>) {
+    fn reply_scope(&self, ranked_answers: bool, shared: bool) -> (String, Vec<&String>) {
         let (predicate, params) = self.condition();
-        let row = if ranked_answers { "+rowid" } else { "rowid" };
-        let sql = format!(
-            " AND role = 'assistant' AND {row} IN (
-                WITH questions AS MATERIALIZED (
+        let replies = format!(
+            "WITH questions AS MATERIALIZED (
                     SELECT rowid AS id, session_id FROM messages WHERE role = 'user' AND {predicate}
                 ), turns AS (
                     SELECT rowid AS id, max(rowid) FILTER (WHERE role = 'user')
@@ -140,13 +172,18 @@ impl KeywordQuery {
                     WHERE rowid >= (SELECT min(id) FROM questions)
                       AND session_id IN (SELECT session_id FROM questions)
                 )
-                SELECT id FROM turns WHERE id > question AND question IN (SELECT id FROM questions)
-            )"
+                SELECT id FROM turns WHERE id > question AND question IN (SELECT id FROM questions)"
         );
+        let sql = if shared {
+            format!("WITH replies AS MATERIALIZED ({replies}) ")
+        } else {
+            let row = if ranked_answers { "+rowid" } else { "rowid" };
+            format!(" AND role = 'assistant' AND {row} IN ({replies})")
+        };
         (sql, params.collect::<Vec<_>>())
     }
 
-    fn condition(&self) -> (&str, impl Iterator<Item = &String>) {
+    fn condition(&self) -> (&str, impl Iterator<Item = &String> + Clone) {
         let (predicate, params, ranked): (&str, &[String], _) = match self {
             Self::Fts(expr) => ("text MATCH ?", &[], Some(expr)),
             Self::Filter {

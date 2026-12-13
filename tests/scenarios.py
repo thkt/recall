@@ -347,6 +347,11 @@ def question_scope():
         assert hit["session_id"] == "wild"
     [hit] = invoke("search", "日で確定", "--question", "Orion")["results"]
     assert hit["session_id"] == "target"
+    for count in (1, 500, 1000):
+        query = " OR ".join(["(missing AND 仮)"] * count + ["(日で確定 AND 42)"])
+        [reply] = invoke("search", query, "--question", "Orion")["results"]
+        assert reply["session_id"] == "target" and "42日で確定" in reply["excerpt"]
+        assert reply["inspect"] == hit["inspect"]
     assert not invoke("search", "確定 NOT 42", "--question", "Orion")["results"]
     assert not invoke("search", "確定", "--question", "absent")["results"]
     invoke("search", "確定", "--question", " ", code=64)
