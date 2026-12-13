@@ -125,3 +125,29 @@ fn an_unreadable_fts_snippet_falls_back_to_a_readable_vector_chunk_or_an_empty_e
     assert_eq!(found(&unreadable.results), [("s", "", None)]);
     assert!(!unreadable.results_incomplete && !unreadable.vec_degraded);
 }
+
+#[test]
+fn long_filtered_messages_show_matching_text_within_one_fragment() {
+    for (left, right) in [(0, 3000), (3000, 3000), (3000, 0)] {
+        let text = format!("{}Rust 設定 A%{}", "猫".repeat(left), "犬".repeat(right));
+        let (_dir, mut conn) = db_with_messages(&[("long", &text)]);
+        for indexed in [false, true] {
+            if indexed {
+                index_chunks(&mut conn).unwrap();
+            }
+            for query in ["設定", "rust AND 設定", "a%", "不在 OR 設定"] {
+                let results = search(&conn, query, &at_now()).unwrap();
+                let [hit] = results.as_slice() else {
+                    panic!("{query}")
+                };
+                assert!(
+                    hit.excerpt.len() <= 4096,
+                    "{query}: {} bytes",
+                    hit.excerpt.len()
+                );
+                assert!(hit.excerpt.contains("Rust 設定 A%"));
+                assert_eq!(hit.chunk_id, None);
+            }
+        }
+    }
+}

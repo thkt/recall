@@ -106,34 +106,56 @@ impl Node<'_> {
         group(nodes, |nodes| Self::Group(Junction::And, nodes)).unwrap()
     }
 
-    fn needs_scan(&self, keep_exclusions: bool) -> bool {
+    fn needs_scan(&self) -> bool {
         match self {
             Self::Term(s) => !has_trigram(s),
-            Self::Not(_) if keep_exclusions => true,
-            Self::Group(_, nodes) | Self::Not(nodes) => {
-                nodes.iter().any(|node| node.needs_scan(keep_exclusions))
+            Self::Group(_, nodes) | Self::Not(nodes) => nodes.iter().any(Self::needs_scan),
+        }
+    }
+
+    fn ranked_terms(&self, terms: &mut Vec<String>) -> Option<String> {
+        match self {
+            Self::Term(text) => {
+                terms.push(text.to_ascii_lowercase());
+                has_trigram(text).then(|| fts_quote(text))
+            }
+            Self::Not(nodes) => nodes[0].ranked_terms(terms),
+            Self::Group(junction, nodes) => {
+                let parts: Vec<_> = nodes.iter().filter_map(|n| n.ranked_terms(terms)).collect();
+                let separator = match junction {
+                    Junction::And => " AND ",
+                    Junction::Or if parts.len() == nodes.len() => " OR ",
+                    Junction::Or => return None,
+                };
+                (!parts.is_empty()).then(|| format!("({})", parts.join(separator)))
             }
         }
     }
 
     pub(super) fn compile(self) -> KeywordQuery {
-        if !self.needs_scan(false) {
+        if !self.needs_scan() {
             return KeywordQuery::Fts(self.render(None));
         }
-        let (filter, ranked) = match self {
-            Self::Group(Junction::And, nodes) => {
-                let (filters, ranked) = nodes.into_iter().partition(|node| node.needs_scan(true));
-                (Self::and(filters), ranked)
+        let mut terms = Vec::new();
+        let ranked = self.ranked_terms(&mut terms);
+        let filter = match self {
+            Self::Group(Junction::And, mut nodes) => {
+                nodes.retain(|node| !matches!(node, Self::Term(s) if has_trigram(s)));
+                Self::and(nodes)
             }
-            other => (other, Vec::new()),
+            other => other,
         };
         let mut params = Vec::new();
         let mut predicate = filter.render(Some(&mut params));
-        if !ranked.is_empty() {
-            params.push(Self::and(ranked).render(None));
+        if let Some(expr) = ranked {
+            params.push(expr);
             predicate.push_str(" AND text MATCH ?");
         }
-        KeywordQuery::Filter { predicate, params }
+        KeywordQuery::Filter {
+            terms,
+            predicate,
+            params,
+        }
     }
 
     fn render(&self, mut params: Option<&mut Vec<String>>) -> String {

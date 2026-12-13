@@ -372,3 +372,25 @@ fn mixed_search_keeps_long_exclusion_lists_out_of_the_fts_parser() {
     let query = format!("設定 AND Rust{}", " NOT other".repeat(100));
     assert_eq!(ids(&search(&conn, &query, &at_now()).unwrap()), ["hit"]);
 }
+
+#[test]
+fn equivalent_mixed_filters_keep_the_positive_terms_relevance() {
+    let (_dir, conn) = db_with_messages(&[
+        (
+            "a",
+            "Rust 設定 with a lengthy unrelated account of other tasks",
+        ),
+        ("z", "Rust Rust 設定"),
+        ("excluded", "Rust 設定 java"),
+        ("partial", "Rust"),
+    ]);
+    for query in [
+        "Rust AND 設定 NOT java",
+        "Rust NOT java AND 設定",
+        "(Rust AND 設定) NOT java",
+        "(Rust AND 設定 NOT java) OR Swift",
+    ] {
+        let hits = search(&conn, query, &at_now()).unwrap();
+        assert_eq!(ids(&hits), ["z", "a"], "{query}");
+    }
+}

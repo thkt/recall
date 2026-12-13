@@ -433,7 +433,7 @@ pub fn search_awaiting_embedder<'e>(
             now_ms,
             Some(found.hits.session_ids_json()),
         )?,
-        results: excerpt::fetch_chunks(conn, keyword.fts(), &found.hits, sessions)?,
+        results: excerpt::fetch_chunks(conn, keyword, &found.hits, sessions)?,
         vec_degraded: vectors.is_err(),
         results_incomplete: metadata_incomplete
             || found.hits.errors > 0

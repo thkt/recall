@@ -69,7 +69,9 @@ impl TextHits {
                 "SELECT rowid, rank, session_id FROM messages WHERE text MATCH ?",
                 slice::from_ref(expr),
             ),
-            KeywordQuery::Filter { predicate, params } => {
+            KeywordQuery::Filter {
+                predicate, params, ..
+            } => {
                 filter_sql = format!(
                     "SELECT rowid, coalesce(rank, -1.0), session_id FROM messages WHERE {predicate}"
                 );

@@ -1,6 +1,7 @@
 use crate::db::{chunk_pending, execute_rows, read_rows, read_scalar};
 mod chunk_state;
 mod chunker;
+pub(crate) use chunker::FRAGMENT_BYTES;
 mod chunks;
 mod diagnostics;
 mod scan;

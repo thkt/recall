@@ -143,6 +143,7 @@ fn segment_script_boundaries(query: &str) -> String {
 pub(crate) enum KeywordQuery {
     Fts(String),
     Filter {
+        terms: Vec<String>,
         predicate: String,
         params: Vec<String>,
     },

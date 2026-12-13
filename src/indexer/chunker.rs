@@ -4,7 +4,7 @@ use std::{borrow::Cow, iter, mem};
 use crate::parser::{Message, Role};
 
 const MAX_QA_BYTES: usize = 16_000;
-const FRAGMENT_BYTES: usize = 4_096;
+pub(crate) const FRAGMENT_BYTES: usize = 4_096;
 
 #[derive(Clone, Copy)]
 enum ChunkFormat {
