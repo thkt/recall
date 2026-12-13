@@ -5,7 +5,7 @@ use anyhow::Result;
 use rusqlite::Connection;
 use std::fmt::Write;
 use std::path::Path;
-use std::{borrow::Cow, collections::VecDeque, ops::RangeInclusive};
+use std::{borrow::Cow, ops::RangeInclusive};
 
 mod read;
 
@@ -25,7 +25,7 @@ fn message_body(mut text: String, clip: bool) -> String {
 
 struct Window {
     bounds: RangeInclusive<i64>,
-    radius: usize,
+    radius: i64,
 }
 
 fn render_messages(
@@ -34,42 +34,40 @@ fn render_messages(
     window: Option<&Window>,
     markdown: &mut String,
 ) -> Result<serde_json::Value> {
-    let mut stmt = conn
-        .prepare("SELECT rowid, role, text FROM messages WHERE session_id = ?1 ORDER BY rowid")?;
-    let mut rows = stmt.query([session_id])?;
+    let (lo, hi, radius) = window.map_or((i64::MIN, i64::MAX, 0), |w| {
+        (*w.bounds.start(), *w.bounds.end(), w.radius)
+    });
+    let mut stmt = conn.prepare(
+        "WITH preceding AS (
+            SELECT rowid AS id FROM messages WHERE session_id = ?1 AND rowid < ?2
+            ORDER BY rowid DESC LIMIT ?4
+         ), following AS (
+            SELECT rowid AS id FROM messages WHERE session_id = ?1 AND rowid > ?3
+            ORDER BY rowid LIMIT ?4
+         )
+         SELECT rowid, role, text FROM messages
+         WHERE session_id = ?1
+           AND rowid BETWEEN coalesce((SELECT min(id) FROM preceding), ?2)
+                         AND coalesce((SELECT max(id) FROM following), ?3)
+           AND (?4 = 0 OR EXISTS (
+               SELECT 1 FROM messages WHERE session_id = ?1 AND rowid BETWEEN ?2 AND ?3
+           ))
+         ORDER BY rowid",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![session_id, lo, hi, radius])?;
     let mut messages = Vec::new();
-    let mut preceding = VecDeque::new();
-    let mut remaining = 0;
     while let Some(record) = rows.next()? {
-        let row: (i64, String, String) = record.try_into()?;
-        if let Some(Window { bounds, radius }) = window {
-            if row.0 < *bounds.start() {
-                preceding.push_back(row);
-                if preceding.len() > *radius {
-                    preceding.pop_front();
-                }
-                continue;
-            }
-            if bounds.contains(&row.0) {
-                remaining = *radius;
-            } else if remaining == 0 {
-                continue;
-            } else {
-                remaining -= 1;
-            }
+        let (id, role, text): (i64, String, String) = record.try_into()?;
+        let inside = window.map(|w| w.bounds.contains(&id));
+        let marker = if inside == Some(true) { " (chunk)" } else { "" };
+        let body = message_body(text, inside.is_some());
+        writeln!(markdown, "## [{role}]{marker}\n{body}\n")?;
+        let mut message = serde_json::Value::from_iter([("role", role), ("text", body)]);
+        if let Some(inside) = inside {
+            message["rowid"] = id.into();
+            message["in_chunk"] = inside.into();
         }
-        for (id, role, text) in preceding.drain(..).chain([row]) {
-            let inside = window.map(|w| w.bounds.contains(&id));
-            let marker = if inside == Some(true) { " (chunk)" } else { "" };
-            let body = message_body(text, inside.is_some());
-            writeln!(markdown, "## [{role}]{marker}\n{body}\n")?;
-            let mut message = serde_json::Value::from_iter([("role", role), ("text", body)]);
-            if let Some(inside) = inside {
-                message["rowid"] = id.into();
-                message["in_chunk"] = inside.into();
-            }
-            messages.push(message);
-        }
+        messages.push(message);
     }
     Ok(messages.into())
 }
@@ -84,7 +82,7 @@ fn show(
     let session = read::resolve_session(conn, prefix)?;
     let window = read::chunk_bounds(conn, &session.session_id, chunk)?.map(|bounds| Window {
         bounds,
-        radius: window.clamp(0, 50) as usize,
+        radius: window.clamp(0, 50),
     });
     let session_id = ansi::strip_control_chars(&session.session_id);
     let mut markdown = format!(

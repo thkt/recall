@@ -125,7 +125,7 @@ fn show_resolves_session_prefixes_and_renders_control_characters_in_all_views() 
 }
 
 #[test]
-fn unreadable_saved_messages_report_the_same_column_in_both_views() {
+fn only_displayed_messages_must_be_readable() {
     let (_dir, conn) = db::setup_test_db();
     conn.seed_session("s1");
     conn.batch("INSERT INTO messages (rowid, session_id, role, text) VALUES (1, 's1', 'user', 'q'), (2, 's1', 'assistant', 'outside');
@@ -138,8 +138,13 @@ fn unreadable_saved_messages_report_the_same_column_in_both_views() {
         conn.batch(&format!(
             "UPDATE messages SET {column} = NULL WHERE rowid={bad_row}"
         ));
+        let out = show(&conn, "s1", Some(1), 0, false).unwrap();
+        assert_eq!(
+            out.data["messages"],
+            json!([{"rowid":1,"role":"user","text":"q","in_chunk":true}])
+        );
         for chunk in [None, Some(1)] {
-            let error = show(&conn, "s1", chunk, 0, false).unwrap_err();
+            let error = show(&conn, "s1", chunk, 1, false).unwrap_err();
             assert_eq!(
                 error.to_string(),
                 format!("Invalid column type Null at index: {index}, name: {column}")
@@ -149,4 +154,27 @@ fn unreadable_saved_messages_report_the_same_column_in_both_views() {
             "UPDATE messages SET {column} = 'outside' WHERE rowid={bad_row}"
         ));
     }
+}
+
+#[test]
+fn window_counts_session_messages_and_requires_a_matching_row() {
+    let (_dir, conn) = db::setup_test_db();
+    conn.seed_session("s1");
+    conn.batch(
+        "INSERT INTO messages (rowid, session_id, role, text) VALUES
+        (1, 's1', 'user', 'before'), (9, 'other', 'user', 'skip'),
+        (10, 's1', 'assistant', 'answer'), (25, 's1', 'user', 'after');
+        INSERT INTO qa_chunks (id, session_id, content, src_rowid_lo, src_rowid_hi) VALUES
+        (1, 's1', 'answer', 10, 10), (2, 's1', 'missing', 9, 9);",
+    );
+    let messages = |id| show(&conn, "s1", Some(id), 1, false).unwrap().data["messages"].take();
+    assert_eq!(
+        messages(1),
+        json!([
+            {"rowid":1,"role":"user","text":"before","in_chunk":false},
+            {"rowid":10,"role":"assistant","text":"answer","in_chunk":true},
+            {"rowid":25,"role":"user","text":"after","in_chunk":false}
+        ])
+    );
+    assert_eq!(messages(2), json!([]));
 }
