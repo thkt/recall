@@ -10,6 +10,12 @@ fn full_precision_and_even_rounding_determine_the_verdict() {
         assert_eq!(summary.p95_seconds, s);
         assert_eq!(summary.passes(2.0), pass);
     }
+    let mixed = measure(&["first", "slow"], 2, 0.3, &[], |q| {
+        Ok((if q == "slow" { 0.4 } else { 0.1 }, false, false))
+    })
+    .unwrap();
+    assert_eq!(mixed.over_limit, 2);
+    assert!(!mixed.passes(0.3));
     let mut samples = (0..=30).rev();
     let summary = measure(&["q"], 30, 28.0, &[], |_| {
         Ok((f64::from(samples.next().unwrap()), false, false))
@@ -74,7 +80,6 @@ if [ "$1" = "status" ]; then
 fi
 test "$1" = "search" && test "$3" = "--json" || exit 9
 case "$2" in
-  slow) sleep 0.4 ;;
   bad) echo 'private failure' >&2; exit 65 ;;
 esac
 degraded=false
@@ -97,14 +102,15 @@ echo "{\"degraded\":$degraded,\"data\":{\"results\":[\"private-session\"]}}"
         Path::new("--runs"),
         Path::new("2"),
     ]);
+    args.limit_seconds = f64::MAX;
     for (query, failed, expected_over, pass) in [
         ("private query", 0, 0, true),
         ("bad", 2, 0, false),
-        ("slow", 0, 2, false),
+        ("slow", 0, 4, false),
     ] {
         fs::write(&args.queries, format!("# skip\n\nfirst\n{query}\n")).unwrap();
         if query == "slow" {
-            args.limit_seconds = 0.3;
+            args.limit_seconds = 0.0;
             args.drop_from_memory.push(args.queries.clone());
         }
         let mut stdout = Vec::new();
