@@ -332,11 +332,8 @@ def inspect_windows():
     (claude / "one.jsonl").write_text("".join(json.dumps(t) + "\n" for t in turns))
     invoke("index")
     assert [m["text"] for m in invoke("show", "one")["messages"]] == clean
-    for query in ['"認証"', '"OAuth"', "認証 AND OAuth"]:
-        [hit] = invoke("search", query)["results"]
-        assert len(hit["excerpt"].encode()) <= 512 and "OAuth" in hit["excerpt"]
-        shown = invoke(*hit["inspect"].split()[1:])
-        assert [m["text"] for m in shown["messages"]] == [decision]
+    [hit] = invoke("search", '"認証"')["results"]
+    assert hit["excerpt"] == decision
     for chunk, row in enumerate([1, 2, 3, 4, 4, 4, 5], 1):
         for width in [0, 1, 3, 51]:
             result = invoke(
@@ -357,6 +354,15 @@ def inspect_windows():
     with sqlite3.connect(db) as conn:
         conn.execute("UPDATE qa_chunks SET src_rowid_lo=NULL WHERE id=1")
     assert invoke("show", "one", "--chunk", "1")["messages"] == invoke("show", "one")["messages"]
+    (claude / "two.jsonl").write_text(json.dumps(turns[-1]) + "\n")
+    invoke("index")
+    for query in ['"認証"', '"OAuth"', "認証 AND OAuth"]:
+        hits = invoke("search", query)["results"]
+        assert len(hits) == 2
+        hit = next(h for h in hits if h["session_id"] == "one")
+        assert len(hit["excerpt"].encode()) <= 512 and "OAuth" in hit["excerpt"]
+        shown = invoke(*hit["inspect"].split()[1:])
+        assert [m["text"] for m in shown["messages"]] == [decision]
 
 
 def invalid_indexes():

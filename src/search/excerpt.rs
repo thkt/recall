@@ -5,6 +5,7 @@ use tracing::warn;
 use super::{KeywordQuery, SearchResult, SessionData, TextHits};
 
 const PREVIEW_BYTES: usize = 512;
+const MAX_EXCERPT_BYTES: usize = 4096;
 
 fn preview(text: String, focus: Option<(usize, usize)>) -> String {
     if text.len() <= PREVIEW_BYTES {
@@ -15,7 +16,7 @@ fn preview(text: String, focus: Option<(usize, usize)>) -> String {
         && at + len > half
         && at < text.len() - half
     {
-        let width = len.clamp(PREVIEW_BYTES - 6, 4096 - 6);
+        let width = len.clamp(PREVIEW_BYTES - 6, MAX_EXCERPT_BYTES - 6);
         let start = text.ceil_char_boundary(
             at.saturating_sub(width.saturating_sub(len) / 2)
                 .min(text.len() - width),
@@ -52,6 +53,7 @@ pub(super) fn fetch_chunks(
     if sessions.len() == 0 {
         return Ok(Vec::new());
     }
+    let single = sessions.len() == 1;
     let mut ranged = conn.prepare(
         "SELECT MAX(c.content), c.id FROM qa_chunks c \
         WHERE c.session_id = ?1 AND ?2 BETWEEN c.src_rowid_lo AND c.src_rowid_hi \
@@ -69,6 +71,9 @@ pub(super) fn fetch_chunks(
             let text = hits.sessions.get(session_id).and_then(|hit| {
                 let best = params![session_id, hit.best.row];
                 let (matched, (text, chunk)) = match lookup(&mut ranged, best, session_id) {
+                    Some((body, id)) if single && body.len() <= MAX_EXCERPT_BYTES => {
+                        return Some((body, id));
+                    }
                     Some(range) => (hit.best, range),
                     None => {
                         let first = hit.first;

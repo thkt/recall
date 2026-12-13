@@ -257,13 +257,14 @@ fn semantic_previews_keep_both_ends_and_the_inspection_anchor() {
 
 #[test]
 fn long_replies_keep_the_question_and_conclusion_when_the_question_matches() {
-    let (_dir, mut conn) = db_with_messages(&[("s", "OAuth 認証は？")]);
+    let (_dir, mut conn) = db_with_messages(&[("s", "OAuth 認証は？"), ("other", "OAuth 認証")]);
     let reply = format!("採用理由 {} 採用決定", "📚".repeat(650));
     conn.seed_message("s", "assistant", &reply);
     index_chunks(&mut conn).unwrap();
     for query in ["OAuth", "認証"] {
         let hits = search(&conn, query, &at_now()).unwrap();
-        let [hit] = hits.as_slice() else { panic!() };
+        assert_eq!(hits.len(), 2);
+        let hit = hits.iter().find(|h| h.session.session_id == "s").unwrap();
         assert!(hit.excerpt.len() <= 512 && hit.chunk_id.is_some());
         assert!(
             hit.excerpt.contains("OAuth 認証は？") && hit.excerpt.contains("採用決定"),

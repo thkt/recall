@@ -27,7 +27,7 @@ Quote a phrase to look it up literally, for example `recall search '"IS NOT NULL
 
 Quotes and uppercase `AND`, `OR`, or `NOT` search message bodies without loading the model. Plain queries can also return semantically similar sessions when the model is available. Terms of one or two characters require checking message text directly, which can be slow on large indexes. Case folding for short terms applies only to ASCII letters.
 
-Search returns up to 10 sessions by default. Start with `--limit 5` for a shorter list. Each excerpt normally fits in 512 UTF-8 bytes. A long literal match can exceed this budget. Use the result’s `inspect` command to read the matching exchange. Increase `--window` to include neighboring messages. Without a chunk ID, `inspect` opens the session.
+Search returns up to 10 sessions by default. Start with `--limit 5` for a shorter list. Lists use short excerpts (normally up to 512 UTF-8 bytes). A single text result with a unique matching chunk includes that chunk, up to 4,096 bytes. Long literal matches can also exceed 512 bytes. Use the result’s `inspect` command to read the matching exchange. Increase `--window` to include neighboring messages. Without a chunk ID, `inspect` opens the session.
 
 For filters, run `recall search --help`. In scripts, use `--json` and check `degraded` and `notes` even on exit code 0.
 
