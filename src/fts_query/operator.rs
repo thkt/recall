@@ -211,13 +211,11 @@ impl Node<'_> {
         };
         let mut params = Vec::new();
         let mut predicate = filter.render(Some(&mut params));
-        let has_rank = ranked.is_some();
-        if let Some(expr) = ranked {
-            params.push(expr);
+        if ranked.is_some() {
             predicate.push_str(" AND text MATCH ?");
         }
         KeywordQuery::Filter {
-            ranked: has_rank,
+            ranked,
             terms,
             predicate,
             params,

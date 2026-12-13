@@ -1,5 +1,5 @@
 use crate::fts_query::KeywordQuery;
-use std::{collections::HashMap, slice};
+use std::collections::HashMap;
 
 use itertools::Itertools;
 use rusqlite::Connection;
@@ -120,15 +120,19 @@ impl TextHits {
 
 impl KeywordQuery {
     fn ranked(&self) -> bool {
-        !matches!(self, Self::Filter { ranked: false, .. })
+        !matches!(self, Self::Filter { ranked: None, .. })
     }
 
-    fn condition(&self) -> (&str, &[String]) {
-        match self {
-            Self::Fts(expr) => ("text MATCH ?", slice::from_ref(expr)),
+    fn condition(&self) -> (&str, impl Iterator<Item = &String>) {
+        let (predicate, params, ranked): (&str, &[String], _) = match self {
+            Self::Fts(expr) => ("text MATCH ?", &[], Some(expr)),
             Self::Filter {
-                predicate, params, ..
-            } => (predicate, params),
-        }
+                predicate,
+                params,
+                ranked,
+                ..
+            } => (predicate, params, ranked.as_ref()),
+        };
+        (predicate, params.iter().chain(ranked))
     }
 }

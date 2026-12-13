@@ -177,6 +177,15 @@ fn filtered_excerpts_follow_a_satisfied_branch_and_include_long_phrases() {
     let phrase = format!("{}ENDMARKER", "x".repeat(2500));
     for (text, query, expected) in [
         (
+            format!(
+                "alpha {} ПРИВЕТ zeta {}",
+                "あ".repeat(2000),
+                "い".repeat(2000)
+            ),
+            "(((alpha AND beta) OR привет) AND ((delta AND epsilon) OR zeta)) NOT zz".to_owned(),
+            "ПРИВЕТ",
+        ),
+        (
             format!("alpha {} 結論", "あ".repeat(2000)),
             "(alpha AND 不在) OR 結論".to_owned(),
             "結論",

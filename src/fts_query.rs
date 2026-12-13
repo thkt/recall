@@ -144,7 +144,7 @@ fn segment_script_boundaries(query: &str) -> String {
 pub(crate) enum KeywordQuery {
     Fts(String),
     Filter {
-        ranked: bool,
+        ranked: Option<String>,
         terms: Vec<String>,
         predicate: String,
         params: Vec<String>,
@@ -154,7 +154,10 @@ pub(crate) enum KeywordQuery {
 impl KeywordQuery {
     pub fn snippet_query(&self) -> Cow<'_, str> {
         match self {
-            Self::Fts(expr) => Cow::Borrowed(expr),
+            Self::Fts(expr)
+            | Self::Filter {
+                ranked: Some(expr), ..
+            } => Cow::Borrowed(expr),
             Self::Filter { terms, .. } => Cow::Owned(
                 terms
                     .iter()
