@@ -6,11 +6,16 @@ use rusqlite::Connection;
 
 use crate::db::json_ids;
 
+#[derive(Clone, Copy)]
+pub(super) struct Match {
+    pub(super) row: i64,
+    pub(super) branch: usize,
+}
+
 pub(super) struct TextHit {
     pub(super) rank: f64,
-    pub(super) best_row: i64,
-    pub(super) first_row: i64,
-    pub(super) first_branch: usize,
+    pub(super) best: Match,
+    pub(super) first: Match,
 }
 
 #[derive(Default)]
@@ -33,23 +38,22 @@ impl TextHits {
     }
 
     fn record(&mut self, id: &str, rowid: i64, rank: f64, branch: usize) {
+        let matched = Match { row: rowid, branch };
         if let Some(hit) = self.sessions.get_mut(id) {
-            if rowid < hit.first_row {
-                hit.first_row = rowid;
-                hit.first_branch = branch;
+            if rowid < hit.first.row {
+                hit.first = matched;
             }
-            if super::earlier_keyword_hit(rank, &rowid, hit.rank, &hit.best_row) {
+            if super::earlier_keyword_hit(rank, &rowid, hit.rank, &hit.best.row) {
                 hit.rank = rank;
-                hit.best_row = rowid;
+                hit.best = matched;
             }
         } else {
             self.sessions.insert(
                 id.to_owned(),
                 TextHit {
                     rank,
-                    best_row: rowid,
-                    first_row: rowid,
-                    first_branch: branch,
+                    best: matched,
+                    first: matched,
                 },
             );
         }

@@ -127,7 +127,7 @@ fn an_unreadable_fts_snippet_falls_back_to_a_readable_vector_chunk_or_an_empty_e
 }
 
 #[test]
-fn long_filtered_messages_show_matching_text_within_one_fragment() {
+fn long_filtered_messages_show_a_compact_match() {
     for (left, right) in [(0, 3000), (3000, 3000), (3000, 0)] {
         let text = format!("{}Rust 設定 A%{}", "猫".repeat(left), "犬".repeat(right));
         let (_dir, mut conn) = db_with_messages(&[("long", &text)]);
@@ -141,7 +141,7 @@ fn long_filtered_messages_show_matching_text_within_one_fragment() {
                     panic!("{query}")
                 };
                 assert!(
-                    hit.excerpt.len() <= 4096,
+                    hit.excerpt.len() <= 512,
                     "{query}: {} bytes",
                     hit.excerpt.len()
                 );
@@ -168,7 +168,7 @@ fn filtered_excerpts_keep_the_original_case_of_unicode_fts_matches() {
             panic!("{query}")
         };
         assert!(hit.excerpt.contains(body), "{query}");
-        assert!(hit.excerpt.len() <= 4096);
+        assert!(hit.excerpt.len() <= 512);
     }
 }
 
@@ -239,5 +239,35 @@ fn an_unmatched_short_alternative_preserves_fts_highlighting() {
                 .unwrap();
             assert_eq!(hit.excerpt, original.excerpt);
         }
+    }
+}
+
+#[test]
+fn semantic_previews_keep_both_ends_and_the_inspection_anchor() {
+    let (_dir, conn) = db_with_messages(&[("s", "bread")]);
+    insert_chunk(&conn, 7, "s", "authentication");
+    let body = format!("質問{}結論", "🐈".repeat(800));
+    conn.run("UPDATE qa_chunks SET content = ? WHERE id = 7", [&body]);
+    let hits = hybrid_search(&conn, "authentication").results;
+    let [hit] = hits.as_slice() else { panic!() };
+    assert_eq!(hit.chunk_id, Some(7));
+    assert!(hit.excerpt.len() <= 512);
+    assert!(hit.excerpt.starts_with("質問") && hit.excerpt.ends_with("結論"));
+}
+
+#[test]
+fn long_replies_keep_the_question_and_conclusion_when_the_question_matches() {
+    let (_dir, mut conn) = db_with_messages(&[("s", "OAuth 認証は？")]);
+    let reply = format!("採用理由 {} 採用決定", "📚".repeat(650));
+    conn.seed_message("s", "assistant", &reply);
+    index_chunks(&mut conn).unwrap();
+    for query in ["OAuth", "認証"] {
+        let hits = search(&conn, query, &at_now()).unwrap();
+        let [hit] = hits.as_slice() else { panic!() };
+        assert!(hit.excerpt.len() <= 512 && hit.chunk_id.is_some());
+        assert!(
+            hit.excerpt.contains("OAuth 認証は？") && hit.excerpt.contains("採用決定"),
+            "{query}"
+        );
     }
 }

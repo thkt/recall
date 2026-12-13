@@ -32,7 +32,7 @@ pub fn search_results<'a>(
     {
         let mut inspect = format!("recall show {id}");
         if let Some(chunk) = chunk {
-            inspect.push_str(&format!(" --chunk {chunk} --window 3"));
+            inspect.push_str(&format!(" --chunk {chunk} --window 0"));
         }
         results.push(serde_json::json!({
             "chunk":chunk, "excerpt":excerpt, "inspect":inspect, "project":path,

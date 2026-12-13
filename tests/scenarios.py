@@ -325,12 +325,18 @@ def query_edges():
 
 
 def inspect_windows():
-    bodies = ["plain", "\x1b[31mred\x1b[0m", "\x1b]0;hello\x07abc", "界" * 4001, "last"]
-    clean = ["plain", "red", "abc", "界" * 4001, "last"]
+    decision = "背景の説明。" * 180 + "結論は認証を OAuth に統一する。"
+    bodies = ["plain", "\x1b[31mred\x1b[0m", "\x1b]0;hello\x07abc", "界" * 4001, decision]
+    clean = ["plain", "red", "abc", "界" * 4001, decision]
     turns = [{"type": "user", "message": {"content": text}} for text in bodies]
     (claude / "one.jsonl").write_text("".join(json.dumps(t) + "\n" for t in turns))
     invoke("index")
     assert [m["text"] for m in invoke("show", "one")["messages"]] == clean
+    for query in ['"認証"', '"OAuth"', "認証 AND OAuth"]:
+        [hit] = invoke("search", query)["results"]
+        assert len(hit["excerpt"].encode()) <= 512 and "OAuth" in hit["excerpt"]
+        shown = invoke(*hit["inspect"].split()[1:])
+        assert [m["text"] for m in shown["messages"]] == [decision]
     for chunk, row in enumerate([1, 2, 3, 4, 4, 4, 5], 1):
         for width in [0, 1, 3, 51]:
             result = invoke(

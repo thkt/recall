@@ -35,9 +35,9 @@ fn tied_search_rows_keep_their_order_fields_excerpts_and_inspect_commands() {
     let markdown = format!(
         concat!(
             "Found 3 sessions:\n\n[1] 2024-03-01 | add-login-tests | other [claude]\n    /home/me/other\n    ID: {id}\n",
-            "    > Q: authentication\n    > {long}\n    inspect: recall show {id} --chunk 42 --window 3\n\n",
+            "    > Q: authentication\n    > {long}\n    inspect: recall show {id} --chunk 42 --window 0\n\n",
             "[2] 2024-03-01 | fix-login | app [codex]\n    /work/app\n    ID: b\n    Parent: parent\n",
-            "    > authentication failed\n    > at login\n    inspect: recall show b --chunk 7 --window 3\n\n",
+            "    > authentication failed\n    > at login\n    inspect: recall show b --chunk 7 --window 0\n\n",
             "[3] 2024-03-01 | auth-talk | unknown [claude]\n    ID: c\n",
             "    > **authentication** flow di...\n    inspect: recall show c\n\n",
         ),
@@ -50,7 +50,7 @@ fn tied_search_rows_keep_their_order_fields_excerpts_and_inspect_commands() {
           "inspect":format!("recall show {id}") },
         { "session_id":"b", "project":"/work/app", "slug":"fix-login", "source":"codex",
           "timestamp":1709251200000_i64, "chunk":7, "excerpt":" authentication failed\nat login ",
-          "inspect":"recall show b --chunk 7 --window 3" },
+          "inspect":"recall show b --chunk 7 --window 0" },
         { "session_id":"c", "project":"", "slug":"auth-talk", "source":"claude",
           "timestamp":1709251200000_i64, "chunk":null, "excerpt":"**authentication** flow di...", "inspect":"recall show c" },
     ]});

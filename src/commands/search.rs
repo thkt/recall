@@ -200,7 +200,7 @@ fn render_results(results: Vec<search::SearchResult>) -> Result<(String, serde_j
 
 pub(crate) fn inspect_hint(session_id: &str, chunk_id: Option<i64>) -> String {
     match chunk_id {
-        Some(id) => format!("recall show {session_id} --chunk {id} --window 3"),
+        Some(id) => format!("recall show {session_id} --chunk {id} --window 0"),
         None => format!("recall show {session_id}"),
     }
 }
