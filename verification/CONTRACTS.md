@@ -69,11 +69,14 @@ flowchart LR
 flowchart TD
     Q{Query on populated index} -->|absent| F[File list]
     Q -->|quotation or Boolean operator| T[Text]
-    Q -->|plain terms| I{Model identity}
+    Q -->|plain terms| V{Usable vectors}
+    V -->|none| T
+    V -->|probe failed| W[Text with warning]
+    V -->|present| I{Model identity}
     I -->|mismatch or unreadable| W[Text with warning]
     I -->|matches or unbound| P[Start text and model work]
     P -->|load or vector failure| W
-    P -->|no usable vectors or tokens| T[Text]
+    P -->|no tokens| T
     P -->|vector query succeeds| H[Fused ranking]
 ```
 

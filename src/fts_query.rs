@@ -179,13 +179,6 @@ pub enum Query<'a> {
 }
 
 impl<'a> Query<'a> {
-    pub fn semantic_text(&self) -> Option<&'a str> {
-        match self {
-            Self::Text { semantic, .. } => *semantic,
-            _ => None,
-        }
-    }
-
     pub fn parse(input: Option<&'a str>) -> Result<Self, RecallError> {
         let Some(query) = input else {
             return Ok(Self::Files);

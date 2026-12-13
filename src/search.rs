@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -298,14 +299,8 @@ fn resolve_now_ms(opts: &SearchOptions) -> Result<i64> {
 
 type VecHit = (Rc<str>, i64, f64);
 
-fn query_vectors(
-    conn: &Connection,
-    embedder: &dyn Embed,
-    text: &str,
-    opts: &SearchOptions,
-    now_ms: i64,
-) -> Result<Option<Vec<VecHit>>> {
-    let present: bool = read_scalar(
+fn has_vectors(conn: &Connection) -> Result<bool> {
+    read_scalar(
         conn,
         concat!(
             "SELECT EXISTS (SELECT 1 FROM vec_chunks WHERE EXISTS (",
@@ -315,10 +310,16 @@ fn query_vectors(
         [],
     )
     .context("Failed to probe vec_chunks for embeddings")
-    .inspect_err(|e| warn!(error = %e, "vec_chunks probe failed, using text search only"))?;
-    if !present {
-        return Ok(None);
-    }
+    .inspect_err(|e| warn!(error = %e, "vec_chunks probe failed, using text search only"))
+}
+
+fn query_vectors(
+    conn: &Connection,
+    embedder: &dyn Embed,
+    text: &str,
+    opts: &SearchOptions,
+    now_ms: i64,
+) -> Result<Option<Vec<VecHit>>> {
     let warn_failure = |error: &anyhow::Error| {
         warn!(error = %error, "vector search failed, using text search only");
     };
@@ -385,14 +386,14 @@ pub fn search_with_embedder<'q>(
     opts: &SearchOptions,
     embedder: Option<&dyn Embed>,
 ) -> Result<SearchOutcome> {
-    search_awaiting_embedder(conn, &Query::parse(query.into())?, opts, || embedder)
+    search_with_loader(conn, &Query::parse(query.into())?, opts, || || embedder)
 }
 
-pub fn search_awaiting_embedder<'e>(
+pub fn search_with_loader<'e, E: Deref<Target = dyn Embed + 'e>, F: FnOnce() -> Option<E>>(
     conn: &Connection,
     query: &Query,
     opts: &SearchOptions,
-    await_embedder: impl FnOnce() -> Option<&'e dyn Embed>,
+    start_loading: impl FnOnce() -> F,
 ) -> Result<SearchOutcome> {
     if opts.limit == 0 {
         return Ok(SearchOutcome::default());
@@ -414,13 +415,22 @@ pub fn search_awaiting_embedder<'e>(
         Query::Empty => return Ok(SearchOutcome::default()),
         Query::Text { keyword, semantic } => (keyword, semantic),
     };
+    let loading = match semantic {
+        Some(text) => has_vectors(conn).map(|present| present.then(|| (text, start_loading()))),
+        None => Ok(None),
+    };
     let mut found = model::timed("keyword search", || {
         find_keyword_sessions(conn, opts, keyword, now_ms)
     })?;
-    let vectors = match semantic.and_then(|text| await_embedder().map(|model| (text, model))) {
-        Some((text, embedder)) => query_vectors(conn, embedder, text, opts, now_ms),
-        None => Ok(None),
-    };
+    let vectors = loading.and_then(|pending| {
+        let Some((text, finish)) = pending else {
+            return Ok(None);
+        };
+        let Some(model) = finish() else {
+            return Ok(None);
+        };
+        query_vectors(conn, &*model, text, opts, now_ms)
+    });
     let scores = if let Ok(Some(hits)) = &vectors {
         let scores = fused_scores(conn, &mut found.candidates, &mut found.ranks, hits)?;
         let fused = scores

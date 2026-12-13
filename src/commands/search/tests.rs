@@ -5,7 +5,7 @@ use crate::model::DegradedReason;
 use crate::test_support::TestSql as _;
 use crate::test_support::{
     claude, command_index, counts::MODEL_NOT_INSTALLED_NOTE, expected_s1, mock_loader,
-    search_command, seed_healthy_index, seed_text_vector, test_process,
+    search_command, seed_healthy_index, seed_text_vector, seed_unrecorded_vector, test_process,
 };
 use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixStream;
@@ -55,16 +55,17 @@ fn tied_search_rows_keep_their_order_fields_excerpts_and_inspect_commands() {
           "timestamp":1709251200000_i64, "chunk":null, "excerpt":"**authentication** flow di...", "inspect":"recall show c" },
     ]});
     let path = Some(path);
-    for (loaded, notes) in [
-        (mock_loader(), &[][..]),
-        (
-            Err(DegradedReason::NotInstalled),
-            &[MODEL_NOT_INSTALLED_NOTE][..],
-        ),
-    ] {
-        let out = run_search_with(search_command("authentication"), &path, || loaded).unwrap();
-        out.assert_output(&markdown, &data, !notes.is_empty(), notes);
-    }
+    let run = || run_search_with(search_command("authentication"), &path, no_load).unwrap();
+    run().assert_clean_output(&markdown, &data);
+    let conn = db::open_existing_db(path.as_ref().unwrap()).unwrap();
+    seed_unrecorded_vector(&conn, 42, "previous owner");
+    run().assert_clean_output(&markdown, &data);
+    conn.batch("UPDATE qa_chunks SET embedded = 1 WHERE id = 42");
+    let out = run_search_with(search_command("authentication"), &path, || {
+        Err(DegradedReason::NotInstalled)
+    })
+    .unwrap();
+    out.assert_output(&markdown, &data, true, &[MODEL_NOT_INSTALLED_NOTE]);
 }
 
 fn no_load() -> EmbedderLoad {

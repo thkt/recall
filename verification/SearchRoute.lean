@@ -15,7 +15,7 @@ inductive Query | files | literal | plain
 
 def route (query : Query) (model : Model) (vector : Vector) : Route :=
   if query = .files then .files else
-  if query = .literal then .text else
+  if query = .literal ∨ vector = .empty then .text else
   match model with
   | .incompatible | .unavailable => .degraded
   | .ready =>
@@ -29,7 +29,7 @@ theorem fusion_guard (q : Query) (m : Model) (v : Vector) :
   cases q <;> cases m <;> cases v <;> decide
 
 theorem model_warning (q : Query) (m : Model) (v : Vector) :
-    route q m v = .degraded ↔ q = .plain ∧ (m ≠ .ready ∨ v = .failure) := by
+    route q m v = .degraded ↔ q = .plain ∧ v ≠ .empty ∧ (m ≠ .ready ∨ v = .failure) := by
   cases q <;> cases m <;> cases v <;> decide
 
 inductive Note | warning | excluded

@@ -25,7 +25,7 @@ recall show abc-123                # session ID or unique prefix
 
 Quote a phrase to look it up literally, for example `recall search '"IS NOT NULL"'`. Use `recall search 'login AND payment'` to require both terms in one message. `login NOT payment` matches a message containing “login” without “payment”, even if another message in that session mentions “payment”.
 
-Quotes and uppercase `AND`, `OR`, or `NOT` search message bodies without loading the model. Plain queries can also return semantically similar sessions when the model is available. Terms of one or two characters require checking message text directly, which can be slow on large indexes. Case folding for short terms applies only to ASCII letters.
+Quotes and uppercase `AND`, `OR`, or `NOT` search message bodies without loading the model. Plain queries also use text alone when the index has no usable vectors. Otherwise, recall loads the model to find semantically similar sessions. Terms of one or two characters require checking message text directly, which can be slow on large indexes. Case folding for short terms applies only to ASCII letters.
 
 Search returns up to 10 sessions by default. Start with `--limit 5` for a shorter list. Lists use short excerpts (normally up to 512 UTF-8 bytes). A single text result with a unique matching chunk includes that chunk, up to 4,096 bytes. Long literal matches can also exceed 512 bytes.
 

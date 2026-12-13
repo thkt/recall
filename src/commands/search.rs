@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::cell::LazyCell;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -90,35 +89,28 @@ pub(crate) fn run_search_with(
     }
 
     let query = search::Query::parse(query.as_deref())?;
-    let text_only = || search::search_awaiting_embedder(conn, &query, &options, || None);
     let mut notes = Vec::new();
-    let outcome = match query
-        .semantic_text()
-        .map(|_| model::check_selected_index(conn))
-    {
-        None => text_only(),
-        Some(Err(error)) => {
-            notes.push(identity_mismatch_note(&error));
-            text_only()
-        }
-        Some(Ok(())) => thread::scope(|scope| {
-            let loading = scope.spawn(load_embedder);
-            let load = LazyCell::new(|| {
-                loading
-                    .join()
-                    .unwrap_or_else(|payload| panic::resume_unwind(payload))
-            });
-            let outcome =
-                search::search_awaiting_embedder(conn, &query, &options, || load.as_deref().ok());
-            if let Err(reason) = &*load {
-                notes.push(Note::shown(format!(
-                    "semantic search unavailable: {}",
-                    reason.user_note()
-                )));
+    let outcome = thread::scope(|scope| {
+        search::search_with_loader(conn, &query, &options, || {
+            let loading = model::check_selected_index(conn)
+                .map(|_| scope.spawn(load_embedder))
+                .map_err(|error| identity_mismatch_note(&error));
+            || {
+                let result = loading.and_then(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|payload| panic::resume_unwind(payload))
+                        .map_err(|reason| {
+                            Note::shown(format!(
+                                "semantic search unavailable: {}",
+                                reason.user_note()
+                            ))
+                        })
+                });
+                result.map_err(|note| notes.push(note)).ok()
             }
-            outcome
-        }),
-    }?;
+        })
+    })?;
     let results = outcome.results;
 
     if outcome.vec_degraded {
