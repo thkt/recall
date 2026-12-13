@@ -7,13 +7,17 @@ const DUPLICATE: &str = "duplicate\nsame answer";
 const TAIL: &str = "tail question\ntail answer";
 const ORIGINAL: [&str; 3] = [DUPLICATE, DUPLICATE, TAIL];
 
-fn expected_ranges(turns: &[&str], mut row: usize) -> Vec<String> {
+fn expected_ranges(turns: &[&str], mut rows: impl Iterator<Item = usize>) -> Vec<String> {
     turns
         .iter()
         .map(|turn| {
-            let first = row;
-            row += turn.split('\n').count();
-            serde_json::json!([turn, first, row - 1]).to_string()
+            let first = rows.next().unwrap();
+            let last = rows
+                .by_ref()
+                .take(turn.matches('\n').count())
+                .last()
+                .unwrap_or(first);
+            serde_json::json!([turn, first, last]).to_string()
         })
         .collect()
 }
@@ -66,7 +70,9 @@ fn assert_chunk_update(
     }
     opts.assert_scan_counts(conn, true, &expected);
     assert_eq!(conn.strings(VECTOR_IDENTITIES), survivors);
-    assert_eq!(conn.strings(CHUNK_RANGES), expected_ranges(turns, 8));
+    let retained = reused.is_some() && conversation(turns).starts_with(&conversation(&ORIGINAL));
+    let ids = (1..=6).filter(|_| retained).chain(8..);
+    assert_eq!(conn.strings(CHUNK_RANGES), expected_ranges(turns, ids));
     let pending = turns.len() - survivors.len();
     assert_resume(conn, pending, &Observer::default());
 }
@@ -211,7 +217,7 @@ fn a_second_chunk_pass_on_the_same_connection_chunks_a_rebuilt_session_whose_mes
     assert_chunk_pass(&mut conn, 1, 0, 3);
     assert_eq!(
         conn.strings(CHUNK_RANGES),
-        expected_ranges(&ORIGINAL, 1),
+        expected_ranges(&ORIGINAL, 1..),
         "the rebuild stores the messages under rowids 1 to 6 again, the rows the first pass staged"
     );
 }
@@ -281,4 +287,20 @@ fn removing_pending_chunks_also_removes_vectors_left_on_their_ids() {
         conn.scalar::<i64>("SELECT count(*) FROM vec_chunks WHERE rowid = ?", [tail]),
         0
     );
+}
+
+#[test]
+fn appending_to_an_old_conversation_keeps_its_range_local() {
+    let (log, mut conn) = embedded_reuse_conversation();
+    conn.batch(
+        "INSERT INTO messages(rowid,session_id,role,text) VALUES (100000,'other','user','distant')",
+    );
+    rewrite_reuse_conversation(&log.file, &[DUPLICATE, DUPLICATE, TAIL, "new"]);
+    log.opts(false).scan_and_chunk(&mut conn, true);
+    assert_eq!(
+        conn.strings(CHUNK_RANGES),
+        expected_ranges(&[DUPLICATE, DUPLICATE, TAIL, "new"], 100001..)
+    );
+    assert_eq!(embed_test_chunks(&mut conn), 1);
+    assert_vectors_match_a_rebuild(&mut conn, &log);
 }

@@ -31,7 +31,7 @@ use tracing::info;
 use crate::classify::{is_automated, session_label};
 use crate::db::{ChunkRemoval, EMPTY_MESSAGE_RANGE};
 use crate::index_observer::Observer;
-use crate::parser::{ParseResult, Role, Source, parse_log};
+use crate::parser::{Message, ParseResult, Role, Source, parse_log};
 
 struct SessionEntry {
     session_id: String,
@@ -117,16 +117,54 @@ fn resolve_file_stamp(fpath: &Path) -> Option<FileStamp> {
     })
 }
 
+fn matching_prefix(
+    tx: &Transaction,
+    session_id: &str,
+    (lo, hi): (i64, i64),
+    messages: &[Message],
+) -> Result<Vec<i64>> {
+    let last: Option<i64> = tx
+        .prepare_cached("SELECT max(rowid) FROM messages")?
+        .query_row([], |row| row.get(0))?;
+    let Some(last) = last else {
+        return Ok(Vec::new());
+    };
+    if last.abs_diff(lo) >= 2 * messages.len() as u64
+        || last.checked_add(messages.len() as i64).is_none()
+    {
+        return Ok(Vec::new());
+    }
+    let mut stmt = tx.prepare_cached(
+        "SELECT rowid, role, text FROM messages WHERE rowid >= ?1 AND session_id = ?2 ORDER BY rowid",
+    )?;
+    let mut rows = stmt.query((lo, session_id))?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let Some(msg) = messages.get(ids.len()) else {
+            return Ok(Vec::new());
+        };
+        if id > hi
+            || row.get_ref(1)?.as_str().ok() != Some(msg.role.as_str())
+            || row.get_ref(2)?.as_str().ok() != Some(msg.text.as_str())
+        {
+            return Ok(Vec::new());
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
 enum SessionChange<'a> {
     RemoveOwnedBy(&'a str),
-    Replace { reuse_chunks: bool },
+    Replace(Option<&'a [Message]>),
 }
 
 impl SessionChange<'_> {
-    fn clear(self, tx: &Transaction, session_id: &str) -> Result<()> {
-        let (owner, reuse_chunks) = match self {
-            Self::RemoveOwnedBy(path) => (Some(path), false),
-            Self::Replace { reuse_chunks } => (None, reuse_chunks),
+    fn prepare(self, tx: &Transaction, session_id: &str) -> Result<Vec<i64>> {
+        let (owner, parsed) = match self {
+            Self::RemoveOwnedBy(path) => (Some(path), None),
+            Self::Replace(messages) => (None, messages),
         };
         let stored: Option<(Option<i64>, Option<i64>)> = tx
             .prepare_cached(
@@ -135,16 +173,22 @@ impl SessionChange<'_> {
             )?
             .query_row(rusqlite::params![session_id, owner], |row| row.try_into())
             .optional()?;
+        let mut retained = Vec::new();
         if let Some((lo, hi)) = stored {
             let bounds = lo.zip(hi).unwrap_or((i64::MIN, i64::MAX));
-            tx.prepare_cached(
-                "DELETE FROM messages WHERE rowid BETWEEN ?1 AND ?2 AND session_id = ?3",
-            )?
-            .execute((bounds.0, bounds.1, session_id))?;
+            if let (Some(messages), Some(range)) = (parsed, lo.zip(hi)) {
+                retained = matching_prefix(tx, session_id, range, messages)?;
+            }
+            if retained.is_empty() {
+                tx.prepare_cached(
+                    "DELETE FROM messages WHERE rowid BETWEEN ?1 AND ?2 AND session_id = ?3",
+                )?
+                .execute((bounds.0, bounds.1, session_id))?;
+            }
         } else if owner.is_some() {
-            return Ok(());
+            return Ok(retained);
         }
-        if !reuse_chunks {
+        if parsed.is_none() {
             ChunkRemoval::Session(session_id).execute(tx)?;
         }
         tx.execute(
@@ -154,7 +198,7 @@ impl SessionChange<'_> {
         if owner.is_some() {
             tx.execute("DELETE FROM sessions WHERE session_id = ?", [session_id])?;
         }
-        Ok(())
+        Ok(retained)
     }
 }
 
@@ -178,12 +222,11 @@ fn upsert_session(
     if let Some(entry) = previous
         && entry.session_id != *session_id
     {
-        SessionChange::RemoveOwnedBy(fpath_str).clear(ctx.tx, &entry.session_id)?;
+        SessionChange::RemoveOwnedBy(fpath_str).prepare(ctx.tx, &entry.session_id)?;
     }
-    SessionChange::Replace {
-        reuse_chunks: reuse,
-    }
-    .clear(ctx.tx, session_id)?;
+    let mut retained = SessionChange::Replace(reuse.then_some(&parsed.messages))
+        .prepare(ctx.tx, session_id)?
+        .into_iter();
 
     let session_type = session_label(is_automated(
         parsed
@@ -217,8 +260,12 @@ fn upsert_session(
     let mut messages = Vec::with_capacity(if reuse { parsed.messages.len() } else { 0 });
     let mut rowids: Option<(i64, i64)> = None;
     for msg in parsed.messages {
-        msg_stmt.execute(rusqlite::params![session_id, msg.role.as_str(), msg.text])?;
-        let rowid = ctx.tx.last_insert_rowid();
+        let rowid = if let Some(id) = retained.next() {
+            id
+        } else {
+            msg_stmt.execute(rusqlite::params![session_id, msg.role.as_str(), msg.text])?;
+            ctx.tx.last_insert_rowid()
+        };
         rowids = Some(rowids.map_or((rowid, rowid), |(lo, hi)| (lo.min(rowid), hi.max(rowid))));
         if reuse {
             messages.push((rowid, msg));
@@ -459,7 +506,7 @@ fn reconcile_unseen_sessions(
         let Some(source) = entry.source else { continue };
         match scan.presence(source, Path::new(path)) {
             LogPresence::ConfirmedMissing if !deferred.contains(&entry.session_id) => {
-                SessionChange::RemoveOwnedBy(path).clear(tx, &entry.session_id)?;
+                SessionChange::RemoveOwnedBy(path).prepare(tx, &entry.session_id)?;
             }
             LogPresence::Unverified => *unverified.entry(source).or_default() += 1,
             _ => {}

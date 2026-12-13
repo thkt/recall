@@ -178,7 +178,8 @@ pub(super) fn reconcile_chunks(
     }
     visit_chunks(messages, |text, lo, hi| {
         if let Some((id, has_vector)) = copies.get_mut(text).and_then(Vec::pop) {
-            tx.prepare_cached("UPDATE qa_chunks SET timestamp = ?1, src_rowid_lo = ?2, src_rowid_hi = ?3 WHERE id = ?4")?.execute(
+            tx.prepare_cached("UPDATE qa_chunks SET timestamp = ?1, src_rowid_lo = ?2, src_rowid_hi = ?3
+                WHERE id = ?4 AND (timestamp IS NOT ?1 OR src_rowid_lo IS NOT ?2 OR src_rowid_hi IS NOT ?3)")?.execute(
                 rusqlite::params![timestamp, lo, hi, id])?;
             stats.matched += 1;
             stats.embedded += usize::from(has_vector);
