@@ -138,6 +138,13 @@ macro_rules! chunk_pending {
 }
 pub(crate) use chunk_pending;
 
+macro_rules! embedded_chunks {
+    () => {
+        "SELECT id FROM qa_chunks WHERE embedded = 1"
+    };
+}
+pub(crate) use embedded_chunks;
+
 fn create_schema(conn: &mut Connection) -> Result<()> {
     conn.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS sessions (
@@ -305,7 +312,11 @@ pub(crate) fn open_existing_db(path: &Path) -> Result<Connection> {
     open_connection(path, OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE)
 }
 
-pub(crate) const ORPHAN_EMBEDDINGS: &str = "FROM vec_chunks WHERE NOT EXISTS (SELECT 1 FROM qa_chunks WHERE qa_chunks.id = vec_chunks.rowid)";
+pub(crate) const ORPHAN_EMBEDDINGS: &str = concat!(
+    "FROM vec_chunks WHERE NOT EXISTS (",
+    embedded_chunks!(),
+    " AND id = vec_chunks.rowid)"
+);
 
 pub(crate) fn fix_orphan_embeddings(conn: &Connection) -> Result<usize> {
     Ok(conn.execute(&format!("DELETE {ORPHAN_EMBEDDINGS}"), [])?)

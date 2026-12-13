@@ -44,7 +44,7 @@ fn db_checks(conn: &Connection) -> Vec<DoctorCheck> {
             FIX_ORPHAN_EMBEDDINGS,
             count(
                 db::ORPHAN_EMBEDDINGS,
-                "embedding(s) reference a missing chunk",
+                "embedding(s) have no matching chunk marked as embedded",
             ),
         ),
         (

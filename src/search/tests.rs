@@ -307,6 +307,9 @@ fn absent_empty_and_failed_vector_searches_preserve_the_keyword_order() {
 
     insert_chunk(&conn, 1, "old", repeated);
     insert_chunk(&conn, 2, "new", mentioned_once);
+    conn.batch("UPDATE qa_chunks SET embedded = 0");
+    assert_authentication_route(&conn, Some(&model), order, COMPLETE);
+    conn.batch("UPDATE qa_chunks SET embedded = 1");
     assert_authentication_route(&conn, None, order, COMPLETE);
     assert_authentication_route(&conn, Some(&model), order, TEXT_FALLBACK);
     assert_eq!(model.calls(), 1);

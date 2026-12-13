@@ -112,8 +112,8 @@ enum Command {
     /// point at index/rebuild/model download, --model-manifest, or a separate
     /// --db-path.
     Doctor {
-        /// Delete dangling `vec_chunks` rows whose rowid no longer matches the id
-        /// of a `qa_chunks` row (the orphan_embeddings fault), and download and
+        /// Delete `vec_chunks` rows whose rowid does not match the id
+        /// of a `qa_chunks` row marked as embedded, and download and
         /// verify the selected model (~558 MB for the default) when it is missing
         /// or fails its check, then re-run the checks so the verdict reflects the
         /// repaired state. A model identity mismatch skips both repairs. An unreadable

@@ -11,7 +11,7 @@ use itertools::{Either, Itertools};
 use rusqlite::Connection;
 use tracing::warn;
 
-use crate::db::{json_ids, read_rows, read_scalar, table_def};
+use crate::db::{embedded_chunks, json_ids, read_rows, read_scalar, table_def};
 use crate::embedder::quantize_int8;
 use crate::error::RecallError;
 use crate::model;
@@ -305,12 +305,17 @@ fn query_vectors(
     opts: &SearchOptions,
     now_ms: i64,
 ) -> Result<Option<Vec<VecHit>>> {
-    let present: bool = conn
-        .query_row("SELECT EXISTS (SELECT 1 FROM vec_chunks)", [], |row| {
-            row.get(0)
-        })
-        .context("Failed to probe vec_chunks for embeddings")
-        .inspect_err(|e| warn!(error = %e, "vec_chunks probe failed, using text search only"))?;
+    let present: bool = read_scalar(
+        conn,
+        concat!(
+            "SELECT EXISTS (SELECT 1 FROM vec_chunks WHERE EXISTS (",
+            embedded_chunks!(),
+            " AND id = vec_chunks.rowid))"
+        ),
+        [],
+    )
+    .context("Failed to probe vec_chunks for embeddings")
+    .inspect_err(|e| warn!(error = %e, "vec_chunks probe failed, using text search only"))?;
     if !present {
         return Ok(None);
     }
@@ -324,19 +329,19 @@ fn query_vectors(
     };
     let embedding_bytes = quantize_int8(embedding);
 
-    let sql = String::from(
+    let sql = concat!(
         "SELECT session_id, id, d FROM (SELECT c.session_id, c.id, v.distance AS d, row_number() OVER ( \
          PARTITION BY c.session_id ORDER BY v.distance, c.id) AS n \
          FROM qa_chunks c \
          JOIN ( \
              SELECT rowid, distance FROM vec_chunks \
              WHERE embedding MATCH vec_int8(?) \
-               AND rowid IN (SELECT id FROM qa_chunks WHERE embedded = 1) \
+               AND rowid IN (", embedded_chunks!(), ") \
              ORDER BY distance \
              LIMIT ? \
          ) v ON c.id = v.rowid \
          WHERE 1 = 1",
-    );
+    ).to_owned();
     let (mut sql, params) = opts.filtered_query(
         sql,
         "c.session_id",

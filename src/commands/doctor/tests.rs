@@ -113,12 +113,13 @@ fn a_broken_model_does_not_hide_text_or_prevent_repairs() {
     use crate::embedding::{Embed, EmbedError};
     use crate::test_support::{
         QueryEmbedder, TestSql as _, command_index, failing_model, search_command,
-        seed_healthy_index, seed_text_vector,
+        seed_healthy_index, seed_text_vector, seed_unrecorded_vector,
     };
     use std::sync::Arc;
     let (dir, path) = command_index(|db| {
         seed_healthy_index(db);
         db.seed_message("s1", "user", "needle");
+        db.seed_chunk(2, "pending");
         db.batch(
             "INSERT INTO sessions(session_id) VALUES(NULL);
                   INSERT INTO qa_chunks(id,session_id,content) VALUES(3,'missing','unowned')",
@@ -138,6 +139,10 @@ fn a_broken_model_does_not_hide_text_or_prevent_repairs() {
             ..FakeHost::healthy()
         };
         seed_text_vector(&db, 9, "orphan");
+        seed_unrecorded_vector(&db, 2, "previous owner");
+        assert!(
+            matches!(db_checks(&db)[1].1, CheckStatus::Fail(ref detail, _) if detail.starts_with("2 "))
+        );
         host.serve(dir.path(), |model| {
             let out = run_search_with(search_command("needle"), &Some(path.clone()), || {
                 model.load_cached()
@@ -151,7 +156,7 @@ fn a_broken_model_does_not_hide_text_or_prevent_repairs() {
             .unwrap();
             assert_eq!(repair.data["checks"][2]["ok"], false);
             assert_eq!(repair.data["model_recovery_retryable"], true);
-            assert_eq!(repair.data["repaired"]["orphan_embeddings"], 1);
+            assert_eq!(repair.data["repaired"]["orphan_embeddings"], 2);
             assert_eq!(db::embeddings(&db), original);
         });
     }

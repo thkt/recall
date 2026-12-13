@@ -73,7 +73,7 @@ flowchart TD
     I -->|mismatch or unreadable| W[Text with warning]
     I -->|matches or unbound| P[Start text and model work]
     P -->|load or vector failure| W
-    P -->|no vectors or tokens| T[Text]
+    P -->|no usable vectors or tokens| T[Text]
     P -->|vector query succeeds| H[Fused ranking]
 ```
 
@@ -86,6 +86,8 @@ flowchart TD
 | Identity mismatch | No | No |
 | Matching or unbound, schema not current | No | Yes |
 | Matching or unbound, schema current | Yes | Yes |
+
+[Search](../src/search.rs) and [doctor](../src/commands/doctor.rs) use the same [set of chunk IDs](../src/db.rs) marked `embedded = 1`. A vector left under a reused ID while the new chunk is pending cannot enter the nearest-neighbor search or trigger query embedding on its own. Repair removes that vector and leaves the pending chunk for the next index run. The parent IDs in the orphan proof are the IDs in this set.
 
 A missing path returns before this table. Without fix neither operation runs. [Kani](doctor.rs) checks the two [Rust predicates](../src/commands/doctor/gate.rs) over 7 access cases × 2 fix values × 2 probe results. [DoctorOrphans](DoctorOrphans.lean) proves idempotence of the orphan filter. [Doctor tests](../src/commands/doctor/tests.rs) check repairs and failure reports.
 
