@@ -129,7 +129,7 @@ pub(crate) fn run_search_with(
 
     if outcome.results_incomplete {
         notes.push(Note::new(
-            "results may be incomplete: some matched sessions that could have ranked in these results were excluded because their index rows were unreadable or carry an unrecognized source; for unreadable rows, run `recall index` to rebuild",
+            "results may be incomplete: some matched sessions that could have ranked in these results were excluded because their index rows were unreadable or carry an unrecognized source. Run `recall doctor` to check the index before reindexing",
         ));
     }
 

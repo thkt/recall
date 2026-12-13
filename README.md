@@ -54,6 +54,8 @@ Use absolute paths. If you override the Codex sessions directory, set the archiv
 
 Use `recall status --verbose` to see the active database and embedding progress, `recall doctor` to diagnose problems, and `recall rebuild` to reprocess all available logs.
 
+If `recall doctor` reports a `message_coverage` failure, some messages have no matching session or fall outside a valid stored range. Keep the original database. Running `rebuild` on it can leave old messages in search results. Run `recall index --db-path ./fresh.db` with an unused path, then check `recall doctor --db-path ./fresh.db` and compare the conversations. To use the new index, pass the same `--db-path` to subsequent commands or set `RECALL_DB` to its absolute path. Only available logs can be reindexed. `doctor --fix` does not repair message coverage.
+
 **Upgrading an old index?** This version embeds with bekko-static-embedding-v1 on the CPU, and each model keeps its index in its own directory. Until the first `recall index`, the default search reports “database not found”. Run `recall model download`, unset `RECALL_DB` if it points at the old index, and run `recall index`; it rebuilds the index from your logs. For about 31,000 conversations, parsing and text indexing alone took about 5 minutes; embedding adds roughly 1–2 minutes on 8 CPU threads, though the whole run has not been measured. The old index stays where it was and is never written: to go back, reinstall the previous release and run it as before. Do not share one `RECALL_MODEL_DIR` between the old and new binaries, because both keep a different `tokenizer.json` under the same name.
 
 ## Development

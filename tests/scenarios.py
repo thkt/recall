@@ -52,6 +52,8 @@ def invoke(
     if incomplete is not None:
         assert any("results may be incomplete" in note for note in warnings) == incomplete
         assert envelope["degraded"] == incomplete
+        if incomplete:
+            assert any("recall doctor" in note for note in warnings)
     if model:
         assert not envelope["degraded"], envelope["notes"]
     return envelope["data"]

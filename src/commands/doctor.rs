@@ -30,12 +30,39 @@ fn could_not_run(e: impl Display) -> String {
     format!("check could not run: {e}")
 }
 
+const REINDEX_SEPARATELY: &str = "keep this database and run `recall index --db-path <new-path>` with the available logs. Verify the new index before switching";
+
+fn message_coverage(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    let mut sql = String::from(
+        "SELECT COUNT(*) FROM messages m LEFT JOIN sessions s ON s.session_id = m.session_id
+         WHERE s.session_id IS NULL",
+    );
+    if db::table_def(conn, "sessions")?.is_some_and(|sql| sql.contains("message_rowid_lo")) {
+        sql.push_str(
+            " OR typeof(s.message_rowid_lo) NOT IN ('integer', 'null')
+              OR typeof(s.message_rowid_hi) NOT IN ('integer', 'null')
+              OR (s.message_rowid_lo IS NOT NULL AND s.message_rowid_hi IS NOT NULL
+                  AND m.rowid NOT BETWEEN s.message_rowid_lo AND s.message_rowid_hi)",
+        );
+    }
+    let count = db::read_scalar::<i64>(conn, &sql, [])?;
+    Ok((count != 0).then(|| {
+        format!("{count} message(s) have no session or are not covered by a valid session range")
+    }))
+}
+
 fn db_checks(conn: &Connection) -> Vec<DoctorCheck> {
     let integrity = db::read_scalar::<String>(conn, "PRAGMA quick_check", [])
         .map(|result| (result != "ok").then(|| format!("database corrupt: {result}")));
     let count = |from: &str, description| {
         db::read_scalar::<i64>(conn, &format!("SELECT COUNT(*) {from}"), [])
             .map(|n| (n != 0).then(|| format!("{n} {description}")))
+    };
+    let coverage = message_coverage(conn);
+    let chunk_remedy = if matches!(coverage, Ok(Some(_))) {
+        REINDEX_SEPARATELY
+    } else {
+        FIX_ORPHAN_CHUNKS
     };
     [
         ("integrity", CORRUPT_DB_REMEDY, integrity),
@@ -49,19 +76,27 @@ fn db_checks(conn: &Connection) -> Vec<DoctorCheck> {
         ),
         (
             "orphan_chunks",
-            FIX_ORPHAN_CHUNKS,
+            chunk_remedy,
             count(
                 "FROM qa_chunks c WHERE NOT EXISTS
                  (SELECT 1 FROM sessions s WHERE s.session_id = c.session_id)",
                 "chunk(s) reference a missing session",
             ),
         ),
+        ("message_coverage", REINDEX_SEPARATELY, coverage),
     ]
     .map(|(name, remedy, result)| {
         let status = match result {
             Ok(None) => CheckStatus::Pass,
             Ok(Some(detail)) => CheckStatus::Fail(detail, remedy),
-            Err(e) => CheckStatus::Fail(could_not_run(e), CORRUPT_DB_REMEDY),
+            Err(e) => CheckStatus::Fail(
+                could_not_run(e),
+                if name == "message_coverage" {
+                    remedy
+                } else {
+                    CORRUPT_DB_REMEDY
+                },
+            ),
         };
         (name, status)
     })

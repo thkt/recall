@@ -54,6 +54,8 @@ recall show abc-123                # セッションIDまたは一意に特定�
 
 使用中のDBや埋め込みの進み具合は `recall status --verbose` で確認できます。問題の診断には `recall doctor`、読み取れるログすべての再処理には `recall rebuild` を使います。
 
+`recall doctor` の `message_coverage` が失敗した場合、発言に対応する会話がないか、保存された発言範囲に問題があります。元のDBは残してください。同じDBで `rebuild` しても古い発言が検索に残ることがあります。未使用のパスを指定して `recall index --db-path ./fresh.db` を実行し、`recall doctor --db-path ./fresh.db` と会話の内容を確認してください。切り替えるには、以後のコマンドにも同じ `--db-path` を指定するか、`RECALL_DB` に新しいDBの絶対パスを設定します。再索引できるのは読み取れるログだけです。`doctor --fix` はこの異常を修復しません。
+
 **古い索引を使っている場合**　このバージョンはbekko-static-embedding-v1でCPUだけを使って埋め込み、モデルごとに別の場所へ索引を置きます。最初に `recall index` を実行するまで、既定の検索は「database not found」になります。`recall model download` を実行し、`RECALL_DB` が旧索引を指していれば指定を外してから `recall index` を実行すると、ログから索引を作り直します。約31,000会話の場合、解析と全文検索の索引だけで約5分かかりました。埋め込みはCPU 8スレッドでおよそ1〜2分増えますが、全体の時間は測っていません。旧索引は元の場所に残り、書き込まれません。戻すには以前のリリースを入れ直して、これまでどおり実行してください。新旧のバイナリで同じ `RECALL_MODEL_DIR` を共有しないでください。どちらも同じ名前の別の `tokenizer.json` を置きます。
 
 ## 開発

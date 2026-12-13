@@ -167,3 +167,43 @@ fn a_broken_model_does_not_hide_text_or_prevent_repairs() {
     assert_eq!(out.data["results"][0]["session_id"], "s1");
     assert!(!out.degraded);
 }
+
+#[test]
+fn message_coverage_reports_unsafe_ranges_and_missing_sessions_without_writing() {
+    use crate::test_support::TestSql as _;
+    let (_dir, conn) = db::setup_test_db();
+    conn.seed_session("a");
+    conn.seed_session("b");
+    conn.seed_session("empty");
+    conn.seed_message("a", "user", "question");
+    conn.seed_message("b", "user", "other");
+    conn.seed_message("a", "assistant", "correction");
+    db::record_message_ranges(&conn).unwrap();
+    let check = |ok| {
+        conn.batch("PRAGMA query_only=ON");
+        let checks = db_checks(&conn);
+        conn.batch("PRAGMA query_only=OFF");
+        let status = &checks.iter().find(|c| c.0 == "message_coverage").unwrap().1;
+        if ok {
+            assert!(matches!(status, CheckStatus::Pass));
+        } else {
+            assert!(matches!(status, CheckStatus::Fail(detail, remedy)
+                if !detail.contains("could not run") && remedy.contains("--db-path")));
+        }
+    };
+    check(true);
+    for (lo, hi) in [(1, 2), (2, 3), (1, 0)] {
+        conn.set_message_range("a", Some(lo), Some(hi));
+        check(false);
+    }
+    conn.batch(
+        "UPDATE sessions SET message_rowid_lo='bad', message_rowid_hi=3 WHERE session_id='a'",
+    );
+    check(false);
+    conn.set_message_range("a", Some(1), None);
+    check(true);
+    conn.drop_message_ranges();
+    check(true);
+    conn.batch("DELETE FROM sessions WHERE session_id='a'");
+    check(false);
+}
