@@ -24,7 +24,6 @@ mod excerpt;
 mod hybrid;
 mod message_sessions;
 
-use filter::Scope;
 use hybrid::{FusedScores, MAX_RECENCY_FACTOR, rrf_merge_sessions};
 use message_sessions::TextHits;
 
@@ -151,6 +150,7 @@ fn decode_session_at(
 
 #[derive(Default)]
 struct KeywordSessions {
+    excluded_automated: usize,
     ranks: Vec<(Rc<str>, f64)>,
     hits: TextHits,
     candidates: HashMap<Rc<str>, DecodedSession>,
@@ -173,12 +173,12 @@ fn find_keyword_sessions(
         ..Default::default()
     };
     let hits = &mut found.hits;
-    let (sql, params) = opts.sessions_query(Some(hits.session_ids_json()), now_ms, Scope::Results);
+    let query = opts.sessions_query(Some(hits.session_ids_json()), now_ms);
     let mut stmt = conn
-        .prepare(&sql)
+        .prepare(&query.sql)
         .context("Failed to prepare search query")?;
     let rows = stmt
-        .query_map(rusqlite::params_from_iter(params), |row| {
+        .query_map(rusqlite::params_from_iter(&query.params), |row| {
             let id: Rc<str> = row.get(0)?;
             let stored_id: Option<String> = row.get(1)?;
             Ok((id, stored_id.map(|id| decode_session_at(row, 1, id))))
@@ -241,6 +241,7 @@ fn find_keyword_sessions(
             "matching sessions skipped"
         );
     }
+    found.excluded_automated = query.excluded_automated(conn)?;
     Ok(found)
 }
 
@@ -349,35 +350,24 @@ fn query_vectors(
          ) v ON c.id = v.rowid \
          WHERE 1 = 1",
     ).to_owned();
-    let (mut sql, params) = opts.filtered_query(
+    let mut query = opts.filtered_query(
         sql,
         "c.session_id",
         vec![embedding_bytes.into(), (VEC_CANDIDATE_COUNT as i64).into()],
         now_ms,
-        Scope::Results,
+        None,
     );
-    sql.push_str(") WHERE n = 1 ORDER BY d, session_id");
+    query.sql.push_str(") WHERE n = 1 ORDER BY d, session_id");
 
-    read_rows(conn, &sql, rusqlite::params_from_iter(params), |row| {
-        row.try_into()
-    })
+    read_rows(
+        conn,
+        &query.sql,
+        rusqlite::params_from_iter(query.params),
+        |row| row.try_into(),
+    )
     .map(Some)
     .map_err(Into::into)
     .inspect_err(warn_failure)
-}
-
-fn excluded_automated(
-    conn: &Connection,
-    opts: &SearchOptions,
-    now_ms: i64,
-    hit_ids: Option<String>,
-) -> Result<usize> {
-    if opts.include_automated || (hit_ids.is_none() && opts.file.is_none()) {
-        return Ok(0);
-    }
-    let (sql, params) = opts.sessions_query(hit_ids, now_ms, Scope::ExcludedAutomated);
-    let count: i64 = read_scalar(conn, &sql, rusqlite::params_from_iter(params))?;
-    Ok(usize::try_from(count).unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -453,12 +443,7 @@ pub fn search_with_loader<'e, E: Deref<Target = dyn Embed + 'e>, F: FnOnce() -> 
     let (sessions, metadata_incomplete) =
         ranked_sessions(scores, &mut found.candidates, opts.limit, now_ms);
     Ok(SearchOutcome {
-        excluded_automated: excluded_automated(
-            conn,
-            opts,
-            now_ms,
-            Some(found.hits.session_ids_json()),
-        )?,
+        excluded_automated: found.excluded_automated,
         results: excerpt::search_results(conn, keyword, &found.hits, sessions)?,
         vec_degraded: vectors.is_err(),
         results_incomplete: metadata_incomplete
@@ -509,11 +494,13 @@ fn file_list_outcome(
     opts: &SearchOptions,
     now_ms: i64,
 ) -> Result<SearchOutcome> {
-    let (mut sql, params) = opts.sessions_query(None, now_ms, Scope::Results);
-    sql.push_str(" ORDER BY s.timestamp DESC, s.session_id");
+    let mut query = opts.sessions_query(None, now_ms);
+    query
+        .sql
+        .push_str(" ORDER BY s.timestamp DESC, s.session_id");
 
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
+    let mut stmt = conn.prepare(&query.sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(&query.params), |row| {
         decode_session_at(row, 0, row.get(0)?)
     })?;
 
@@ -546,7 +533,7 @@ fn file_list_outcome(
     }
     Ok(SearchOutcome {
         results,
-        excluded_automated: excluded_automated(conn, opts, now_ms, None)?,
+        excluded_automated: query.excluded_automated(conn)?,
         vec_degraded: false,
         results_incomplete: skipped > 0,
     })
