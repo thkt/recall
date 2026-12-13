@@ -352,6 +352,30 @@ def question_scope():
     invoke("search", "確定", "--question", " ", code=64)
     invoke("search", "--file", "a", "--question", "Orion", code=64)
 
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TRIGGER stop_chunks BEFORE INSERT ON qa_chunks BEGIN SELECT RAISE(ABORT, 'stop'); END")
+    turns = [
+        ("user", "Nova"), ("assistant", "検討中"), ("assistant", "承認済"),
+        ("user", "別件"), ("assistant", "延期"),
+    ]
+    with (claude / "pending.jsonl").open("w") as f:
+        for role, text in turns:
+            print(json.dumps({"type": role, "message": {"content": text}}), file=f)
+    invoke("index", code=74, human=True)
+
+    def check_reply(expected):
+        [hit] = invoke("search", "承認済", "--question", "Nova")["results"]
+        assert hit["session_id"] == "pending"
+        assert not invoke("search", "延期", "--question", "Nova")["results"]
+        shown = invoke(*hit["inspect"].split()[1:])
+        assert [m["text"] for m in shown["messages"]] == [t for _, t in expected]
+
+    check_reply(turns)
+    with sqlite3.connect(db) as conn:
+        conn.execute("DROP TRIGGER stop_chunks")
+    invoke("index")
+    check_reply(turns[:3])
+
 
 def inspect_windows():
     decision = "背景の説明。" * 180 + "結論は認証を OAuth に統一する。"

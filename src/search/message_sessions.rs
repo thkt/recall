@@ -64,12 +64,17 @@ impl TextHits {
             let row = if ranked { "+rowid" } else { "rowid" };
             let sql = format!(
                 " AND role = 'assistant' AND {row} IN (
-                SELECT a.rowid FROM (SELECT rowid AS id, session_id FROM messages
-                    WHERE role = 'user' AND {predicate}) q
-                JOIN qa_chunks c ON c.session_id = q.session_id AND c.src_rowid_lo = q.id
-                JOIN messages a ON a.session_id = q.session_id
-                    AND a.rowid > q.id AND a.rowid <= c.src_rowid_hi
-            )"
+                    WITH questions AS MATERIALIZED (
+                        SELECT rowid AS id, session_id FROM messages WHERE role = 'user' AND {predicate}
+                    ), turns AS (
+                        SELECT rowid AS id, max(rowid) FILTER (WHERE role = 'user')
+                            OVER (PARTITION BY session_id ORDER BY rowid) AS question
+                        FROM messages
+                        WHERE rowid >= (SELECT min(id) FROM questions)
+                          AND session_id IN (SELECT session_id FROM questions)
+                    )
+                    SELECT id FROM turns WHERE question IN (SELECT id FROM questions)
+                )"
             );
             (sql, params.collect::<Vec<_>>())
         });
