@@ -10,6 +10,7 @@ pub(super) enum Junction {
     Or,
 }
 
+#[derive(Clone)]
 pub(super) enum Node<'q> {
     Term(&'q str),
     Group(Junction, Vec<Node<'q>>),
@@ -48,7 +49,8 @@ impl<'q, I: Iterator<Item = Piece<'q>>> Parser<I> {
             };
             let Some(item) = item else { break };
             match (junction, item) {
-                (Junction::And, Node::Group(Junction::And, nested)) => items.extend(nested),
+                (Junction::And, Node::Group(Junction::And, nested))
+                | (Junction::Or, Node::Group(Junction::Or, nested)) => items.extend(nested),
                 (_, item) => items.push(item),
             }
         }
@@ -120,6 +122,11 @@ impl Node<'_> {
                 has_trigram(text).then(|| fts_quote(text))
             }
             Self::Not(nodes) => nodes[0].ranked_terms(terms),
+            Self::Group(Junction::Or, nodes)
+                if nodes.iter().any(|n| !matches!(n, Self::Term(_))) =>
+            {
+                None
+            }
             Self::Group(junction, nodes) => {
                 let parts: Vec<_> = nodes.iter().filter_map(|n| n.ranked_terms(terms)).collect();
                 let separator = match junction {
@@ -132,17 +139,65 @@ impl Node<'_> {
         }
     }
 
-    pub(super) fn compile(self) -> KeywordQuery {
-        if !self.needs_scan() {
-            return KeywordQuery::Fts(self.render(None));
+    fn alternatives(&self) -> Option<Vec<Self>> {
+        let (nodes, index, choices) = match self {
+            Self::Term(_) => return None,
+            Self::Group(Junction::Or, nodes) => {
+                if nodes.iter().all(|n| matches!(n, Self::Term(_))) {
+                    return None;
+                }
+                let mut choices = Vec::new();
+                for node in nodes {
+                    match node.alternatives() {
+                        Some(inner) => choices.extend(inner),
+                        None => choices.push(node.clone()),
+                    }
+                }
+                return Some(choices);
+            }
+            Self::Not(nodes) => (nodes, 0, nodes[0].alternatives()?),
+            Self::Group(Junction::And, nodes) => nodes
+                .iter()
+                .enumerate()
+                .find_map(|(i, node)| Some((nodes, i, node.alternatives()?)))?,
+        };
+        let mut branches = Vec::with_capacity(choices.len());
+        for choice in choices {
+            let mut parts = nodes[..index].to_vec();
+            parts.push(choice);
+            parts.extend_from_slice(&nodes[index + 1..]);
+            branches.push(if matches!(self, Self::Not(_)) {
+                Self::Not(parts)
+            } else {
+                Self::and(parts)
+            });
         }
+        Some(branches)
+    }
+
+    pub(super) fn compile(self) -> Vec<KeywordQuery> {
+        if !self.needs_scan() {
+            return vec![KeywordQuery::Fts(self.render(None))];
+        }
+        self.alternatives()
+            .unwrap_or_else(|| vec![self])
+            .into_iter()
+            .map(Self::compile_branch)
+            .collect()
+    }
+
+    fn compile_branch(self) -> KeywordQuery {
         let mut terms = Vec::new();
         let ranked = self.ranked_terms(&mut terms);
         let filter = match self {
             Self::Group(Junction::And, mut nodes) => {
                 nodes.retain(|node| !matches!(node, Self::Term(s) if has_trigram(s)));
+                if nodes.is_empty() {
+                    return KeywordQuery::Fts(ranked.unwrap());
+                }
                 Self::and(nodes)
             }
+            Self::Term(text) if has_trigram(text) => return KeywordQuery::Fts(fts_quote(text)),
             other => other,
         };
         let mut params = Vec::new();

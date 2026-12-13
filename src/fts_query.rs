@@ -169,7 +169,7 @@ pub enum Query<'a> {
     Files,
     Empty,
     Text {
-        keyword: KeywordQuery,
+        keyword: Vec<KeywordQuery>,
         semantic: Option<&'a str>,
     },
 }

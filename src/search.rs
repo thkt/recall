@@ -157,7 +157,7 @@ fn earlier_keyword_hit<K: Ord>(rank: f64, key: &K, prior_rank: f64, prior_key: &
 fn find_keyword_sessions(
     conn: &Connection,
     opts: &SearchOptions,
-    fts_query: &KeywordQuery,
+    fts_query: &[KeywordQuery],
     now_ms: i64,
 ) -> Result<KeywordSessions> {
     let mut found = KeywordSessions {

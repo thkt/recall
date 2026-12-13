@@ -171,3 +171,45 @@ fn filtered_excerpts_keep_the_original_case_of_unicode_fts_matches() {
         assert!(hit.excerpt.len() <= 4096);
     }
 }
+
+#[test]
+fn filtered_excerpts_follow_a_satisfied_branch_and_include_long_phrases() {
+    let phrase = format!("{}ENDMARKER", "x".repeat(2500));
+    for (text, query, expected) in [
+        (
+            format!("alpha {} 結論", "あ".repeat(2000)),
+            "(alpha AND 不在) OR 結論".to_owned(),
+            "結論",
+        ),
+        (
+            format!("alpha {} 結論 important", "あ".repeat(2000)),
+            "((alpha AND 不在) OR 結論) AND important".to_owned(),
+            "結論",
+        ),
+        (
+            format!("alpha {} 結論", "あ".repeat(2000)),
+            "((alpha AND 不在) OR 結論) NOT other".to_owned(),
+            "結論",
+        ),
+        (
+            format!("alpha {} ПРИВЕТ", "あ".repeat(2000)),
+            "(alpha AND 不在) OR привет".to_owned(),
+            "ПРИВЕТ",
+        ),
+        (
+            format!("{}{}{}", "a".repeat(5000), phrase, "b".repeat(5000)),
+            format!(r#""{phrase}" NOT xy"#),
+            phrase.as_str(),
+        ),
+    ] {
+        let (_dir, conn) = db_with_messages(&[("long", &text)]);
+        let results = search(&conn, &query, &at_now()).unwrap();
+        let [hit] = results.as_slice() else { panic!() };
+        assert!(
+            hit.excerpt.contains(expected),
+            "missing match of {} bytes",
+            expected.len()
+        );
+        assert!(hit.excerpt.len() <= 4096);
+    }
+}

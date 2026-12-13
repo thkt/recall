@@ -9,6 +9,7 @@ pub(super) struct TextHit {
     pub(super) rank: f64,
     pub(super) best_row: i64,
     pub(super) first_row: i64,
+    pub(super) first_branch: usize,
 }
 
 #[derive(Default)]
@@ -30,9 +31,12 @@ impl TextHits {
         json_ids(ids)
     }
 
-    fn record(&mut self, id: &str, rowid: i64, rank: f64) {
+    fn record(&mut self, id: &str, rowid: i64, rank: f64, branch: usize) {
         if let Some(hit) = self.sessions.get_mut(id) {
-            hit.first_row = hit.first_row.min(rowid);
+            if rowid < hit.first_row {
+                hit.first_row = rowid;
+                hit.first_branch = branch;
+            }
             if super::earlier_keyword_hit(rank, &rowid, hit.rank, &hit.best_row) {
                 hit.rank = rank;
                 hit.best_row = rowid;
@@ -44,6 +48,7 @@ impl TextHits {
                     rank,
                     best_row: rowid,
                     first_row: rowid,
+                    first_branch: branch,
                 },
             );
         }
@@ -54,15 +59,23 @@ impl TextHits {
         self.first_error.get_or_insert(error);
     }
 
-    pub(super) fn matches(conn: &Connection, query: &KeywordQuery) -> Self {
+    pub(super) fn matches(conn: &Connection, queries: &[KeywordQuery]) -> Self {
         let mut hits = Self::default();
-        if let Err(error) = hits.read_matches(conn, query) {
-            hits.record_error(error);
+        for (branch, query) in queries.iter().enumerate() {
+            if let Err(error) = hits.read_matches(conn, query, branch) {
+                hits.record_error(error);
+                break;
+            }
         }
         hits
     }
 
-    fn read_matches(&mut self, conn: &Connection, query: &KeywordQuery) -> rusqlite::Result<()> {
+    fn read_matches(
+        &mut self,
+        conn: &Connection,
+        query: &KeywordQuery,
+        branch: usize,
+    ) -> rusqlite::Result<()> {
         let filter_sql;
         let (sql, args) = match query {
             KeywordQuery::Fts(expr) => (
@@ -84,7 +97,7 @@ impl TextHits {
             let rowid = row.get(0)?;
             let rank = row.get(1)?;
             match row.get_ref(2)?.as_str_or_null() {
-                Ok(Some(id)) => self.record(id, rowid, rank),
+                Ok(Some(id)) => self.record(id, rowid, rank, branch),
                 Ok(None) => self.has_null_id = true,
                 Err(_) => self.not_text_ids += 1,
             }

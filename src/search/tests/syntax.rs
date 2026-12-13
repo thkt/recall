@@ -371,6 +371,11 @@ fn mixed_search_keeps_long_exclusion_lists_out_of_the_fts_parser() {
     let (_dir, conn) = db_with_messages(&[("hit", "設定 Rust"), ("skip", "設定 Rust other")]);
     let query = format!("設定 AND Rust{}", " NOT other".repeat(100));
     assert_eq!(ids(&search(&conn, &query, &at_now()).unwrap()), ["hit"]);
+    let alternative = format!("(Rust{}) OR 不在", " NOT other".repeat(100));
+    assert_eq!(
+        ids(&search(&conn, &alternative, &at_now()).unwrap()),
+        ["hit"]
+    );
 }
 
 #[test]
@@ -393,4 +398,19 @@ fn equivalent_mixed_filters_keep_the_positive_terms_relevance() {
         let hits = search(&conn, query, &at_now()).unwrap();
         assert_eq!(ids(&hits), ["z", "a"], "{query}");
     }
+}
+
+#[test]
+fn an_unsatisfied_alternative_cannot_boost_a_result() {
+    let (_dir, conn) = db_with_messages(&[
+        ("strong", "Rust Rust config 設定"),
+        (
+            "weak",
+            "Rust config 設定 Python Python Python Python Python",
+        ),
+        ("third", "Rust config 設定 foo"),
+    ]);
+    let baseline = search(&conn, "Rust AND 設定", &at_now()).unwrap();
+    let mixed = search(&conn, "(Rust AND 設定) OR (Python AND 認証)", &at_now()).unwrap();
+    assert_eq!(ids(&mixed), ids(&baseline));
 }

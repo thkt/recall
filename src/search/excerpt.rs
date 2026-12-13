@@ -10,9 +10,14 @@ fn filtered_excerpt(text: String, terms: &[String]) -> Option<String> {
         return Some(text);
     }
     let folded = text.to_ascii_lowercase();
-    let at = terms.iter().find_map(|term| folded.find(term))?;
+    let (at, len) = terms
+        .iter()
+        .find_map(|term| folded.find(term).map(|at| (at, term.len())))?;
     let width = FRAGMENT_BYTES - 6;
-    let start = text.ceil_char_boundary(at.saturating_sub(width / 2).min(text.len() - width));
+    let start = text.ceil_char_boundary(
+        at.saturating_sub(width.saturating_sub(len) / 2)
+            .min(text.len() - width),
+    );
     let end = text.floor_char_boundary((start + width).min(text.len()));
     let prefix = if start > 0 { "..." } else { "" };
     let suffix = if end < text.len() { "..." } else { "" };
@@ -34,7 +39,7 @@ fn lookup(
 
 pub(super) fn fetch_chunks(
     conn: &Connection,
-    query: &KeywordQuery,
+    queries: &[KeywordQuery],
     hits: &TextHits,
     sessions: impl ExactSizeIterator<Item = (SessionData, Option<i64>)>,
 ) -> Result<Vec<SearchResult>> {
@@ -58,6 +63,7 @@ pub(super) fn fetch_chunks(
             let text = hits.sessions.get(session_id).and_then(|hit| {
                 let best = params![session_id, hit.best_row];
                 lookup(&mut ranged, best, session_id).or_else(|| {
+                    let query = &queries[hit.first_branch];
                     if let KeywordQuery::Filter { terms, .. } = query {
                         let (text, _) = lookup(&mut message, [hit.first_row], session_id)?;
                         if let Some(excerpt) = filtered_excerpt(text, terms) {
