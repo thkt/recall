@@ -179,16 +179,38 @@ impl Node<'_> {
         if !self.needs_scan() {
             return vec![KeywordQuery::Fts(self.render(None))];
         }
-        self.alternatives()
-            .unwrap_or_else(|| vec![self])
+        let branches = self.alternatives().unwrap_or_else(|| vec![self]);
+        let mut terms = vec![Vec::new(); branches.len()];
+        let ranks: Vec<_> = branches
+            .iter()
+            .zip(&mut terms)
+            .map(|(branch, words)| branch.ranked_terms(words))
+            .collect();
+        if branches.len() > 1 && ranks.contains(&None) {
+            let mut params = Vec::new();
+            let cases = branches
+                .iter()
+                .enumerate()
+                .map(|(i, branch)| {
+                    let predicate = branch.render(Some(&mut params));
+                    format!("WHEN {predicate} THEN {i}")
+                })
+                .join(" ");
+            return vec![KeywordQuery::Alternatives {
+                cases,
+                params,
+                terms,
+            }];
+        }
+        branches
             .into_iter()
-            .map(Self::compile_branch)
+            .zip(terms)
+            .zip(ranks)
+            .map(|((branch, terms), rank)| branch.compile_branch(terms, rank))
             .collect()
     }
 
-    fn compile_branch(self) -> KeywordQuery {
-        let mut terms = Vec::new();
-        let ranked = self.ranked_terms(&mut terms);
+    fn compile_branch(self, terms: Vec<String>, ranked: Option<String>) -> KeywordQuery {
         let filter = match self {
             Self::Group(Junction::And, mut nodes) => {
                 nodes.retain(|node| !matches!(node, Self::Term(s) if has_trigram(s)));

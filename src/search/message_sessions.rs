@@ -79,14 +79,21 @@ impl TextHits {
         let filter_sql;
         let (sql, args) = match query {
             KeywordQuery::Fts(expr) => (
-                "SELECT rowid, rank, session_id FROM messages WHERE text MATCH ?",
+                "SELECT rowid, rank, session_id, 0 FROM messages WHERE text MATCH ?",
                 slice::from_ref(expr),
             ),
+            KeywordQuery::Alternatives { cases, params, .. } => {
+                filter_sql = format!(
+                    "SELECT rowid, -1.0, session_id, CASE {cases} END AS matched_branch \
+                    FROM messages WHERE matched_branch IS NOT NULL"
+                );
+                (filter_sql.as_str(), params.as_slice())
+            }
             KeywordQuery::Filter {
                 predicate, params, ..
             } => {
                 filter_sql = format!(
-                    "SELECT rowid, coalesce(rank, -1.0), session_id FROM messages WHERE {predicate}"
+                    "SELECT rowid, coalesce(rank, -1.0), session_id, 0 FROM messages WHERE {predicate}"
                 );
                 (filter_sql.as_str(), params.as_slice())
             }
@@ -97,7 +104,9 @@ impl TextHits {
             let rowid = row.get(0)?;
             let rank = row.get(1)?;
             match row.get_ref(2)?.as_str_or_null() {
-                Ok(Some(id)) => self.record(id, rowid, rank, branch),
+                Ok(Some(id)) => {
+                    self.record(id, rowid, rank, branch + row.get::<_, u16>(3)? as usize)
+                }
                 Ok(None) => self.has_null_id = true,
                 Err(_) => self.not_text_ids += 1,
             }

@@ -414,3 +414,19 @@ fn an_unsatisfied_alternative_cannot_boost_a_result() {
     let mixed = search(&conn, "(Rust AND 設定) OR (Python AND 認証)", &at_now()).unwrap();
     assert_eq!(ids(&mixed), ids(&baseline));
 }
+
+#[test]
+fn mixed_alternatives_without_a_common_rank_keep_recency_order() {
+    let (_dir, conn) = setup_test_db();
+    for (id, age, text) in [
+        ("new", 0, "alpha 不在"),
+        ("middle", 10, "結論"),
+        ("old", 20, "alpha alpha 不在"),
+    ] {
+        insert_user_session(&conn, id, NOW_MS - age * MS_PER_DAY, text);
+    }
+    for query in ["(alpha AND 不在) OR 結論", "結論 OR (alpha AND 不在)"] {
+        let results = search(&conn, query, &at_now()).unwrap();
+        assert_eq!(ids(&results), ["new", "middle", "old"], "{query}");
+    }
+}

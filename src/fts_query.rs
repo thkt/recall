@@ -143,6 +143,11 @@ fn segment_script_boundaries(query: &str) -> String {
 #[derive(Debug, PartialEq)]
 pub(crate) enum KeywordQuery {
     Fts(String),
+    Alternatives {
+        terms: Vec<Vec<String>>,
+        cases: String,
+        params: Vec<String>,
+    },
     Filter {
         terms: Vec<String>,
         predicate: String,
@@ -151,17 +156,26 @@ pub(crate) enum KeywordQuery {
 }
 
 impl KeywordQuery {
-    pub fn snippet_query(&self) -> Cow<'_, str> {
+    pub fn terms(&self, branch: usize) -> Option<&[String]> {
         match self {
-            Self::Fts(expr) => Cow::Borrowed(expr),
-            Self::Filter { terms, .. } => Cow::Owned(
-                terms
-                    .iter()
-                    .filter(|term| has_trigram(term))
-                    .map(|term| fts_quote(term))
-                    .join(" OR "),
-            ),
+            Self::Fts(_) => None,
+            Self::Filter { terms, .. } => Some(terms),
+            Self::Alternatives { terms, .. } => Some(&terms[branch]),
         }
+    }
+
+    pub fn snippet_query(&self, branch: usize) -> Cow<'_, str> {
+        if let Self::Fts(expr) = self {
+            return Cow::Borrowed(expr);
+        }
+        Cow::Owned(
+            self.terms(branch)
+                .unwrap()
+                .iter()
+                .filter(|term| has_trigram(term))
+                .map(|term| fts_quote(term))
+                .join(" OR "),
+        )
     }
 }
 
