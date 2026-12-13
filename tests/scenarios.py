@@ -397,12 +397,13 @@ def inspect_references():
     assert "search" in invoke(*saved, code=64)
 
     answer = "界" * 5500 + "最終決定は37秒。"
-    write(lunar, ("solar", answer), ("other", "end"))
+    earlier = ("solar の検討を始めたときの仮の提案です。", "old")
+    write(lunar, earlier, ("solar", answer), ("other", "end"))
     invoke("rebuild")
     saved = inspect('"solar"')
     for cmd in [saved, inspect('"最終決定"')]:
         assert [m["text"] for m in invoke(*cmd)["messages"]] == ["solar", answer]
-    write(lunar, ("solar", answer + "撤回"), ("other", "end"))
+    write(lunar, earlier, ("solar", answer + "撤回"), ("other", "end"))
     invoke("index")
     invoke(*saved, code=64)
     with sqlite3.connect(db) as conn:

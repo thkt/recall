@@ -46,7 +46,7 @@ fn excerpt_prefers_a_unique_range_then_a_snippet_and_ignores_chunks_without_a_ra
 }
 
 #[test]
-fn chunks_follow_the_best_text_hit_but_snippets_use_the_first_even_with_vector_hits() {
+fn chunks_and_snippets_follow_the_same_best_text_hit_even_with_vector_hits() {
     let (_dir, conn) = setup_test_db();
     let sessions = ["ranged-a", "ranged-b", "unranged", "snippet"];
     for sid in sessions {
@@ -80,8 +80,8 @@ fn chunks_follow_the_best_text_hit_but_snippets_use_the_first_even_with_vector_h
                 ("other", "**authentication** other s...", None),
                 ("ranged-a", "authentication alpha — ranged-a", Some(5)),
                 ("ranged-b", "authentication alpha — ranged-b", Some(6)),
-                ("snippet", "**authentication** earlies...", None),
-                ("unranged", "**authentication** earlies...", None),
+                ("snippet", "**authentication** alpha", None),
+                ("unranged", "**authentication** alpha", None),
             ]
         );
     }

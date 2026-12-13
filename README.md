@@ -29,6 +29,8 @@ Quotes and uppercase `AND`, `OR`, or `NOT` search message bodies without loading
 
 Search returns up to 10 sessions by default. Start with `--limit 5` for a shorter list. Lists use short excerpts (normally up to 512 UTF-8 bytes). A single text result with a unique matching chunk includes that chunk, up to 4,096 bytes. Long literal matches can also exceed 512 bytes.
 
+Text search uses the same message for ranking a session, selecting the excerpt and locating the original exchange. Ties favor the earlier message. Splitting a reply across chunks does not change which message wins.
+
 Run the result’s `inspect` command as printed. When the matching exchange is known, it includes `--verify` and reads the entire exchange, even if it spans several chunks and the result's `chunk` field is null. If the indexed text changes, search again. Increase `--window` for neighboring messages. Verification covers the selected exchange only. It checks the index, not the original log on disk.
 
 `show --chunk` requires `--verify`. Neighboring messages are limited to 4,000 characters each. When the exchange cannot be verified, search returns an `inspect` command that opens the whole session.

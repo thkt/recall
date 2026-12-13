@@ -79,23 +79,24 @@ pub(super) fn fetch_chunks(
         .enumerate()
         .map(|(index, (session, nearest))| {
             let session_id = &session.session_id;
-            let text = hits.sessions.get(session_id).and_then(|hit| {
-                let best = params![session_id, hit.best.row];
-                let (matched, (text, chunk)) = match lookup(&mut ranged, best, session_id) {
-                    Some((body, id)) if single && body.len() <= MAX_EXCERPT_BYTES => {
-                        return Some((body, id));
+            let hit = hits.sessions.get(session_id);
+            let text = hit.and_then(|matched| {
+                let query = &queries[matched.branch];
+                let (text, chunk) = match lookup(&mut ranged, (session_id, matched.row), session_id)
+                {
+                    Some(range) if single && range.0.len() <= MAX_EXCERPT_BYTES => {
+                        return Some(range);
                     }
-                    Some(range) => (hit.best, range),
+                    Some(range) => range,
                     None => {
-                        let first = hit.first;
-                        if let KeywordQuery::Fts(expr) = &queries[first.branch] {
+                        if let KeywordQuery::Fts(expr) = query {
                             return lookup(
                                 &mut snippet,
-                                params![expr, first.row, "**", "...", 20],
+                                params![expr, matched.row, "**", "...", 20],
                                 session_id,
                             );
                         }
-                        (first, lookup(&mut message, [first.row], session_id)?)
+                        lookup(&mut message, [matched.row], session_id)?
                     }
                 };
                 if text.len() <= PREVIEW_BYTES {
@@ -109,7 +110,6 @@ pub(super) fn fetch_chunks(
                     }
                     preview(text, Some((at, len)))
                 };
-                let query = &queries[matched.branch];
                 if let KeywordQuery::Filter { terms, .. } = query {
                     let message_body =
                         chunk.and_then(|_| lookup(&mut message, [matched.row], session_id));
@@ -141,7 +141,7 @@ pub(super) fn fetch_chunks(
                         .map(|(s, id)| (preview(s, None), id))
                 })
                 .unwrap_or_default();
-            let row = hits.sessions.get(session_id).map(|hit| hit.first.row);
+            let row = hit.map(|h| h.row);
             let args = (session_id, chunk_id, row.filter(|_| chunk_id.is_none()));
             let range: Option<(i64, i64, i64)> =
                 anchor.query_row(args, |r| r.try_into()).optional()?;
