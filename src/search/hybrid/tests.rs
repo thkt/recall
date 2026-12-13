@@ -30,7 +30,7 @@ fn fusion_adds_each_legs_reciprocal_mean_rank_independent_of_input_order() {
                     .filter(|id| !text.iter().any(|hit| hit.0 == *id))
                     .collect_vec();
                 let mut actual = HashMap::new();
-                let vector_only = rrf_merge_sessions(&mut actual, &mut text, &vectors);
+                let vector_only = rrf_merge_sessions(&mut actual, &mut text, &vectors, false);
                 assert_eq!(vector_only, expected_vector_only);
                 assert_eq!(actual.len(), expected.len());
                 for (id, score) in expected {
@@ -98,5 +98,41 @@ fn skipped_scores_use_the_known_timestamp_or_the_best_possible_boost_at_the_cuto
         let (top, incomplete) = ranked_sessions(scores.into_iter(), limit, NOW_MS);
         assert_eq!(top.map(|(s, _)| s.session_id).collect_vec(), ["visible"]);
         assert_eq!(incomplete, expected, "{score} {timestamp:?} {limit}");
+    }
+}
+
+#[test]
+fn a_leading_match_beats_two_low_ranks_when_the_text_match_is_weak() {
+    let mut text = vec![("keyword", -2.0)];
+    let mut vectors = vec![("semantic", 1, 0.0)];
+    let fillers = (1..29).map(|i| format!("other-{i}")).collect_vec();
+    for id in &fillers {
+        text.push((id.as_str(), -1.0));
+        vectors.push((id.as_str(), 2, 1.0));
+    }
+    text.push(("weak", -0.1));
+    vectors.push(("weak", 3, 2.0));
+    let mut candidates = HashMap::new();
+    rrf_merge_sessions(&mut candidates, &mut text, &vectors, true);
+    for id in ["keyword", "semantic"] {
+        assert!(candidates[id].score > candidates["weak"].score, "{id}");
+    }
+}
+
+#[test]
+fn quarter_strength_text_hits_keep_half_their_weight_only_in_multi_word_fusion() {
+    let vectors = [("a", 1, 0.1)];
+    for (multi_word, hits, factor) in [
+        (false, &vectors[..], 1.0),
+        (true, &vectors[..0], 1.0),
+        (true, &vectors[..], 0.5),
+    ] {
+        let mut text = [("a", -1.0), ("best", -4.0), ("b", -1.0)];
+        let mut candidates = HashMap::new();
+        rrf_merge_sessions(&mut candidates, &mut text, hits, multi_word);
+        let vector = if hits.is_empty() { 0.0 } else { 1.0 / 60.0 };
+        assert_eq!(candidates["best"].score, 1.0 / 60.0);
+        assert_eq!(candidates["b"].score, factor / 61.5);
+        assert_eq!(candidates["a"].score, factor / 61.5 + vector);
     }
 }

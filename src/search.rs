@@ -7,7 +7,7 @@ use crate::fts_query::KeywordQuery;
 pub(crate) use crate::fts_query::Query;
 use anyhow::{Context, Result};
 use clap::builder::TypedValueParser as _;
-use itertools::Either;
+use itertools::{Either, Itertools};
 use rusqlite::Connection;
 use tracing::warn;
 
@@ -66,6 +66,12 @@ pub struct SearchOptions {
         help = "Search replies to a question containing this literal text (text search only)"
     )]
     pub question: Option<String>,
+
+    #[arg(
+        long,
+        help = "If no full text match remains, allow one missing word in a plain query (3–16 distinct words, at least two with 3+ characters)"
+    )]
+    pub partial: bool,
 
     /// Filter by project path (prefix match)
     #[arg(long)]
@@ -339,37 +345,45 @@ fn query_vectors(
     };
     let embedding_bytes = quantize_int8(embedding);
 
-    let sql = concat!(
-        "SELECT session_id, id, d FROM (SELECT c.session_id, c.id, v.distance AS d, row_number() OVER ( \
-         PARTITION BY c.session_id ORDER BY v.distance, c.id) AS n \
-         FROM qa_chunks c \
-         JOIN ( \
-             SELECT rowid, distance FROM vec_chunks \
-             WHERE embedding MATCH vec_int8(?) \
-               AND rowid IN (", embedded_chunks!(), ") \
-             ORDER BY distance \
-             LIMIT ? \
-         ) v ON c.id = v.rowid \
-         WHERE 1 = 1",
-    ).to_owned();
     let mut query = opts.filtered_query(
-        sql,
-        "c.session_id",
-        vec![embedding_bytes.into(), (VEC_CANDIDATE_COUNT as i64).into()],
+        concat!(
+            "SELECT c.session_id, c.id, v.distance FROM qa_chunks c
+             JOIN (SELECT rowid, distance FROM vec_chunks
+                   WHERE embedding MATCH vec_int8(?) AND rowid IN (",
+            embedded_chunks!()
+        )
+        .to_owned(),
+        "qa_chunks.session_id",
+        vec![embedding_bytes.into()],
         now_ms,
         None,
     );
-    query.sql.push_str(") WHERE n = 1 ORDER BY d, session_id");
-
-    read_rows(
-        conn,
-        &query.sql,
-        rusqlite::params_from_iter(query.params),
-        |row| row.try_into(),
-    )
-    .map(Some)
-    .map_err(Into::into)
-    .inspect_err(warn_failure)
+    query.sql.push_str(
+        ") ORDER BY distance LIMIT ?) v ON c.id = v.rowid
+         ORDER BY v.distance, c.session_id, c.id",
+    );
+    let nearest = |k: usize| -> Result<(Vec<VecHit>, bool)> {
+        let limit = (k as i64).into();
+        let chunks: Vec<VecHit> = read_rows(
+            conn,
+            &query.sql,
+            rusqlite::params_from_iter(query.params.iter().chain([&limit])),
+            |row| row.try_into(),
+        )?;
+        let full = chunks.len() == k;
+        let sessions = chunks
+            .into_iter()
+            .unique_by(|hit| hit.0.clone())
+            .take(VEC_CANDIDATE_COUNT)
+            .collect();
+        Ok((sessions, full))
+    };
+    let (hits, full) = nearest(VEC_CANDIDATE_COUNT).inspect_err(warn_failure)?;
+    if full && hits.len() < usize::from(MAX_LIMIT) {
+        let (more, _) = nearest(SQLITE_VEC_VEC0_K_MAX).inspect_err(warn_failure)?;
+        return Ok(Some(more));
+    }
+    Ok(Some(hits))
 }
 
 #[cfg(test)]
@@ -411,6 +425,7 @@ pub fn search_with_loader<'e, E: Deref<Target = dyn Embed + 'e>, F: FnOnce() -> 
     let (keyword, semantic) = match query {
         Query::Files => return file_list_outcome(conn, opts, now_ms),
         Query::Empty => return Ok(SearchOutcome::default()),
+        Query::Turn(terms) => (terms, &None),
         Query::Text { keyword, semantic } => (keyword, semantic),
     };
     let loading = match semantic.filter(|_| opts.question.is_none()) {
@@ -419,9 +434,29 @@ pub fn search_with_loader<'e, E: Deref<Target = dyn Embed + 'e>, F: FnOnce() -> 
     };
     let mut text = TextHits::default();
     let mut found = model::timed("keyword search", || {
-        text.collect_matches(conn, keyword, opts.question.as_deref());
+        if matches!(query, Query::Turn(_)) {
+            text.collect_turns(conn, keyword)?;
+        } else {
+            text.collect_matches(conn, keyword, opts.question.as_deref());
+        }
         find_keyword_sessions(conn, opts, &mut text, now_ms)
     })?;
+    let partial;
+    let mut relaxed;
+    let keyword = if opts.partial
+        && found.ranks.is_empty()
+        && found.hits.not_text_ids == 0
+        && opts.question.is_none()
+        && let Some(queries) = semantic.and_then(Query::partial)
+    {
+        partial = queries;
+        relaxed = TextHits::default();
+        relaxed.collect_matches(conn, &partial, None);
+        found = find_keyword_sessions(conn, opts, &mut relaxed, now_ms)?;
+        &partial
+    } else {
+        keyword
+    };
     let vectors = loading.and_then(|pending| {
         let Some((text, finish)) = pending else {
             return Ok(None);
@@ -432,7 +467,8 @@ pub fn search_with_loader<'e, E: Deref<Target = dyn Embed + 'e>, F: FnOnce() -> 
         query_vectors(conn, &*model, text, opts, now_ms)
     });
     let scores = if let Ok(Some(hits)) = &vectors {
-        let wanted = rrf_merge_sessions(&mut found.candidates, &mut found.ranks, hits);
+        let multi_word = semantic.is_some_and(|q| q.split_whitespace().nth(1).is_some());
+        let wanted = rrf_merge_sessions(&mut found.candidates, &mut found.ranks, hits, multi_word);
         load_vector_only_sessions(conn, &mut found.candidates, wanted)?;
         Either::Left(
             found

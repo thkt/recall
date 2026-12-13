@@ -77,6 +77,16 @@ fn check_queries() {
     ] {
         c.error(args, 64);
     }
+    let partial = "auth beta absent";
+    assert!(c.search(&[partial]).is_empty());
+    let hits = c.search(&[partial, "--partial", "--limit", "100"]);
+    assert_eq!(
+        ids(&hits),
+        ids(&c.search(&["auth AND beta", "--limit", "100"]))
+    );
+    let shown = c.run(&inspect(&hits[0]));
+    assert_eq!(shown["session_id"], hits[0]["session_id"]);
+    assert_eq!(shown["messages"][0]["in_chunk"], true);
     let ranked = c.search(&["auth"]);
     let hit = &ranked[0];
     let current = string(&hit["session_id"]);
@@ -312,5 +322,57 @@ fn question_scope() {
     );
     for q in ["approved", "ap", "(approved AND ok) OR ap"] {
         assert_eq!(c.one(&[q, "--question", "Atlas"])["session_id"], "target");
+    }
+}
+
+#[test]
+fn turn_search_requires_both_sides_of_one_exchange_in_any_word_order() {
+    let c = Cli::new();
+    c.pairs(
+        "target",
+        &[("別件", "保留"), ("カシオ 本番", "ログは19日で確定")],
+    );
+    c.pairs(
+        "other",
+        &[("カシオ 本番", "保留"), ("別件", "ログは19日で確定")],
+    );
+    c.pairs("self", &[("カシオ 本番 ログ", "保留")]);
+    c.pairs("reply", &[("別件", "カシオ 本番 ログ")]);
+    c.run(&["index"]);
+    for q in ["カシオ 本番 ログ", "ログ カシオ 本番", "本番 ログ"] {
+        let hit = c.one(&[q, "--turn"]);
+        assert_eq!(hit["session_id"], "target");
+        assert_eq!(
+            texts(&c.run(&inspect(&hit))),
+            ["カシオ 本番", "ログは19日で確定"]
+        );
+    }
+    assert!(
+        c.search(&["カシオ 本番 ログ", "--turn", "--project", "/absent"])
+            .is_empty()
+    );
+    assert!(c.search(&["カシオ 確定 欠落", "--turn"]).is_empty());
+    c.sql(
+        "INSERT INTO messages(session_id, role, text) VALUES
+        ('target','user','Atlas'),('other','assistant','approved'),
+        ('target','assistant','budget'),('target','assistant','approved'),
+        ('other','user','Atlas'),('other','user','next'),('other','assistant','approved')",
+    );
+    assert!(c.search(&["Atlas budget approved", "--turn"]).is_empty());
+    let hit = c.one(&["approved atlas", "--turn"]);
+    assert_eq!(hit["session_id"], "target");
+    assert!(string(&hit["excerpt"]).contains("approved"));
+    for args in [
+        vec!["search", "--turn", ""],
+        vec!["search", "--turn", "alpha ALPHA"],
+        vec!["search", "--turn", "alpha AND beta"],
+        vec!["search", "--turn", "NEAR(欠落 条件) カシオ ログ"],
+        vec!["search", "--turn", "カシオ near/3 ログ"],
+        vec!["search", "--turn", "\"alpha\" beta"],
+        vec!["search", "--turn", "alpha beta", "--partial"],
+        vec!["search", "--turn", "alpha beta", "--question", "alpha"],
+        vec!["search", "--turn", "--file", "a"],
+    ] {
+        c.error(&args, 64);
     }
 }

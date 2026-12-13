@@ -593,3 +593,41 @@ fn pending_and_orphan_vectors_cannot_fill_the_nearest_neighbor_window() {
         );
     }
 }
+
+#[test]
+fn partial_fusion_preserves_a_distinctive_word_over_a_recent_common_match() {
+    let query = "project deployment orion";
+    let (_dir, conn) = setup_test_db();
+    insert_user_session(
+        &conn,
+        "specific",
+        NOW_MS - 365 * MS_PER_DAY,
+        "project orion",
+    );
+    insert_user_session(&conn, "generic", NOW_MS, "project deployment");
+    for i in 0..8 {
+        insert_user_session(&conn, &format!("noise-{i}"), NOW_MS, "deployment");
+    }
+    insert_chunk(&conn, 1, "specific", query);
+    insert_chunk(&conn, 2, "generic", query);
+    let opts = SearchOptions {
+        partial: true,
+        ..at_now()
+    };
+    let out = search_with_embedder(&conn, query, &opts, Some(&MockEmbedder::new())).unwrap();
+    assert_eq!(ids(&out.results), ["specific", "generic"]);
+}
+
+#[test]
+fn multi_word_fusion_prefers_a_focused_match_when_both_messages_contain_every_word() {
+    let query = "project orion";
+    let (_dir, conn) = setup_test_db();
+    insert_user_session(&conn, "focused", NOW_MS - 365 * MS_PER_DAY, query);
+    let long = format!("{query} {}", "unrelated details ".repeat(40));
+    insert_user_session(&conn, "recent", NOW_MS, &long);
+    insert_chunk(&conn, 1, "focused", query);
+    insert_chunk(&conn, 2, "recent", query);
+
+    let out = hybrid_search(&conn, query);
+    assert_eq!(ids(&out.results), ["focused", "recent"]);
+}

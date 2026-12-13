@@ -78,6 +78,8 @@ enum Command {
     #[command(
         after_help = r#"Use `recall search '"Orion"'` for a literal name without loading the model.
 Use `recall search Orion` to include semantic matches when available.
+Try a name from a relevant excerpt or a synonym separately. If 10 results still fall short, try --limit 20.
+After a rename, search the new name on its own and verify the connection in the original exchange.
 For the latest decision, read each candidate with `recall show <SESSION_ID>`. A verified exchange can miss later corrections."#
     )]
     Search(commands::search::SearchArgs),

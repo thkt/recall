@@ -1,6 +1,6 @@
 use crate::error::RecallError;
 use itertools::Itertools;
-use std::{borrow::Cow, iter};
+use std::{borrow::Cow, cmp::Reverse, iter};
 
 mod operator;
 use operator::Node;
@@ -45,6 +45,12 @@ fn scan_pieces(
 
 const FTS5_OPERATORS: &[&str] = &["AND", "OR", "NOT"];
 
+fn starts_near(word: &str) -> bool {
+    word.get(..5).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case("NEAR(") || prefix.eq_ignore_ascii_case("NEAR/")
+    })
+}
+
 fn plain_terms(query: &str) -> Vec<Piece<'_>> {
     let mut scanned = scan_pieces(query, |_| false).peekable();
     let mut group = Vec::new();
@@ -56,9 +62,7 @@ fn plain_terms(query: &str) -> Vec<Piece<'_>> {
         while let Some((_, next)) = scanned.next_if(|(attached, _)| *attached) {
             group.push(next);
         }
-        let near = matches!(first, Piece::Word(word) if word.get(..5).is_some_and(|prefix| {
-            prefix.eq_ignore_ascii_case("NEAR(") || prefix.eq_ignore_ascii_case("NEAR/")
-        }));
+        let near = matches!(first, Piece::Word(word) if starts_near(word));
         if near || near_depth > 0 {
             let mut closing = 0;
             for piece in &group {
@@ -173,9 +177,47 @@ impl KeywordQuery {
     }
 }
 
+fn normalized_terms<'a>(query: &'a str, segmented: &'a str) -> impl Iterator<Item = &'a str> {
+    let input = if segmented.split_whitespace().any(has_trigram) {
+        segmented
+    } else {
+        query
+    };
+    let mut terms = plain_terms(input);
+    let anchored = terms
+        .iter()
+        .any(|&piece| matches!(piece, Piece::Word(s) | Piece::Literal(s) if has_trigram(s)));
+    terms.retain(|piece| match piece {
+        Piece::Literal(_) => true,
+        Piece::Word(s) => {
+            !(anchored
+                && !has_trigram(s)
+                && s.chars().all(|c| classify_script(c) == Script::Hiragana))
+        }
+    });
+    terms.into_iter().map(|piece| match piece {
+        Piece::Literal(s) | Piece::Word(s) => s,
+    })
+}
+
+const MAX_WORDS: usize = 16;
+
+fn distinct_terms<'a>(text: &'a str, segmented: &'a str) -> Vec<&'a str> {
+    normalized_terms(text, segmented)
+        .unique_by(|word| word.to_ascii_lowercase())
+        .take(MAX_WORDS + 1)
+        .collect()
+}
+
+fn has_operator(query: &str) -> bool {
+    scan_pieces(query, |c| matches!(c, '(' | ')'))
+        .any(|(_, piece)| matches!(piece, Piece::Word(word) if FTS5_OPERATORS.contains(&word)))
+}
+
 pub enum Query<'a> {
     Files,
     Empty,
+    Turn(Vec<KeywordQuery>),
     Text {
         keyword: Vec<KeywordQuery>,
         semantic: Option<&'a str>,
@@ -183,15 +225,49 @@ pub enum Query<'a> {
 }
 
 impl<'a> Query<'a> {
+    pub(crate) fn turn(text: &str) -> Result<Query<'static>, RecallError> {
+        let segmented = segment_script_boundaries(text);
+        let mut words = distinct_terms(text, &segmented);
+        if text.contains('"')
+            || has_operator(text)
+            || segmented.split_whitespace().any(starts_near)
+            || !(2..=MAX_WORDS).contains(&words.len())
+        {
+            return Err(RecallError::Usage(
+                "--turn requires 2–16 distinct plain terms without quotes, Boolean operators or NEAR expressions"
+                    .into(),
+            ));
+        }
+        words.sort_unstable_by_key(|word| Reverse(word.chars().count()));
+        Ok(Query::Turn(
+            words.into_iter().map(KeywordQuery::literal).collect(),
+        ))
+    }
+
+    pub(super) fn partial(text: &str) -> Option<Vec<KeywordQuery>> {
+        let segmented = segment_script_boundaries(text);
+        let words = distinct_terms(text, &segmented);
+        if !(3..=MAX_WORDS).contains(&words.len())
+            || words.iter().filter(|word| has_trigram(word)).count() < 2
+        {
+            return None;
+        }
+        let required = words.len() - 1;
+        let alternatives = words
+            .into_iter()
+            .map(Node::Term)
+            .combinations(required)
+            .map(Node::and)
+            .collect();
+        Some(Node::Group(operator::Junction::Or, alternatives).compile())
+    }
+
     pub fn parse(input: Option<&'a str>) -> Result<Self, RecallError> {
         let Some(query) = input else {
             return Ok(Self::Files);
         };
-        let pieces = scan_pieces(query, |c| matches!(c, '(' | ')')).map(|(_, piece)| piece);
-        if pieces
-            .clone()
-            .any(|piece| matches!(piece, Piece::Word(word) if FTS5_OPERATORS.contains(&word)))
-        {
+        if has_operator(query) {
+            let pieces = scan_pieces(query, |c| matches!(c, '(' | ')')).map(|(_, piece)| piece);
             return Ok(match operator::parse(pieces)? {
                 Some(node) => Self::Text {
                     keyword: node.compile(),
@@ -201,34 +277,12 @@ impl<'a> Query<'a> {
             });
         }
         let segmented = segment_script_boundaries(query);
-        let input = if segmented.split_whitespace().any(has_trigram) {
-            &segmented
-        } else {
-            query
-        };
-        let mut terms = plain_terms(input);
-        let anchored = terms
-            .iter()
-            .any(|&piece| matches!(piece, Piece::Word(s) | Piece::Literal(s) if has_trigram(s)));
-        terms.retain(|piece| match piece {
-            Piece::Literal(_) => true,
-            Piece::Word(s) => {
-                !(anchored
-                    && !has_trigram(s)
-                    && s.chars().all(|c| classify_script(c) == Script::Hiragana))
-            }
-        });
-        if terms.is_empty() {
+        let nodes = normalized_terms(query, &segmented)
+            .map(Node::Term)
+            .collect_vec();
+        if nodes.is_empty() {
             return Ok(Self::Empty);
         }
-
-        let nodes = terms
-            .into_iter()
-            .map(|piece| {
-                let (Piece::Literal(s) | Piece::Word(s)) = piece;
-                Node::Term(s)
-            })
-            .collect();
         Ok(Self::Text {
             keyword: Node::and(nodes).compile(),
             semantic: (!query.contains('"')).then_some(query),

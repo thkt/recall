@@ -28,10 +28,16 @@ pub(super) fn rrf_merge_sessions<'a, S: AsRef<str>>(
     candidates: &mut HashMap<&'a str, Candidate>,
     text: &mut [(&'a str, f64)],
     vectors: &'a [(S, i64, f64)],
+    multi_word: bool,
 ) -> Vec<&'a str> {
     text.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-    for (&(id, _), weight) in weighted_hits(text, |hit| hit.1) {
-        candidates.entry(id).or_default().score += weight;
+    let best = text
+        .first()
+        .map(|hit| hit.1)
+        .filter(|&rank| multi_word && !vectors.is_empty() && rank < 0.0);
+    for (&(id, rank), weight) in weighted_hits(text, |hit| hit.1) {
+        let strength = best.map_or(1.0, |best| (rank / best).clamp(0.0, 1.0).sqrt());
+        candidates.entry(id).or_default().score += weight * strength;
     }
     let mut vector_only = Vec::new();
     for ((id, chunk, _), weight) in weighted_hits(vectors, |hit| hit.2) {

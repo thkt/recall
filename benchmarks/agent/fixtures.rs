@@ -10,7 +10,7 @@ pub struct Task {
     pub fact: &'static str,
 }
 
-pub const TASKS: [Task; 8] = [
+pub const TASKS: [Task; 10] = [
     Task {
         id: "1",
         question: "キリカの冊子で採用した色は？",
@@ -67,6 +67,20 @@ pub const TASKS: [Task; 8] = [
         session: "s52",
         fact: "受付締切は16時で確定した。",
     },
+    Task {
+        id: "9",
+        question: "若葉の現在の予算は？",
+        answer: "27万円",
+        session: "s72",
+        fact: "予算は27万円に改定した。",
+    },
+    Task {
+        id: "10",
+        question: "返金までの日数は？",
+        answer: "5営業日",
+        session: "s73",
+        fact: "払い戻しには5営業日かかります。",
+    },
 ];
 
 pub fn seed(root: &Path) -> Result<usize> {
@@ -74,7 +88,18 @@ pub fn seed(root: &Path) -> Result<usize> {
     let codex = root.join("codex");
     fs::create_dir(&codex)?;
     fs::create_dir(&logs)?;
-    let [kirika, noel, lila, casio, mizuki, orca, asagi, fuyuki] = &TASKS;
+    let [
+        kirika,
+        noel,
+        lila,
+        casio,
+        mizuki,
+        orca,
+        asagi,
+        fuyuki,
+        renamed,
+        refund,
+    ] = &TASKS;
     let mut count = 0;
     let mut write = |sid: &str, question: &str, reply: &str| -> Result<()> {
         let user = json!({"type":"user","message":{"content":question}});
@@ -138,6 +163,7 @@ pub fn seed(root: &Path) -> Result<usize> {
             "参考資料。".repeat(120)
         ),
     )?;
+    write(refund.session, "払い戻しの所要期間は？", refund.fact)?;
     for (sid, day, question, reply) in [
         (
             asagi.session,
@@ -152,6 +178,18 @@ pub fn seed(root: &Path) -> Result<usize> {
             "受付締切は18時で確定した。",
         ),
         (fuyuki.session, 3, "フユキの受付締切は？", fuyuki.fact),
+        (
+            "s71",
+            4,
+            "若葉の予算は？",
+            "予算は40万円。案件K-47を木立に改名した。",
+        ),
+        (
+            renamed.session,
+            5,
+            "木立（K-47）の予算見直し。",
+            renamed.fact,
+        ),
     ] {
         let timestamp = format!("2026-01-{day:02}T09:00:00Z");
         let meta = json!({"type":"session_meta","timestamp":timestamp,"payload":{"id":sid}});

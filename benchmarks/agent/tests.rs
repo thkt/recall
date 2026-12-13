@@ -52,7 +52,7 @@ fn interleaved_calls_include_failures_and_round_time_per_task() {
             "correct":1,"supported":1,"search":1,"show":2,"errors":1,"chars":chars+2,"bytes":bytes+2,"ms":0.02,
             "tasks": {
                 "1":{"correct":true,"supported":true,"search":0,"show":2,"errors":1,"chars":chars,"bytes":bytes,"ms":0.01},
-                "2":empty,"3":empty,"4":empty,"5":empty,"6":empty,"7":empty,
+                "2":empty,"3":empty,"4":empty,"5":empty,"6":empty,"7":empty,"9":empty,"10":empty,
                 "8":{"correct":false,"supported":false,"search":1,"show":0,"errors":0,"chars":2,"bytes":2,"ms":0.01}
             }
         })
@@ -152,7 +152,8 @@ fn restricts_commands_to_the_synthetic_index() {
     for command in ["search", "show"] {
         let args = vec![command.to_owned(), "abc".to_owned()];
         assert!(allowed("6", &args));
-        assert!(!allowed("9", &args));
+        assert!(allowed("10", &args));
+        assert!(!allowed("11", &args));
         for option in ["--db-path", "--model-manifest=other"] {
             let mut changed = args.clone();
             changed.push(option.into());
@@ -180,7 +181,7 @@ test "$RECALL_CLAUDE_DIR" = "$HOME/input"
 test "$RECALL_CODEX_DIR" = "$HOME/codex"
 test "$RECALL_MODEL_DIR" = "$HOME/empty"
 case "$2" in
-index) echo '{"data":{"observations":{"counts":{"sessions_stored":18}}}}' ;;
+index) echo '{"data":{"observations":{"counts":{"sessions_stored":21}}}}' ;;
 search) echo '{"data":{"results":[]}}' ;;
 show) echo 'missing' >&2; exit 64 ;;
 esac
@@ -191,7 +192,7 @@ esac
     init(&root, binary.to_str().unwrap()).unwrap();
     fs::remove_file(&binary).unwrap();
     let logs = root.join("input");
-    assert_eq!(fs::read_dir(&logs).unwrap().count(), 15);
+    assert_eq!(fs::read_dir(&logs).unwrap().count(), 16);
     for task in &TASKS[..6] {
         let input = fs::read_to_string(logs.join(format!("{}.jsonl", task.session))).unwrap();
         let turns: Vec<Value> = input
@@ -208,6 +209,9 @@ esac
                 .contains(task.fact)
         );
     }
+    let paraphrase = fs::read_to_string(logs.join("s73.jsonl")).unwrap();
+    assert!(!paraphrase.contains("返金") && !paraphrase.contains("日数"));
+    assert!(paraphrase.contains(TASKS[9].fact));
     let read = |id| fs::read_to_string(root.join(format!("codex/rollout-{id}.jsonl"))).unwrap();
     let revised = read("s63");
     assert!(revised.lines().nth(2).unwrap().contains("火曜日で決定"));
@@ -223,6 +227,12 @@ esac
             .to_owned()
     };
     assert!(date(&earlier) < date(&later));
+    let old = read("s71");
+    let new = read("s72");
+    assert!(date(&old) < date(&new));
+    assert!(old.contains("若葉") && old.contains("木立に改名した"));
+    assert!(old.contains("K-47") && new.contains("K-47"));
+    assert!(!new.contains("若葉") && new.contains("木立") && new.contains(TASKS[8].fact));
     let run = |args: &[&str]| {
         invoke(
             &root,
@@ -261,6 +271,9 @@ fn prompt_gives_the_evaluator_only_the_questions_and_retrieval_instructions() {
     assert!(text.contains("会話全体"));
     assert!(text.contains("訂正"));
     assert!(text.contains("撤回"));
+    assert!(text.contains("新名称"));
+    assert!(text.contains("同義語"));
+    assert!(text.contains("--limit 20"));
     assert!(!text.contains("trace.jsonl"));
     for t in &TASKS {
         let line = format!("{}. {}", t.id, t.question);

@@ -467,3 +467,98 @@ fn reply_batches_reserve_a_parameter_for_the_question() {
     let mixed = format!("仮 OR {query}");
     check_queries(&conn, &opts, &[(&query, &["s"]), (&mixed, &["s"])]);
 }
+
+#[test]
+fn partial_candidates_require_all_but_one_distinct_word_and_respect_scope() {
+    let (_dir, conn) = db_with_messages(&[
+        ("left", "alpha beta"),
+        ("middle", "alpha gamma"),
+        ("right", "beta gamma"),
+        ("weak", "alpha"),
+        ("japanese", "alpha 設定"),
+        ("bot", "alpha beta gamma"),
+    ]);
+    mark_automated(&conn, &["bot"]);
+    insert_session(&conn, "outside", "claude", "/other", NOW_MS);
+    conn.seed_message("outside", "user", "alpha beta gamma");
+    let mut opts = at_now();
+    check_queries(&conn, &opts, &[("alpha beta delta", &[])]);
+    opts.partial = true;
+    check_queries(&conn, &opts, &[("alpha beta gamma", &["outside"])]);
+    opts.project = Some("/proj".into());
+    check_queries(
+        &conn,
+        &opts,
+        &[
+            ("alpha beta gamma", &["left", "middle", "right"]),
+            ("alpha 設定 delta", &["japanese"]),
+            ("alpha beta gamma delta", &[]),
+            ("alpha ALPHA delta", &[]),
+            ("alpha 設定 例", &[]),
+            ("alpha beta gamma AND missing", &[]),
+            ("alpha delta", &[]),
+            ("\"alpha\" beta gamma", &[]),
+            ("alpha AND beta AND gamma", &[]),
+        ],
+    );
+    let results = search(&conn, "alpha beta delta", &opts).unwrap();
+    assert_eq!(ids(&results), ["left"]);
+    assert!(results[0].excerpt.contains("beta"));
+    conn.seed_message("left", "assistant", "alpha beta");
+    opts.question = Some("alpha".into());
+    check_queries(&conn, &opts, &[("alpha beta delta", &[])]);
+}
+
+#[test]
+fn partial_matching_uses_the_same_terms_as_full_matching() {
+    let (_dir, conn) = db_with_messages(&[
+        ("mixed", "alpha 設定 beta"),
+        ("prefix", "foo bar"),
+        ("particle", "認証設定を確認した"),
+    ]);
+    let opts = SearchOptions {
+        partial: true,
+        ..at_now()
+    };
+    check_queries(
+        &conn,
+        &opts,
+        &[
+            ("alpha設定 beta gamma", &["mixed"]),
+            ("-foo barx bar", &["prefix"]),
+            ("認証設定 を 変更する", &[]),
+        ],
+    );
+}
+
+#[test]
+fn turn_search_resets_on_unmatched_questions_and_preserves_reply_scores() {
+    let (_dir, conn) = setup_test_db();
+    for id in ["active", "reset", "other"] {
+        conn.seed_session(id);
+    }
+    conn.seed_message("active", "user", "Orion 本番");
+    conn.seed_message("reset", "user", "Orion 本番");
+    conn.seed_message("active", "assistant", "approved");
+    conn.seed_message("other", "assistant", "approved");
+    conn.seed_message("reset", "user", "unrelated");
+    conn.seed_message("reset", "assistant", "approved");
+    let best = conn.seed_message("active", "assistant", "approved approved approved");
+    for i in 0..10 {
+        conn.seed_message("other", "user", &format!("filler {i}"));
+    }
+    for query in [
+        "Orion 本番 approved",
+        "approved 本番 Orion",
+        "ap 本番 Orion approved",
+        "approved 本番 ap Orion",
+    ] {
+        let Query::Turn(terms) = Query::turn(query).unwrap() else {
+            unreachable!()
+        };
+        let mut hits = TextHits::default();
+        hits.collect_turns(&conn, &terms).unwrap();
+        assert_eq!(hits.sessions.len(), 1);
+        assert_eq!(hits.sessions["active"].row, best);
+    }
+}
