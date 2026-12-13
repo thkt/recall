@@ -1,0 +1,12 @@
+{
+  "model_id": "static-embedding-japanese",
+  "revision": "95b3d9c80a7ccf604e2b5daee7b1b3eed6b1a9d3",
+  "model_url": "https://huggingface.co/hotchpotch/static-embedding-japanese/resolve/95b3d9c80a7ccf604e2b5daee7b1b3eed6b1a9d3/0_StaticEmbedding/model.safetensors",
+  "model_sha256": "f0c60b3d2952fb89e67a063ac4aa558ff4b02facaac5fd674d637b9e2c52ccca",
+  "tokenizer_revision": "95b3d9c80a7ccf604e2b5daee7b1b3eed6b1a9d3",
+  "tokenizer_url": "https://huggingface.co/hotchpotch/static-embedding-japanese/resolve/95b3d9c80a7ccf604e2b5daee7b1b3eed6b1a9d3/0_StaticEmbedding/tokenizer.json",
+  "tokenizer_sha256": "833add01c9eb44e78ffb2d9195caace320de0fcf64d1f4d95bc541b6e30a9fc9",
+  "dimensions": 512,
+  "pooling": "sum-l2-including-unk",
+  "implementation": "recall-static-safetensors-f32-v1"
+}

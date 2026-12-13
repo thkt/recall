@@ -227,3 +227,14 @@ impl FakeHost {
 pub(crate) fn no_recover() -> Result<(), RecallError> {
     panic!("model recovery must not run")
 }
+
+#[test]
+fn japanese_manifest_selects_a_separate_index() {
+    let model: ModelSpec =
+        serde_json::from_str(include_str!("../../models/static-embedding-japanese.json")).unwrap();
+    model.validate().unwrap();
+    assert_ne!(model.identity(), ModelSpec::default().identity());
+    let (_dir, mut conn) = setup_test_db();
+    bind_index(&mut conn, &ModelSpec::default()).unwrap();
+    assert!(bind_index(&mut conn, &model).is_err());
+}

@@ -2,7 +2,7 @@ use crate::db::{read_scalar, table_def};
 use crate::error::RecallError;
 use crate::{
     embedding::{EMBEDDING_DIMS, Embed},
-    static_embedding::StaticEmbedding,
+    static_embedding::{Encoder, StaticEmbedding},
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension};
@@ -29,7 +29,6 @@ pub(crate) use artifact_record::{ArtifactCheck, ResolvedArtifacts};
 
 const ARTIFACT_NAMES: [&str; 2] = ["model.safetensors", "tokenizer.json"];
 const POOLING: &str = "sum-l2-including-unk";
-const IMPLEMENTATION: &str = "recall-static-safetensors-f16-v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,7 +42,7 @@ pub struct ModelSpec {
     pub tokenizer_sha256: String,
     pub dimensions: usize,
     pub pooling: String,
-    pub implementation: String,
+    pub implementation: Encoder,
 }
 impl Default for ModelSpec {
     fn default() -> Self {
@@ -57,7 +56,7 @@ impl Default for ModelSpec {
             tokenizer_sha256: "308823060352e35bf9fff6b42ef343f31cc68fa800e284568cc44e9cc0f70a73".into(),
             dimensions: EMBEDDING_DIMS,
             pooling: POOLING.into(),
-            implementation: IMPLEMENTATION.into(),
+            implementation: Encoder::F16,
         }
     }
 }
@@ -83,10 +82,7 @@ impl ModelSpec {
             self.dimensions == EMBEDDING_DIMS,
             "unsupported model dimensions"
         );
-        ensure!(
-            self.pooling == POOLING && self.implementation == IMPLEMENTATION,
-            "unsupported encoder implementation or pooling"
-        );
+        ensure!(self.pooling == POOLING, "unsupported pooling");
         for url in [&self.model_url, &self.tokenizer_url] {
             ensure!(
                 url.starts_with("https://"),
@@ -179,6 +175,7 @@ fn load_verified(root: &Path) -> Result<Arc<dyn Embed>> {
     Ok(Arc::new(StaticEmbedding::load(
         &root.join(ARTIFACT_NAMES[0]),
         &root.join(ARTIFACT_NAMES[1]),
+        selected().implementation,
     )?))
 }
 
