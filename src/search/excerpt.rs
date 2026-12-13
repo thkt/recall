@@ -99,12 +99,12 @@ pub(super) fn fetch_chunks(
                         .and_then(|(body, _)| text.find(body).map(|at| (body, at)))
                         .unwrap_or((&text, 0));
                     let folded = body.to_ascii_lowercase();
-                    if let Some((at, len)) = terms
+                    if let Some((at, term)) = terms
                         .iter()
-                        .filter_map(|t| folded.find(t).map(|at| (at, t.len())))
-                        .max_by_key(|&(_, len)| len)
+                        .filter_map(|term| folded.find(term).map(|at| (at, term)))
+                        .max_by_key(|&(at, term)| (folded.rfind(term) == Some(at), term.len()))
                     {
-                        return Some((preview(text, Some((offset + at, len))), chunk));
+                        return Some((preview(text, Some((offset + at, term.len()))), chunk));
                     }
                 }
                 let expr = query.snippet_query();
