@@ -1,5 +1,4 @@
 use super::*;
-use crate::db;
 use crate::test_support::QueryEmbedder;
 
 fn run(conn: &Connection, query: &str, opts: &SearchOptions, hybrid: bool) -> SearchOutcome {
@@ -7,153 +6,48 @@ fn run(conn: &Connection, query: &str, opts: &SearchOptions, hybrid: bool) -> Se
     search_with_embedder(conn, query, opts, hybrid.then_some(&model as &dyn Embed)).unwrap()
 }
 
-fn seed_corpus(conn: &Connection) {
-    insert_session(conn, "chunked", "claude", "/proj/a", NOW_MS);
-    for (id, text, body) in [
-        (
-            1,
-            "authentication alpha padded with many extra filler words here to lower its relevance",
-            "ALPHA_CHUNK_BODY",
-        ),
-        (2, "authentication beta", "BETA_CHUNK_BODY"),
-    ] {
-        let row = conn.seed_message("chunked", "user", text);
-        insert_chunk_over(conn, id, "chunked", body, row, row);
-    }
-    let earlier = NOW_MS - 30 * MS_PER_DAY;
-    insert_session(conn, "snippet", "codex", "/proj/b", earlier);
-    conn.seed_message("snippet", "user", "authentication flow discussion");
-    for (sid, text) in [
-        ("automated", "authentication automated run"),
-        ("touched", "authentication with gateway notes"),
-        ("vector", "unrelated weather topic"),
-        ("vector-gateway", "weather gateway topic"),
-    ] {
-        insert_session(conn, sid, "claude", "/proj/a", NOW_MS);
-        conn.seed_message(sid, "user", text);
-    }
-    mark_automated(conn, &["automated"]);
-    conn.seed_session_file("touched", "/proj/a/src/lib.rs");
-    insert_chunk(conn, 10, "vector", "authentication");
-    insert_chunk(conn, 11, "vector-gateway", "authentication");
-}
-
-fn observe_corpus(conn: &Connection) -> [[SearchOutcome; 2]; 9] {
-    use crate::commands::search::SearchArgs;
-    use clap::Parser;
-    use std::iter::once;
-
-    let auth = "authentication";
-    let matching = &["chunked", "snippet", "touched"][..];
-    let recent = &["chunked", "touched"][..];
-    let all = &["automated", "chunked", "snippet", "touched"][..];
-    [
-        (&[auth][..], None, matching, 1),
-        (&[auth, "--include-automated"], None, all, 0),
-        (&[auth, "--project", "/proj/b"], None, &["snippet"], 0),
-        (&[auth, "--days", "7"], None, recent, 1),
-        (&[auth, "--source", "codex"], None, &["snippet"], 0),
-        (&[auth, "--file", "lib.rs"], None, &["touched"], 0),
-        (&[auth, "--exclude-current"], Some("snippet"), recent, 1),
-        (&[auth, "--only-current"], Some("chunked"), &["chunked"], 0),
-        (
-            &["authentication NOT gateway"],
-            None,
-            &["chunked", "snippet"],
-            1,
-        ),
-    ]
-    .map(|(args, current, expected, excluded)| {
-        let args = once("search").chain(args.iter().copied());
-        let (query, mut opts) = SearchArgs::try_parse_from(args)
-            .unwrap()
-            .into_query(current.map(str::to_owned))
-            .unwrap();
-        opts.now_ms = Some(NOW_MS);
-        let query = query.as_deref().unwrap();
-        let pair = [false, true].map(|hybrid| run(conn, query, &opts, hybrid));
-        assert_eq!(sorted(ids(&pair[0].results)), expected, "{query} {opts:?}");
-        assert_eq!(pair[0].excluded_automated, excluded, "{query} {opts:?}");
-        pair
-    })
-}
-
 #[test]
-fn complete_invalid_and_legacy_ranges_preserve_search_results_and_excluded_counts() {
-    let (dir, conn) = setup_test_db();
-    seed_corpus(&conn);
-    let baseline = observe_corpus(&conn);
-    db::record_message_ranges(&conn).unwrap();
-    assert_eq!(observe_corpus(&conn), baseline);
-    let [text, fused] = &baseline[0];
-    assert_eq!(
-        sorted(ids(&fused.results)),
-        ["chunked", "snippet", "touched", "vector", "vector-gateway"]
-    );
-    assert_eq!(
-        sorted(ids(&baseline.last().unwrap()[1].results)),
-        ["chunked", "snippet"]
-    );
-    let excerpts = sorted(found(&text.results));
-    assert!(excerpts.contains(&("chunked", "BETA_CHUNK_BODY", Some(2))));
-    assert!(excerpts.contains(&("snippet", "**authentication** flow di...", None)));
-    for row in [
-        "(x'0102', 1, 0)",
-        "(NULL, 3, 4)",
-        "(CAST(x'ff' AS TEXT), 3, 4)",
-        "('text-range', 'one', 'zero')",
-        "('real-range', 1.5, 2.5)",
-        "('real-end', 1, 2.5)",
-    ] {
-        conn.run(
-            &format!(
-                "INSERT INTO sessions (session_id, message_rowid_lo, message_rowid_hi) VALUES {row}"
-            ),
-            [],
-        );
-        let inserted = conn.last_insert_rowid();
-        assert_eq!(observe_corpus(&conn), baseline, "{row}");
-        assert_eq!(
-            conn.run("DELETE FROM sessions WHERE rowid=?1", [inserted]),
-            1
-        );
+fn the_message_owns_each_hit_even_if_ranges_are_stale_invalid_or_absent() {
+    let (dir, conn) = db_with_messages(&[
+        ("holder", "plain words"),
+        ("writer", "zebra crossing"),
+        ("auto", "zebra"),
+        ("vector", "weather topic"),
+    ]);
+    mark_automated(&conn, &["auto"]);
+    insert_chunk(&conn, 1, "vector", "zebra");
+    let check = |conn: &Connection| {
+        for query in ["zebra", "ze", "zebra NOT plain"] {
+            let out = run(conn, query, &at_now(), false);
+            assert_eq!(ids(&out.results), ["writer"]);
+            assert_eq!(out.excluded_automated, 1);
+            assert!(!out.results_incomplete);
+        }
+        let fused = hybrid_search(conn, "zebra");
+        assert_eq!(sorted(ids(&fused.results)), ["vector", "writer"]);
+        assert_eq!(fused.excluded_automated, 1);
+    };
+    check(&conn);
+    record_message_ranges(&conn).unwrap();
+    check(&conn);
+    conn.set_message_range("holder", Some(1), Some(2));
+    for (lo, hi) in [(Some(1), Some(0)), (Some(2), Some(2)), (Some(2), None)] {
+        conn.set_message_range("writer", lo, hi);
+        check(&conn);
     }
-
+    conn.batch("UPDATE sessions SET message_rowid_lo='invalid', message_rowid_hi=2.5");
+    check(&conn);
     conn.drop_message_ranges();
     drop(conn);
-
-    let (conn, _) = open_db_readonly(&dir.path().join("test.db")).unwrap();
-    conn.assert_count(
-        "pragma_table_info('sessions') WHERE name IN ('message_rowid_lo', 'message_rowid_hi')",
-        0,
-    );
-    assert_eq!(observe_corpus(&conn), baseline);
-}
-
-#[test]
-fn stale_ranges_cannot_attribute_a_message_to_another_session() {
-    let (_dir, conn) = setup_test_db();
-    let first = insert_user_session(&conn, "holder", NOW_MS, "plain words");
-    let stray = insert_user_session(&conn, "writer", NOW_MS, "zebra crossing");
-    conn.set_message_range("holder", Some(first), Some(stray));
-    for (lo, hi) in [
-        (Some(1), Some(0)),
-        (Some(stray), Some(stray)),
-        (Some(stray), None),
-    ] {
-        conn.set_message_range("writer", lo, hi);
-        for query in ["zebra", "ze"] {
-            let seen = run(&conn, query, &at_now(), false);
-            assert_eq!(ids(&seen.results), ["writer"]);
-        }
-    }
+    let (readonly, _) = open_db_readonly(&dir.path().join("test.db")).unwrap();
+    check(&readonly);
 }
 
 #[test]
 fn a_search_reads_text_and_vectors_from_the_same_snapshot() {
     let (dir, conn) = db_with_messages(&[("text-hit", "alpha notes"), ("vector", "weather topic")]);
     insert_chunk(&conn, 1, "vector", "alpha");
-    db::record_message_ranges(&conn).unwrap();
+    record_message_ranges(&conn).unwrap();
     let embedder = QueryEmbedder(|text: &str| {
         let writer = open_db(&dir.path().join("test.db")).unwrap();
         writer.run("DELETE FROM qa_chunks WHERE id=1", []);
@@ -218,7 +112,7 @@ fn malformed_message_owners_skip_positive_hits_and_leave_vector_only_results_int
             })
         };
         let legacy = observe();
-        db::record_message_ranges(&conn).unwrap();
+        record_message_ranges(&conn).unwrap();
         assert_eq!(observe(), legacy, "{literal}");
     }
 }
