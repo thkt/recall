@@ -378,7 +378,7 @@ fn a_metadata_only_codex_rollout_migrates_its_old_id_and_clears_stale_vectors() 
     assert_eq!(embed_test_chunks(&mut conn), 1);
 
     let variant = format!("{}_{}", rollout_id(1), rollout_id(2));
-    let path = day.join(format!("rollout-2026-04-27T00-00-00-{variant}.jsonl"));
+    let path = day.join(format!("rollout-{variant}.jsonl"));
     fs::rename(original, &path).unwrap();
     conn.execute(
         "UPDATE sessions SET file_path = ?",

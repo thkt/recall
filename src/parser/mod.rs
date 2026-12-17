@@ -120,8 +120,13 @@ pub(crate) fn codex_rollout_variant(path: &Path, session_id: &str) -> Option<Str
     let stem = name
         .strip_suffix(COMPRESSED_LOG_SUFFIX)
         .or_else(|| name.strip_suffix(".jsonl"))?;
-    let (prefix, extra) = stem.strip_prefix("rollout-")?.rsplit_once('_')?;
-    if !is_uuid(extra) || !is_uuid(session_id) || !prefix.strip_suffix(session_id)?.ends_with('-') {
+    let (base, extra) = stem.rsplit_once('_')?;
+    let prefix = base.strip_suffix(session_id)?;
+    if !prefix.starts_with("rollout-")
+        || !prefix.ends_with('-')
+        || !is_uuid(extra)
+        || !is_uuid(session_id)
+    {
         return None;
     }
     Some(format!("{session_id}_{extra}"))
