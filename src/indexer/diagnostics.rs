@@ -3,7 +3,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use rusqlite::types::ToSqlOutput;
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Transaction};
 
 use super::scan::{LogPresence, ScanCoverage};
@@ -19,7 +19,7 @@ pub struct FileParseDiagnostics {
     pub read_error: bool,
 }
 
-fn path_key(path: &Path) -> ToSqlOutput<'_> {
+fn path_key(path: &Path) -> ValueRef<'_> {
     match path.to_str() {
         Some(path) => path.into(),
         None => path.as_os_str().as_bytes().into(),
