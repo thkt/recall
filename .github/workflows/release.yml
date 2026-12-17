@@ -13,7 +13,7 @@ jobs:
   linux:
     permissions:
       contents: read
-    uses: ./.github/workflows/linux.yml
+    uses: $/.github/workflows/linux.yml
 
   build:
     permissions:
