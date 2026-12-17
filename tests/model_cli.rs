@@ -230,8 +230,9 @@ fn packaged_cli_contract() {
                 .env("RECALL_MODEL_DIR", model_dir),
         )
     };
+    c.pairs("decoy", &[("extra", "extra")]);
     c.pairs("greeting", &[("hello", "hello")]);
-    assert_eq!(run(&["index"], root)["data"]["embedded"], 1);
+    assert_eq!(run(&["index"], root)["data"]["embedded"], 2);
     assert_eq!(
         run(&["search", r#""hello""#], root)["data"]["results"][0]["session_id"],
         "greeting"
