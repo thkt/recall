@@ -92,7 +92,9 @@ impl ModelSpec {
         Ok(())
     }
     pub fn identity(&self) -> String {
-        sha256_hex(serde_json::to_vec(self).expect("model spec is serializable"))
+        sha256_hex(
+            serde_json::to_vec(&("tokenizers-1.0.0", self)).expect("model spec is serializable"),
+        )
     }
 }
 
@@ -269,7 +271,7 @@ pub(crate) fn verify_download(
 #[derive(Debug, thiserror::Error)]
 pub enum IndexIdentityError {
     #[error(
-        "index embedding identity mismatch; use a separate --db-path for this model or select the matching --model-manifest"
+        "index embedding identity mismatch; use a separate --db-path or open this index with the recall version and model that built it"
     )]
     Mismatch,
     #[error(transparent)]
@@ -301,7 +303,7 @@ fn check_index(conn: &Connection, fingerprint: &str) -> Result<(), IndexIdentity
 pub fn bind_index(conn: &mut Connection, spec: &ModelSpec) -> Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let manifest = serde_json::to_string(spec)?;
-    let fingerprint = sha256_hex(&manifest);
+    let fingerprint = spec.identity();
     check_index(&tx, &fingerprint).map_err(|e| match e {
         IndexIdentityError::Unreadable(sqlite) => anyhow::Error::from(sqlite),
         refusal => refusal.into(),

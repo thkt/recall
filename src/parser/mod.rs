@@ -115,6 +115,23 @@ pub(crate) fn is_compressed_log(path: &Path) -> bool {
     })
 }
 
+pub(crate) fn codex_rollout_variant(path: &Path, session_id: &str) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name
+        .strip_suffix(COMPRESSED_LOG_SUFFIX)
+        .or_else(|| name.strip_suffix(".jsonl"))?;
+    let (base, extra) = stem.rsplit_once('_')?;
+    let prefix = base.strip_suffix(session_id)?;
+    if !prefix.starts_with("rollout-")
+        || !prefix.ends_with('-')
+        || !is_uuid(extra)
+        || !is_uuid(session_id)
+    {
+        return None;
+    }
+    Some(format!("{session_id}_{extra}"))
+}
+
 pub(crate) fn parse_log(
     path: &Path,
     source: Source,
@@ -170,6 +187,11 @@ pub(crate) fn parse_log(
         }
     }?;
     let meta = &mut session.metadata;
+    if source == Source::Codex
+        && let Some(variant) = codex_rollout_variant(path, &meta.session_id)
+    {
+        meta.session_id = variant;
+    }
     if indexing && meta.slug.is_empty() {
         let width = match source {
             Source::Claude => 12,

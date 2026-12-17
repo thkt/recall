@@ -78,13 +78,19 @@ For filters, run `recall search --help`. In scripts, use `--json` and check `deg
 | Codex | `~/.codex/sessions` | `RECALL_CODEX_DIR` |
 | Codex archive | `~/.codex/archived_sessions` | `RECALL_CODEX_ARCHIVED_DIR` |
 
+When a Codex rollout filename ends in `-<session UUID>_<extra UUID>.jsonl` or its compressed equivalent, recall uses `<session UUID>_<extra UUID>` for that conversation if the first UUID matches the log metadata. The original conversation keeps its ID. Run `recall index` to recover both from existing logs and use the full ID from search results with `recall show`.
+
 Use absolute paths. If you override the Codex sessions directory, set the archive directory explicitly to include archived logs. If one Codex root is missing, recall preserves its indexed sessions and reconciles the other root after a complete scan.
 
 Use `recall status --verbose` to see the active database and embedding progress, `recall doctor` to diagnose problems, and `recall rebuild` to reprocess all available logs.
 
 If `recall doctor` reports a `message_coverage` failure, some messages have no matching session or fall outside a valid stored range. Keep the original database. Running `rebuild` on it can leave old messages in search results. Run `recall index --db-path ./fresh.db` with an unused path, then check `recall doctor --db-path ./fresh.db` and compare the conversations. To use the new index, pass the same `--db-path` to subsequent commands or set `RECALL_DB` to its absolute path. Only available logs can be reindexed. `doctor --fix` does not repair message coverage.
 
-**Upgrading an old index?** By default, recall embeds with bekko-static-embedding-v1 on the CPU, and each model keeps its index in its own directory. Until the first `recall index`, the default search reports “No sessions indexed”. Run `recall model download`, unset `RECALL_DB` if it points at the old index, and run `recall index`; it rebuilds the index from your logs. For about 31,000 conversations, parsing and text indexing alone took about 5 minutes; embedding adds roughly 1–2 minutes on 8 CPU threads, though the whole run has not been measured. The old index stays where it was and is never written: to go back, reinstall the previous release and run it as before. Do not share one `RECALL_MODEL_DIR` between the old and new binaries, because both keep a different `tokenizer.json` under the same name.
+**Upgrading to tokenizers 1.0**
+
+Some Unicode characters now produce different embeddings. recall keeps the previous index and uses a new default directory for each model. If `RECALL_DB` points to the old index, unset it. Omit `--db-path` or choose an unused path. Run `recall index` to build the new index from available logs. Until then, the new index has no sessions. You can reuse the cached model files for both supported models.
+
+To search the previous index by keyword, pass its path to `recall search --db-path`. For semantic search on that index, use the previous binary with the original model. Keep the old index if any logs are missing. For custom models, run `recall model download` with your `--model-manifest` first. Some older tokenizer configurations no longer load. Use separate `RECALL_MODEL_DIR` directories for models with different files.
 
 ## Development
 

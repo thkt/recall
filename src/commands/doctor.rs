@@ -22,7 +22,7 @@ pub(crate) const FIX_ORPHAN_EMBEDDINGS: &str = "recall doctor --fix";
 pub(crate) const FIX_ORPHAN_CHUNKS: &str = "recall rebuild";
 const CORRUPT_DB_REMEDY: &str = "remove the database file and run `recall index`";
 const MODEL_INDEX_REMEDY: &str =
-    "select the matching --model-manifest and index, or build this model in a separate --db-path";
+    "run `recall index` with an unused --db-path, or use the original recall version and model";
 // why-not: this remedy keeps the file; the index may hold the only copy of a session whose log is gone
 const UNREADABLE_IDENTITY_REMEDY: &str = "build this model in a separate --db-path";
 
