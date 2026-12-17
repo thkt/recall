@@ -6,32 +6,9 @@ use std::{env, fs};
 const WIDTH: usize = EMBEDDING_DIMS + 8;
 const ONE: u16 = 0x3c00;
 const TWO: u16 = 0x4000;
-const ZERO_WIDTH_JOINER: &str = "\u{200d}";
-
-fn tokenizer_json(padding: bool) -> serde_json::Value {
-    json!({
-        "version": "1.0",
-        "truncation": null,
-        "padding": padding.then(|| json!({
-            "strategy": {"Fixed": 8},
-            "direction": "Right",
-            "pad_to_multiple_of": null,
-            "pad_id": 3,
-            "pad_type_id": 0,
-            "pad_token": "extra"
-        })),
-        "added_tokens": [],
-        "normalizer": {"type": "Replace", "pattern": {"String": ZERO_WIDTH_JOINER}, "content": ""},
-        "pre_tokenizer": {"type": "Whitespace"},
-        "post_processor": null,
-        "decoder": null,
-        "model": {
-            "type": "WordLevel",
-            "vocab": {"[UNK]": 0, "hello": 1, "world": 2, "extra": 3},
-            "unk_token": "[UNK]"
-        }
-    })
-}
+#[path = "../../tests/support/static_model.rs"]
+mod static_model;
+use static_model::{ZERO_WIDTH_JOINER, safetensors, tokenizer_json};
 
 fn weights(rows: &[[(usize, u16); 2]]) -> Vec<u8> {
     let mut data = Vec::new();
@@ -44,14 +21,6 @@ fn weights(rows: &[[(usize, u16); 2]]) -> Vec<u8> {
         data.extend(row.iter().flat_map(|half| half.to_le_bytes()));
     }
     data
-}
-
-fn safetensors(tensor: &serde_json::Value, data: &[u8]) -> Vec<u8> {
-    let header = json!({"__metadata__": {"format": "pt"}, "embedding.weight": tensor}).to_string();
-    let mut bytes = u64::try_from(header.len()).unwrap().to_le_bytes().to_vec();
-    bytes.extend(header.as_bytes());
-    bytes.extend(data);
-    bytes
 }
 
 fn fixture_rows() -> Vec<u8> {

@@ -10,6 +10,8 @@ use tempfile::TempDir;
 
 #[path = "support/permissions.rs"]
 mod permissions;
+#[path = "support/static_model.rs"]
+mod static_model;
 use permissions::temporary_mode;
 #[path = "model_cli/errors.rs"]
 mod errors;
@@ -44,7 +46,9 @@ impl Cli {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_recall"));
+        let binary = env::var_os("RECALL_TEST_BINARY")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_recall").into());
+        let mut cmd = Command::new(binary);
         cmd.env_clear()
             .current_dir(self.root.path())
             .env("HOME", self.root.path())
@@ -191,6 +195,59 @@ fn ids(hits: &[Value]) -> Vec<&str> {
     let mut ids: Vec<_> = hits.iter().map(|r| string(&r["session_id"])).collect();
     ids.sort_unstable();
     ids
+}
+
+#[test]
+fn packaged_cli_contract() {
+    use itertools::Itertools;
+    use sha2::{Digest, Sha256};
+
+    let c = Cli::new();
+    let root = c.root.path();
+    let mut spec = c.run(&["model", "manifest"]);
+    let width = usize::try_from(spec["dimensions"].as_u64().unwrap()).unwrap();
+    let mut data = vec![0_u8; 4 * width * 2];
+    for (row, column) in [0, 1, 1, 2].into_iter().enumerate() {
+        let offset = (row * width + column) * 2;
+        data[offset..offset + 2].copy_from_slice(&0x3c00_u16.to_le_bytes());
+    }
+    let tensor = json!({"dtype": "F16", "shape": [4, width], "data_offsets": [0, data.len()]});
+    let model = static_model::safetensors(&tensor, &data);
+    let tokenizer = static_model::tokenizer_json(false).to_string();
+    fs::write(root.join("model.safetensors"), &model).unwrap();
+    fs::write(root.join("tokenizer.json"), &tokenizer).unwrap();
+    spec["model_sha256"] = json!(format!("{:02x}", Sha256::digest(model).iter().format("")));
+    spec["tokenizer_sha256"] = json!(format!(
+        "{:02x}",
+        Sha256::digest(tokenizer).iter().format("")
+    ));
+    let manifest = root.join("manifest.json");
+    fs::write(&manifest, spec.to_string()).unwrap();
+    let run = |args: &[&str], model_dir: &Path| {
+        envelope(
+            c.json(args)
+                .env("RECALL_MODEL_MANIFEST", &manifest)
+                .env("RECALL_MODEL_DIR", model_dir),
+        )
+    };
+    c.pairs("greeting", &[("hello", "hello")]);
+    assert_eq!(run(&["index"], root)["data"]["embedded"], 1);
+    assert_eq!(
+        run(&["search", r#""hello""#], root)["data"]["results"][0]["session_id"],
+        "greeting"
+    );
+    let query = ["search", "world"];
+    assert_eq!(
+        run(&query, &root.join("missing"))["data"]["results"],
+        json!([])
+    );
+    let result = run(&query, root);
+    assert_eq!(result["degraded"], false);
+    assert_eq!(result["data"]["results"][0]["session_id"], "greeting");
+    assert_eq!(
+        texts(&run(&["show", "greeting"], root)["data"]),
+        ["hello", "hello"]
+    );
 }
 
 #[test]
