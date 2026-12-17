@@ -78,6 +78,8 @@ For filters, run `recall search --help`. In scripts, use `--json` and check `deg
 | Codex | `~/.codex/sessions` | `RECALL_CODEX_DIR` |
 | Codex archive | `~/.codex/archived_sessions` | `RECALL_CODEX_ARCHIVED_DIR` |
 
+When a Codex rollout filename ends in `-<session UUID>_<extra UUID>.jsonl` or its compressed equivalent, recall uses `<session UUID>_<extra UUID>` for that conversation if the first UUID matches the log metadata. The original conversation keeps its ID. Run `recall index` to recover both from existing logs and use the full ID from search results with `recall show`.
+
 Use absolute paths. If you override the Codex sessions directory, set the archive directory explicitly to include archived logs. If one Codex root is missing, recall preserves its indexed sessions and reconciles the other root after a complete scan.
 
 Use `recall status --verbose` to see the active database and embedding progress, `recall doctor` to diagnose problems, and `recall rebuild` to reprocess all available logs.

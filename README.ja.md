@@ -78,6 +78,8 @@ recall show abc-123                # セッションIDまたは一意に特定�
 | Codex | `~/.codex/sessions` | `RECALL_CODEX_DIR` |
 | Codexアーカイブ | `~/.codex/archived_sessions` | `RECALL_CODEX_ARCHIVED_DIR` |
 
+Codex のログ名が `-<セッションUUID>_<追加UUID>.jsonl` またはその圧縮形式で終わり、先頭の UUID がログ内の ID と一致する場合、会話の ID は `<セッションUUID>_<追加UUID>` になります。通常のログは元の ID のままです。両方のログが残っていれば `recall index` で両方を検索できるようになります。`recall show` には検索結果の完全な ID を指定してください。
+
 場所を変更するときは絶対パスを指定します。Codexのセッション保存先を変更した場合、アーカイブも検索するにはその場所も指定してください。片方の保存先が見つからない場合は、そこのセッションを索引に残し、もう片方は走査が完了すれば削除済みのログも索引に反映します。
 
 使用中のDBや埋め込みの進み具合は `recall status --verbose` で確認できます。問題の診断には `recall doctor`、読み取れるログすべての再処理には `recall rebuild` を使います。

@@ -330,3 +330,55 @@ fn tokenizers_upgrade_keeps_the_previous_index_readable_and_separate() {
     }
     assert_eq!(fs::read(&c.db).unwrap(), before);
 }
+
+#[test]
+fn codex_rollouts_with_an_extra_uuid_keep_both_conversations() {
+    let c = Cli::new();
+    let id = "01900000-0000-7000-8000-000000000001";
+    let variant = format!("{id}_01900000-0000-7000-8000-000000000002");
+    let path = |key: &str| {
+        c.codex
+            .join(format!("rollout-2026-04-27T00-00-00-{key}.jsonl"))
+    };
+    let body = |text| {
+        let meta = json!({"type":"session_meta","payload":{"id":id}});
+        format!("{meta}\n{}\n", item("user", text))
+    };
+    fs::write(path(id), body("sapphire")).unwrap();
+    c.run(&["index"]);
+    fs::rename(path(id), path(&variant)).unwrap();
+    c.connect()
+        .execute(
+            "UPDATE sessions SET file_path = ?",
+            [path(&variant).to_str().unwrap()],
+        )
+        .unwrap();
+    c.run(&["index"]);
+    assert_eq!(c.one(&["sapphire"])["session_id"], variant);
+    fs::write(path(id), body("emerald")).unwrap();
+    let archive = c.root.path().join("archive");
+    fs::create_dir(&archive).unwrap();
+    let compressed = archive
+        .join(path(&variant).file_name().unwrap())
+        .with_added_extension("zst");
+    for command in ["index", "index", "rebuild"] {
+        envelope(
+            c.json(&[command])
+                .env("RECALL_CODEX_ARCHIVED_DIR", &archive),
+        );
+        assert_eq!(c.run(&["status"])["sessions"], 2);
+        for (key, text) in [(id, "emerald"), (variant.as_str(), "sapphire")] {
+            assert_eq!(c.one(&[text])["session_id"], key);
+            assert_eq!(texts(&c.run(&["show", key])), [text]);
+        }
+        if !compressed.exists() {
+            fs::write(
+                &compressed,
+                zstd::encode_all(body("sapphire").as_bytes(), 0).unwrap(),
+            )
+            .unwrap();
+            fs::remove_file(path(&variant)).unwrap();
+        }
+    }
+    assert_eq!(c.run(&["classify", "--all"])["classified"], 2);
+}

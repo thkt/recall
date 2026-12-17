@@ -31,7 +31,7 @@ use tracing::info;
 use crate::classify::{is_automated, session_label};
 use crate::db::{ChunkRemoval, EMPTY_MESSAGE_RANGE};
 use crate::index_observer::Observer;
-use crate::parser::{Message, ParseResult, Role, Source, parse_log};
+use crate::parser::{Message, ParseResult, Role, Source, codex_rollout_suffix, parse_log};
 
 struct SessionEntry {
     session_id: String,
@@ -300,6 +300,8 @@ fn index_file_with_parser(
             && chunk_state::parser_is_current(entry.chunks_indexed)
             && let Some((mtime, size)) = entry.stored_stamp
             && size == before.size
+            && (*source != Source::Codex
+                || codex_rollout_suffix(fpath, &entry.session_id).is_none())
             && before
                 .mtime_secs()
                 .is_some_and(|new| (mtime - new).abs() < 0.001)

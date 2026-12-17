@@ -115,6 +115,18 @@ pub(crate) fn is_compressed_log(path: &Path) -> bool {
     })
 }
 
+pub(crate) fn codex_rollout_suffix<'a>(path: &'a Path, session_id: &str) -> Option<&'a str> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name
+        .strip_suffix(COMPRESSED_LOG_SUFFIX)
+        .or_else(|| name.strip_suffix(".jsonl"))?;
+    let (prefix, extra) = stem.strip_prefix("rollout-")?.rsplit_once('_')?;
+    if !is_uuid(extra) || !is_uuid(session_id) || !prefix.strip_suffix(session_id)?.ends_with('-') {
+        return None;
+    }
+    Some(extra)
+}
+
 pub(crate) fn parse_log(
     path: &Path,
     source: Source,
@@ -170,6 +182,12 @@ pub(crate) fn parse_log(
         }
     }?;
     let meta = &mut session.metadata;
+    if source == Source::Codex
+        && let Some(extra) = codex_rollout_suffix(path, &meta.session_id)
+    {
+        meta.session_id.push('_');
+        meta.session_id.push_str(extra);
+    }
     if indexing && meta.slug.is_empty() {
         let width = match source {
             Source::Claude => 12,
