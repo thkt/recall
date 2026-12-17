@@ -101,7 +101,9 @@ When a Codex rollout filename ends in `-<session UUID>_<extra UUID>.jsonl` or it
 
 Use absolute paths. If you override the Codex sessions directory, set the archive directory explicitly to include archived logs. If one Codex root is missing, recall preserves its indexed sessions and reconciles the other root after a complete scan.
 
-Use `recall status --verbose` to see the active database and embedding progress, `recall doctor` to diagnose problems, and `recall rebuild` to reprocess all available logs.
+In a terminal, `recall index` and `recall rebuild` show live progress followed by a summary. Embedding progress counts saves among the chunks pending for this run. Use `--verbose` for stage diagnostics. With `--json`, results go to stdout and diagnostics go to stderr.
+
+In text mode, `recall status` shows stored sessions by source and the fraction of all QA chunks with embeddings. Use `recall status --verbose` to see the database path, `recall doctor` to diagnose problems, and `recall rebuild` to reprocess all available logs.
 
 If `recall doctor` reports a `message_coverage` failure, some messages have no matching session or fall outside a valid stored range. Keep the original database. Running `rebuild` on it can leave old messages in search results. Run `recall index --db-path ./fresh.db` with an unused path, then check `recall doctor --db-path ./fresh.db` and compare the conversations. To use the new index, pass the same `--db-path` to subsequent commands or set `RECALL_DB` to its absolute path. Only available logs can be reindexed. `doctor --fix` does not repair message coverage.
 

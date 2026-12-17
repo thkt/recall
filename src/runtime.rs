@@ -1,10 +1,35 @@
+use indicatif::WeakProgressBar;
 use std::{
     env,
     fs::{File, OpenOptions},
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 use tracing_subscriber::EnvFilter;
+
+pub(crate) static ACTIVE_PROGRESS: Mutex<Option<WeakProgressBar>> = Mutex::new(None);
+
+struct DiagnosticWriter;
+
+impl Write for DiagnosticWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let active = ACTIVE_PROGRESS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(WeakProgressBar::upgrade);
+        let write = || io::stderr().write(bytes);
+        match active {
+            Some(bar) => bar.suspend(write),
+            None => write(),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::stderr().flush()
+    }
+}
 
 pub(crate) fn private_file_options() -> OpenOptions {
     use std::os::unix::fs::OpenOptionsExt;
@@ -30,6 +55,6 @@ pub fn warning(message: &str) {
 pub fn init_subscriber(filter: &str) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| filter.into()))
-        .with_writer(io::stderr)
+        .with_writer(|| DiagnosticWriter)
         .try_init();
 }

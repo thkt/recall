@@ -1,6 +1,8 @@
+use crate::runtime;
+use indicatif::{ProgressBar, ProgressFinish, ProgressStyle};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 #[cfg(test)]
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -12,9 +14,51 @@ pub(crate) struct Observer {
     seconds: RefCell<BTreeMap<&'static str, f64>>,
     counts: RefCell<BTreeMap<&'static str, usize>>,
     reporter: Option<Reporter>,
+    interactive: bool,
 }
 
 impl Observer {
+    pub(crate) fn human() -> Self {
+        Self {
+            interactive: io::stderr().is_terminal(),
+            reporter: None,
+            seconds: RefCell::default(),
+            counts: RefCell::default(),
+        }
+    }
+
+    pub(crate) fn detailed(&self) -> bool {
+        self.reporter.is_some()
+    }
+
+    pub(crate) fn progress_bar(
+        &self,
+        label: &'static str,
+        total: Option<usize>,
+    ) -> Option<ProgressBar> {
+        if !self.interactive || total == Some(0) {
+            return None;
+        }
+        let template = if total.is_some() {
+            "  {spinner:.cyan} {msg}  {wide_bar:.cyan/dim} {pos}/{len}  {elapsed_precise}"
+        } else {
+            "  {spinner:.cyan} {msg}  {elapsed_precise}"
+        };
+        let style = ProgressStyle::with_template(template)
+            .expect("valid progress template")
+            .progress_chars("━╸─");
+        let bar = ProgressBar::new_spinner()
+            .with_style(style)
+            .with_message(label)
+            .with_finish(ProgressFinish::AndClear);
+        if let Some(total) = total {
+            bar.set_length(total as u64);
+        }
+        *runtime::ACTIVE_PROGRESS.lock().unwrap() = Some(bar.downgrade());
+        bar.enable_steady_tick(Duration::from_millis(100));
+        Some(bar)
+    }
+
     pub(crate) fn stderr() -> Self {
         Self::with_reporter(|_, line| {
             let _ = writeln!(io::stderr().lock(), "{line}");
@@ -24,6 +68,7 @@ impl Observer {
     pub(crate) fn with_reporter(reporter: impl Fn(&Observer, &str) + 'static) -> Self {
         Self {
             reporter: Some(Box::new(reporter)),
+            interactive: false,
             seconds: RefCell::default(),
             counts: RefCell::default(),
         }
@@ -36,7 +81,11 @@ impl Observer {
     }
 
     pub(crate) fn warn(&self, message: &str) {
-        self.emit(|| format!("warning: {message}"));
+        if self.detailed() {
+            self.emit(|| format!("warning: {message}"));
+        } else {
+            runtime::warning(message);
+        }
     }
 
     pub(crate) fn set_counts(&self, counts: impl IntoIterator<Item = (&'static str, usize)>) {
@@ -67,7 +116,19 @@ impl Observer {
 
     pub(crate) fn stage(&self, name: &'static str) -> Stage<'_> {
         self.emit(|| format!("index: {name}: started (not yet complete)"));
+        let bar = match name {
+            "model_load_probe" => self.progress_bar("Loading model", None),
+            "enumeration" => self.progress_bar("Scanning logs", None),
+            "parse_fts" if self.interactive => self.progress_bar(
+                "Indexing files",
+                Some(self.recorded_count("files_discovered")),
+            ),
+            "fts_finalize" => self.progress_bar("Finalizing index", None),
+            "compaction" => self.progress_bar("Compacting database", None),
+            _ => None,
+        };
         Stage {
+            bar,
             observer: self,
             name,
             start: Instant::now(),
@@ -109,6 +170,7 @@ impl Observer {
 }
 
 pub(crate) struct Stage<'a> {
+    bar: Option<ProgressBar>,
     observer: &'a Observer,
     name: &'static str,
     start: Instant,
@@ -118,6 +180,13 @@ pub(crate) struct Stage<'a> {
 
 impl Stage<'_> {
     pub(crate) fn progress(&mut self, processed: usize, total: usize) {
+        if self.name == "chunking" && processed == 0 {
+            self.bar = self.observer.progress_bar("Chunking sessions", Some(total));
+            return;
+        }
+        if let Some(bar) = &self.bar {
+            bar.set_position(processed as u64);
+        }
         if processed != total && self.last.elapsed() < Duration::from_secs(1) {
             return;
         }

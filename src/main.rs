@@ -23,6 +23,7 @@ mod turn;
 
 use std::env;
 use std::ffi::OsString;
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -187,8 +188,12 @@ fn dispatch(
 ) -> Result<CommandOutput> {
     let db_path = || commands::resolve_db_path(&cli.db_path);
     match cli.command {
-        Some(Command::Index) => commands::index::index_and_report(&cli.db_path, false, host),
-        Some(Command::Rebuild) => commands::index::index_and_report(&cli.db_path, true, host),
+        Some(Command::Index) => {
+            commands::index::index_and_report(&cli.db_path, false, host, cli.json || cli.verbose)
+        }
+        Some(Command::Rebuild) => {
+            commands::index::index_and_report(&cli.db_path, true, host, cli.json || cli.verbose)
+        }
         Some(Command::Model(ModelCommand::Download)) => {
             download()?;
             Ok(CommandOutput::ok(String::new(), serde_json::Value::Null))
@@ -220,9 +225,12 @@ fn dispatch(
         Some(Command::Classify { all, dry_run }) => {
             commands::classify::run_classify(all, dry_run, &db_path()?)
         }
-        Some(Command::Status) => {
-            commands::status::run_status_with(cli.verbose, &db_path()?, || host.artifacts_ready())
-        }
+        Some(Command::Status) => commands::status::run_status_with(
+            cli.verbose,
+            !cli.json && io::stdout().is_terminal(),
+            &db_path()?,
+            || host.artifacts_ready(),
+        ),
         Some(Command::Doctor { fix }) => {
             commands::doctor::run_doctor(cli.verbose, fix, &db_path()?, host, download)
         }
