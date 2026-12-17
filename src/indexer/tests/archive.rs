@@ -370,21 +370,14 @@ fn a_rewritten_archive_log_can_replace_only_the_session_it_still_owns() {
 }
 
 #[test]
-fn a_metadata_only_codex_rollout_migrates_its_old_id_and_clears_stale_vectors() {
+fn a_metadata_only_codex_variant_keeps_its_id_and_clears_stale_vectors() {
     let (_dir, mut conn, opts, day) = archive_index();
-    let original = day.join(ROLLOUT_NAME);
-    fs::write(&original, format!("{ROLLOUT_META}\n{ROLLOUT_TURNS}")).unwrap();
-    opts.scan_and_chunk(&mut conn, true);
-    assert_eq!(embed_test_chunks(&mut conn), 1);
-
     let variant = format!("{}_{}", rollout_id(1), rollout_id(2));
     let path = day.join(format!("rollout-{variant}.jsonl"));
-    fs::rename(original, &path).unwrap();
-    conn.execute(
-        "UPDATE sessions SET file_path = ?",
-        [path.to_str().unwrap()],
-    )
-    .unwrap();
+    fs::write(&path, format!("{ROLLOUT_META}\n{ROLLOUT_TURNS}")).unwrap();
+    opts.scan_and_chunk(&mut conn, true);
+    assert_eq!(embed_test_chunks(&mut conn), 1);
+    assert_eq!(conn.strings(SESSION_IDS), [variant.as_str()]);
     fs::write(&path, ROLLOUT_META).unwrap();
 
     let pass = opts.scan_and_chunk(&mut conn, true);

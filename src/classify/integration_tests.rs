@@ -12,7 +12,7 @@ use serde_json::json;
 use super::tests::labels;
 use super::{open_classification_file, read_classification_origin, reclassify_sessions};
 use crate::commands::classify::run_classify;
-use crate::db::{Refusal, SESSIONS_V0_14, setup_test_db};
+use crate::db::{Refusal, SESSIONS_TABLE, setup_test_db};
 use crate::embedder::{MockEmbedder, embed_pending};
 use crate::envelope::CommandOutput;
 use crate::error::RecallError;
@@ -48,7 +48,7 @@ fn classify_preview_preserves_the_schema_and_mtime_before_explicit_apply() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("recall.db");
     let conn = Connection::open(&path).unwrap();
-    conn.batch(SESSIONS_V0_14);
+    conn.batch(SESSIONS_TABLE);
     conn.batch("CREATE VIRTUAL TABLE messages USING fts5(session_id UNINDEXED, role, text, tokenize='trigram');
          INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime, session_type)
              VALUES ('synthetic', 'claude', '/missing-synthetic.jsonl', '/p', 's', 0, 123, 'interactive');
@@ -94,7 +94,7 @@ fn preview_flattens_and_limits_the_opener_to_eighty_unicode_characters() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("recall.db");
     let conn = Connection::open(&path).unwrap();
-    conn.batch(SESSIONS_V0_14);
+    conn.batch(SESSIONS_TABLE);
     conn.batch("CREATE VIRTUAL TABLE messages USING fts5(session_id UNINDEXED, role, text, tokenize='trigram');
         INSERT INTO sessions (session_id, source, file_path) VALUES ('two' || char(10) || 'lines', 'claude', '/missing');");
     let suffix = "あ".repeat(78);
@@ -116,7 +116,7 @@ fn preview_flattens_and_limits_the_opener_to_eighty_unicode_characters() {
 fn preview_refuses_missing_or_unsupported_schema_without_changing_db_or_wal() {
     for (ddl, unsupported) in [
         ("", false),
-        (SESSIONS_V0_14, false),
+        (SESSIONS_TABLE, false),
         (
             "CREATE TABLE sessions (session_id TEXT, source TEXT, file_path TEXT, session_type TEXT)",
             true,

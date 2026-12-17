@@ -31,7 +31,7 @@ use tracing::info;
 use crate::classify::{is_automated, session_label};
 use crate::db::{ChunkRemoval, EMPTY_MESSAGE_RANGE};
 use crate::index_observer::Observer;
-use crate::parser::{Message, ParseResult, Role, Source, codex_rollout_variant, parse_log};
+use crate::parser::{Message, ParseResult, Role, Source, parse_log};
 
 struct SessionEntry {
     session_id: String,
@@ -295,15 +295,11 @@ fn index_file_with_parser(
         return Ok(IndexOutcome::Failed);
     };
     let previous = ctx.existing.get(fpath_str);
-    let migrated_id = previous
-        .filter(|_| *source == Source::Codex)
-        .and_then(|entry| codex_rollout_variant(fpath, &entry.session_id));
     if let Some(entry) = previous {
         if !ctx.force
             && chunk_state::parser_is_current(entry.chunks_indexed)
             && let Some((mtime, size)) = entry.stored_stamp
             && size == before.size
-            && migrated_id.is_none()
             && before
                 .mtime_secs()
                 .is_some_and(|new| (mtime - new).abs() < 0.001)
@@ -338,8 +334,7 @@ fn index_file_with_parser(
         let Some(entry) = previous else {
             return Ok(IndexOutcome::Empty);
         };
-        let expected_id = migrated_id.as_deref().unwrap_or(&entry.session_id);
-        if parsed.origin.has_records && parsed.metadata.session_id != expected_id {
+        if parsed.origin.has_records && parsed.metadata.session_id != entry.session_id {
             return Ok(IndexOutcome::Failed);
         }
         if !ctx
@@ -349,7 +344,7 @@ fn index_file_with_parser(
         {
             return Ok(IndexOutcome::Empty);
         }
-        expected_id.clone_into(&mut parsed.metadata.session_id);
+        parsed.metadata.session_id.clone_from(&entry.session_id);
     }
 
     if ctx.preserves(&parsed.metadata.session_id)? {

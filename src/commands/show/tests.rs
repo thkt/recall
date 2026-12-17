@@ -195,7 +195,6 @@ fn full_conversations_follow_message_ownership_even_when_saved_ranges_are_stale(
     };
     conn.set_message_range("target", Some(3), Some(4));
     check(&conn);
-    conn.drop_message_ranges();
     conn.batch("DROP INDEX IF EXISTS idx_messages_session");
     drop(conn);
     let path = dir.path().join("test.db");

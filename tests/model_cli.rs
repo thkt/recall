@@ -197,12 +197,10 @@ fn ids(hits: &[Value]) -> Vec<&str> {
     ids
 }
 
-#[test]
-fn packaged_cli_contract() {
+fn stage_model(c: &Cli) -> PathBuf {
     use itertools::Itertools;
     use sha2::{Digest, Sha256};
 
-    let c = Cli::new();
     let root = c.root.path();
     let mut spec = c.run(&["model", "manifest"]);
     let width = usize::try_from(spec["dimensions"].as_u64().unwrap()).unwrap();
@@ -223,6 +221,14 @@ fn packaged_cli_contract() {
     ));
     let manifest = root.join("manifest.json");
     fs::write(&manifest, spec.to_string()).unwrap();
+    manifest
+}
+
+#[test]
+fn packaged_cli_contract() {
+    let c = Cli::new();
+    let root = c.root.path();
+    let manifest = stage_model(&c);
     let run = |args: &[&str], model_dir: &Path| {
         envelope(
             c.json(args)
