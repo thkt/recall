@@ -115,7 +115,7 @@ pub(crate) fn is_compressed_log(path: &Path) -> bool {
     })
 }
 
-pub(crate) fn codex_rollout_suffix<'a>(path: &'a Path, session_id: &str) -> Option<&'a str> {
+pub(crate) fn codex_rollout_variant(path: &Path, session_id: &str) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     let stem = name
         .strip_suffix(COMPRESSED_LOG_SUFFIX)
@@ -124,7 +124,7 @@ pub(crate) fn codex_rollout_suffix<'a>(path: &'a Path, session_id: &str) -> Opti
     if !is_uuid(extra) || !is_uuid(session_id) || !prefix.strip_suffix(session_id)?.ends_with('-') {
         return None;
     }
-    Some(extra)
+    Some(format!("{session_id}_{extra}"))
 }
 
 pub(crate) fn parse_log(
@@ -183,10 +183,9 @@ pub(crate) fn parse_log(
     }?;
     let meta = &mut session.metadata;
     if source == Source::Codex
-        && let Some(extra) = codex_rollout_suffix(path, &meta.session_id)
+        && let Some(variant) = codex_rollout_variant(path, &meta.session_id)
     {
-        meta.session_id.push('_');
-        meta.session_id.push_str(extra);
+        meta.session_id = variant;
     }
     if indexing && meta.slug.is_empty() {
         let width = match source {
