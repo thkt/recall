@@ -14,7 +14,7 @@ brew install thkt/tap/recall
 
 Ubuntu 24.04 (x86_64)
 
-[リリース](https://github.com/thkt/recall/releases)から `recall-x86_64-unknown-linux-gnu.tar.gz` をダウンロードし、保存先で次を実行してください。
+v0.23.0 より新しい [リリース](https://github.com/thkt/recall/releases)から `recall-x86_64-unknown-linux-gnu.tar.gz` をダウンロードし、保存先で次を実行してください。
 
 ```sh
 mkdir -p "$HOME/.local/bin"
@@ -113,7 +113,7 @@ Codex のログ名が `-<セッションUUID>_<追加UUID>.jsonl` またはそ�
 
 ## 開発
 
-ビルドにはRust（バージョンは [Cargo.toml](Cargo.toml) を参照）、CMake、Xcodeのコマンドラインツールが必要です。
+macOS でのビルドには Rust（バージョンは [Cargo.toml](Cargo.toml) を参照）、CMake、Xcodeのコマンドラインツールが必要です。
 
 ```sh
 cargo build --release --locked

@@ -14,7 +14,7 @@ brew install thkt/tap/recall
 
 Ubuntu 24.04 (x86_64)
 
-Download `recall-x86_64-unknown-linux-gnu.tar.gz` from [Releases](https://github.com/thkt/recall/releases) and run these commands in the download directory.
+Download `recall-x86_64-unknown-linux-gnu.tar.gz` from a [release](https://github.com/thkt/recall/releases) newer than v0.23.0 and run these commands in the download directory.
 
 ```sh
 mkdir -p "$HOME/.local/bin"
@@ -113,7 +113,7 @@ To search the previous index by keyword, pass its path to `recall search --db-pa
 
 ## Development
 
-Source builds require Rust (see [Cargo.toml](Cargo.toml)), CMake and the Xcode command-line tools.
+On macOS, source builds require Rust (see [Cargo.toml](Cargo.toml)), CMake and the Xcode command-line tools.
 
 ```sh
 cargo build --release --locked
