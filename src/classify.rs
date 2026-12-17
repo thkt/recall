@@ -2,6 +2,7 @@ use crate::db::read_scalar;
 use std::collections::BTreeMap;
 use std::fs::{File, Permissions, metadata};
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -64,8 +65,17 @@ fn read_classification_origin(
 }
 
 #[derive(PartialEq, Eq)]
+struct FileStamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: SystemTime,
+    permissions: Permissions,
+}
+
+#[derive(PartialEq, Eq)]
 struct FileState {
-    stamp: Result<(u64, SystemTime, Permissions), &'static str>,
+    stamp: Result<FileStamp, &'static str>,
     readable: bool,
 }
 
@@ -80,7 +90,13 @@ fn open_classification_file(path: &Path) -> (FileState, Result<File, &'static st
                 return Err("not a regular file");
             }
             let modified = meta.modified().map_err(|_| "read failure")?;
-            Ok((meta.len(), modified, meta.permissions()))
+            Ok(FileStamp {
+                device: meta.dev(),
+                inode: meta.ino(),
+                size: meta.len(),
+                modified,
+                permissions: meta.permissions(),
+            })
         });
     let file = stamp
         .as_ref()

@@ -50,6 +50,13 @@ fn changing_inputs_retry_the_whole_classification_and_never_publish_partial_resu
                                 "replace" => {
                                     let new = log.with_extension("new");
                                     fs::write(&new, turn).unwrap();
+                                    let modified = fs::metadata(&log).unwrap().modified().unwrap();
+                                    File::options()
+                                        .write(true)
+                                        .open(&new)
+                                        .unwrap()
+                                        .set_modified(modified)
+                                        .unwrap();
                                     fs::rename(new, &log).unwrap();
                                 }
                                 _ => {}
