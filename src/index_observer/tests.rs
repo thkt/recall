@@ -233,3 +233,27 @@ fn index_announces_its_work_in_order_and_each_commit_is_visible_to_another_reade
         }
     }
 }
+
+#[test]
+fn interactive_progress_tracks_each_stages_units_and_preserves_the_saved_counts() {
+    let mut observer = Observer::human();
+    observer.interactive = true;
+    observer.set_counts([("files_discovered", 5)]);
+    for (name, total) in [("parse_fts", 5), ("chunking", 3)] {
+        let mut stage = observer.stage(name);
+        stage.progress(0, total);
+        stage.progress(2, total);
+        let bar = stage.bar.as_ref().unwrap();
+        assert_eq!(bar.length(), Some(total as u64));
+        assert_eq!(bar.position(), 2);
+    }
+    let logs = SessionLogs::new("claude", "session.jsonl");
+    fs::write(
+        &logs.file,
+        r#"{"type":"user","message":{"role":"user","content":"hello"}}"#,
+    )
+    .unwrap();
+    let out = logs.run_observed(true, mock_loader, observer).unwrap();
+    assert_eq!(out.data["observations"]["counts"]["chunks_saved"], 1);
+    assert_eq!(out.data["embedded"], 1);
+}

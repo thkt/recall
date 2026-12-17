@@ -16,6 +16,7 @@ pub(crate) fn index_and_report(
     db_path: &Option<PathBuf>,
     force: bool,
     host: &ModelHost<'_>,
+    detailed: bool,
 ) -> Result<CommandOutput> {
     let home = home_dir().context("Could not determine home directory")?;
     let opts = indexer::IndexOptions::resolve(&home, force, |key| env::var_os(key));
@@ -23,7 +24,11 @@ pub(crate) fn index_and_report(
         db_path,
         &opts,
         || index_embedder(host),
-        index_observer::Observer::stderr(),
+        if detailed {
+            index_observer::Observer::stderr()
+        } else {
+            index_observer::Observer::human()
+        },
     )
 }
 
@@ -148,14 +153,17 @@ pub(crate) fn index_and_report_observed(
 
     let stats = indexer::index_from_dirs_observed(&mut conn, opts, load_result.is_ok(), &observer)?;
     observer.set_counts([("sessions_stored", stats.total_sessions)]);
-    let skipped_roots = report_indexed_sessions(&stats);
+    let skipped_roots = report_indexed_sessions(&stats, observer.detailed());
 
     let (created, diagnostics) = indexer::settle(&mut conn, &observer)?;
     let diagnostics = report_parse_diagnostics(&diagnostics);
-    if created > 0 {
-        eprintln!("Created {created} chunks");
-    } else {
-        info("Chunks up to date");
+    let created = created + observer.recorded_count("chunks_reconciled_created_committed");
+    if observer.detailed() {
+        if created > 0 {
+            eprintln!("Created {created} chunks");
+        } else {
+            info("Chunks up to date");
+        }
     }
     if opts.force {
         fix_orphan_embeddings(&conn)?;
@@ -179,6 +187,27 @@ pub(crate) fn index_and_report_observed(
         compact_index(&conn, &observer);
     }
     pipeline.finish("complete; see counts for deferred or failed work");
+    if !observer.detailed() {
+        let count = |key| observer.recorded_count(key);
+        let mut summary = String::new();
+        for (n, label) in [
+            (stats.total_sessions, "session"),
+            (stats.indexed, "updated file"),
+            (created, "new chunk"),
+            (count("chunks_saved"), "saved embedding"),
+            (count("chunks_unattempted"), "pending embedding"),
+            (count("chunks_stale"), "stale chunk"),
+        ] {
+            if n > 0 || summary.is_empty() {
+                use std::fmt::Write;
+                if !summary.is_empty() {
+                    summary.push_str(" · ");
+                }
+                write!(summary, "{n} {label}{}", if n == 1 { "" } else { "s" })?;
+            }
+        }
+        info(&format!("{summary} · {:.1}s", observer.seconds("total")));
+    }
     drop(conn);
     let observations = observer.snapshot();
     drop(observer);
@@ -211,7 +240,7 @@ fn compact_index(conn: &Connection, observer: &index_observer::Observer) {
     observer.warn(warning);
 }
 
-fn report_indexed_sessions(stats: &indexer::IndexStats) -> IndexWarnings {
+fn report_indexed_sessions(stats: &indexer::IndexStats, detailed: bool) -> IndexWarnings {
     let main_msg = if stats.indexed > 0 {
         format!(
             "Indexed {} sessions in {:.1}s",
@@ -225,7 +254,9 @@ fn report_indexed_sessions(stats: &indexer::IndexStats) -> IndexWarnings {
     } else {
         format!("{} sessions up to date", stats.total_sessions)
     };
-    info(&main_msg);
+    if detailed {
+        info(&main_msg);
+    }
     let mut report = IndexWarnings::default();
     for root in &stats.skipped_roots {
         report.warn(root.note());

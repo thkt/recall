@@ -197,6 +197,7 @@ pub(crate) fn embed_pending_observed(
     let pending = pending_snapshot(conn)?;
     extraction.finish("complete; identity snapshot");
     observer.start_embedding(pending.len());
+    let progress = observer.progress_bar("Embeddings saved", Some(pending.len()));
     observer.set_counts([
         (
             "pending_metadata_bytes",
@@ -228,6 +229,9 @@ pub(crate) fn embed_pending_observed(
         extraction.finish("page loaded");
         for batch in chunks.chunks(EMBED_BATCH_SIZE) {
             run.process(batch);
+            if let Some(bar) = &progress {
+                bar.set_position(observer.recorded_count("chunks_saved") as u64);
+            }
             observer.embedding_progress();
         }
         if chunks.is_empty() {

@@ -382,3 +382,37 @@ fn codex_rollouts_with_an_extra_uuid_keep_both_conversations() {
     }
     assert_eq!(c.run(&["classify", "--all"])["classified"], 2);
 }
+
+#[test]
+fn incremental_summary_counts_chunks_created_during_reconciliation() {
+    let c = Cli::new();
+    c.pairs("one", &[("first", "answer")]);
+    c.run(&["index"]);
+    c.pairs("one", &[("first", "answer"), ("second", "another answer")]);
+    let (out, err) = c.human(&["index"], 0);
+    assert!(err.contains("1 new chunk"), "{err}");
+    assert!(out.is_empty());
+    assert!(!err.contains("index: ") && !err.contains('\x1b'));
+    assert_eq!(c.run(&["status"])["qa_chunks"], 2);
+}
+
+#[test]
+fn display_modes_keep_diagnostics_for_verbose_and_json() {
+    let c = Cli::new();
+    c.pairs("one", &[("first", "answer")]);
+    for action in ["index", "rebuild"] {
+        let (_, plain) = c.human(&[action], 0);
+        assert!(!plain.contains("index: observations:"));
+        assert!(plain.contains("1 session") && plain.contains("1 pending"));
+        for flag in ["--verbose", "--json"] {
+            let (_, err) = c.human(&[action, flag], 0);
+            assert!(
+                err.contains("index: embedding counts: ") && err.contains("index: observations: ")
+            );
+        }
+    }
+    let (status, _) = c.human(&["status"], 0);
+    assert!(status.contains("Claude Code: 1") && status.contains("Codex: 0"));
+    assert!(status.contains("Embedded: 0/1 (0%)"));
+    assert!(!status.contains('\x1b'));
+}

@@ -79,6 +79,7 @@ pub(super) fn index_chunks_observed(
         stage.finish("no pending sessions");
         return Ok(ChunkStats::default());
     }
+    stage.progress(0, total);
     info!(count = total, "Chunking sessions");
     let mut stats = ChunkStats::default();
     let mut empty = 0;

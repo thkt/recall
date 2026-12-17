@@ -68,6 +68,7 @@ pub fn completed_counts(overrides: &[(&str, u64)], include_embedding: bool) -> s
 pub fn status_report(
     [sessions, chunks, embedded]: [i64; 3],
     ready: bool,
+    coverage: &str,
 ) -> (serde_json::Value, String) {
     let data = serde_json::json!({"embedded":embedded,"model_ready":ready,"qa_chunks":chunks,"sessions":sessions});
     let model = if ready {
@@ -76,7 +77,12 @@ pub fn status_report(
         "not installed (run `recall model download`)"
     };
     let text = format!(
-        "Sessions: {sessions}\nQA chunks: {chunks}\nEmbedded: {embedded}/{chunks}\nModel: {model}\n"
+        "Sessions: {sessions}  (Claude Code: {sessions} · Codex: 0)\nQA chunks: {chunks}\nEmbedded: {coverage}\nModel: {model}\n{}",
+        if sessions > 0 && !ready {
+            "Keyword search is available without a model.\n"
+        } else {
+            ""
+        }
     );
     (data, text)
 }
