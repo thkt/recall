@@ -1,10 +1,5 @@
 [advisories]
 version = 2
-ignore = [
-    # Kept from the existing policy: pinned tokenizers 0.23.2 uses paste.
-    # This is an unmaintained notice with no safe compatible upgrade.
-    "RUSTSEC-2024-0436",
-]
 
 [licenses]
 version = 2

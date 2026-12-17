@@ -31,7 +31,7 @@ fn checksum_format_and_the_persisted_identity_of_the_spec_fields_in_their_order_
     }
     assert_eq!(
         ModelSpec::default().identity(),
-        "8b6fbf433947ac982b21fa551005208af240574ee48f26bf4f63ad1538180639"
+        "bc31447bc2329503f7f52f511083234985e5f7c06fa61f8cb384298d9624b0ed"
     );
 }
 

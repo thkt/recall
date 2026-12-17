@@ -10,7 +10,7 @@ use std::{
     path::Path,
     thread,
 };
-use tokenizers::Tokenizer;
+use tokenizers::{EncodeOptions, Tokenizer, from_file};
 
 const WEIGHTS_TENSOR: &str = "embedding.weight";
 
@@ -133,8 +133,7 @@ fn read_weights(path: &Path, encoder: Encoder, unknown: u32) -> Result<Weights> 
 
 impl StaticEmbedding {
     pub fn load(weights: &Path, tokenizer: &Path, encoder: Encoder) -> Result<Self> {
-        let mut tokenizer = Tokenizer::from_file(tokenizer).map_err(anyhow::Error::from_boxed)?;
-        tokenizer.with_padding(None);
+        let tokenizer = from_file(tokenizer).map_err(anyhow::Error::from_boxed)?;
         let token = match encoder {
             Encoder::F16 => "[UNK]",
             Encoder::F32 => "<unk>",
@@ -150,11 +149,17 @@ impl StaticEmbedding {
     }
 
     fn token_ids(&self, text: &str) -> Result<Vec<u32>> {
-        let encoding = self
+        let options = EncodeOptions::no_specials().without_padding();
+        let encodings = self
             .tokenizer
-            .encode(text, false)
+            .encode(text, &options)
+            .wait()
             .map_err(anyhow::Error::from_boxed)?;
-        Ok(encoding.get_ids().to_vec())
+        Ok(encodings
+            .first()
+            .context("tokenizer returned no encoding")?
+            .ids()
+            .to_vec())
     }
 
     fn pool(&self, ids: &[u32]) -> Result<Vec<f32>> {
