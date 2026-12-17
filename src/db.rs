@@ -4,7 +4,6 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::embedding::EMBEDDING_DIMS;
-use crate::runtime::info;
 use anyhow::Result;
 use rusqlite::auto_extension::RawAutoExtension;
 use rusqlite::ffi::{SQLITE_OK, sqlite3_auto_extension};
@@ -72,7 +71,7 @@ pub(crate) use readonly::open_db_readonly;
 mod schema;
 #[cfg(test)]
 pub(crate) use schema::Refusal;
-pub(crate) use schema::{SchemaState, require_supported_schema, schema_state};
+pub(crate) use schema::{REINDEX_SEPARATELY, SchemaState, require_supported_schema, schema_state};
 
 #[allow(unsafe_code)]
 fn ensure_sqlite_vec() -> anyhow::Result<()> {
@@ -140,8 +139,6 @@ fn create_schema(conn: &mut Connection) -> Result<()> {
             incomplete_tail_lines INTEGER NOT NULL DEFAULT 0,
             read_error INTEGER NOT NULL DEFAULT 0
         );
-        DROP INDEX IF EXISTS idx_sessions_project;
-        DROP TRIGGER IF EXISTS qa_chunks_update_generation;
         CREATE INDEX IF NOT EXISTS idx_sessions_timestamp ON sessions(timestamp);
         CREATE TABLE IF NOT EXISTS session_files (
             session_id TEXT NOT NULL,
@@ -172,7 +169,6 @@ fn create_schema(conn: &mut Connection) -> Result<()> {
 
     conn.execute_batch(&vec_chunks_table_sql())?;
 
-    migrate_message_ranges(conn)?;
     conn.execute_batch(concat!(
         "CREATE INDEX IF NOT EXISTS idx_qa_chunks_pending ON qa_chunks(id) WHERE ",
         chunk_pending!()
@@ -215,34 +211,6 @@ pub(crate) fn table_def(conn: &Connection, name: &str) -> rusqlite::Result<Optio
 }
 
 pub(crate) const EMPTY_MESSAGE_RANGE: (i64, i64) = (1, 0);
-
-fn migrate_message_ranges(conn: &mut Connection) -> Result<()> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if table_def(&tx, "sessions")?.is_some_and(|sql| !sql.contains("message_rowid_lo")) {
-        info("recall: recording where each session's messages are stored; this runs once");
-        tx.execute_batch(
-            "ALTER TABLE sessions ADD COLUMN message_rowid_lo INTEGER;
-             ALTER TABLE sessions ADD COLUMN message_rowid_hi INTEGER;
-             DELETE FROM messages WHERE NOT EXISTS
-                (SELECT 1 FROM sessions s WHERE s.session_id = messages.session_id);",
-        )?;
-        record_message_ranges(&tx)?;
-    }
-    tx.commit()?;
-    Ok(())
-}
-
-pub(crate) fn record_message_ranges(conn: &Connection) -> Result<()> {
-    let (empty_lo, empty_hi) = EMPTY_MESSAGE_RANGE;
-    conn.execute_batch(&format!(
-        "UPDATE sessions SET message_rowid_lo = r.lo, message_rowid_hi = r.hi
-         FROM (SELECT session_id, min(rowid) AS lo, max(rowid) AS hi
-               FROM messages GROUP BY session_id) AS r WHERE r.session_id = sessions.session_id;
-         UPDATE sessions SET message_rowid_lo = {empty_lo}, message_rowid_hi = {empty_hi}
-         WHERE message_rowid_lo IS NULL;"
-    ))?;
-    Ok(())
-}
 
 pub(crate) const DELETE_CHUNK_VECTOR: &str = "DELETE FROM vec_chunks WHERE rowid = ?1";
 
@@ -296,7 +264,7 @@ pub(crate) fn fix_orphan_embeddings(conn: &Connection) -> Result<usize> {
 
 #[cfg(test)]
 pub(crate) use tests::{
-    SESSIONS_V0_14, VECTOR_RANGE_CONTENT, VECTOR_RANGE_FORMS, embeddings,
+    SESSIONS_TABLE, VECTOR_RANGE_CONTENT, VECTOR_RANGE_FORMS, embeddings,
     seed_index_with_vector_ranges, setup_test_db,
 };
 #[cfg(test)]

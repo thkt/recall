@@ -7,7 +7,7 @@ fn run(conn: &Connection, query: &str, opts: &SearchOptions, hybrid: bool) -> Se
 }
 
 #[test]
-fn the_message_owns_each_hit_even_if_ranges_are_stale_invalid_or_absent() {
+fn the_message_owns_each_hit_even_if_ranges_are_stale_invalid_or_null() {
     let (dir, conn) = db_with_messages(&[
         ("holder", "plain words"),
         ("writer", "zebra crossing"),
@@ -28,7 +28,7 @@ fn the_message_owns_each_hit_even_if_ranges_are_stale_invalid_or_absent() {
         assert_eq!(fused.excluded_automated, 1);
     };
     check(&conn);
-    record_message_ranges(&conn).unwrap();
+    conn.set_message_range("writer", Some(2), Some(2));
     check(&conn);
     conn.set_message_range("holder", Some(1), Some(2));
     for (lo, hi) in [(Some(1), Some(0)), (Some(2), Some(2)), (Some(2), None)] {
@@ -37,7 +37,6 @@ fn the_message_owns_each_hit_even_if_ranges_are_stale_invalid_or_absent() {
     }
     conn.batch("UPDATE sessions SET message_rowid_lo='invalid', message_rowid_hi=2.5");
     check(&conn);
-    conn.drop_message_ranges();
     drop(conn);
     let (readonly, _) = open_db_readonly(&dir.path().join("test.db")).unwrap();
     check(&readonly);
@@ -47,7 +46,7 @@ fn the_message_owns_each_hit_even_if_ranges_are_stale_invalid_or_absent() {
 fn a_search_reads_text_and_vectors_from_the_same_snapshot() {
     let (dir, conn) = db_with_messages(&[("text-hit", "alpha notes"), ("vector", "weather topic")]);
     insert_chunk(&conn, 1, "vector", "alpha");
-    record_message_ranges(&conn).unwrap();
+    conn.set_message_range("vector", Some(2), Some(2));
     let embedder = QueryEmbedder(|text: &str| {
         let writer = open_db(&dir.path().join("test.db")).unwrap();
         writer.run("DELETE FROM qa_chunks WHERE id=1", []);
@@ -111,8 +110,8 @@ fn malformed_message_owners_skip_positive_hits_and_leave_vector_only_results_int
                 out
             })
         };
-        let legacy = observe();
-        record_message_ranges(&conn).unwrap();
-        assert_eq!(observe(), legacy, "{literal}");
+        let unbounded = observe();
+        conn.set_message_range("valid", Some(2), Some(2));
+        assert_eq!(observe(), unbounded, "{literal}");
     }
 }

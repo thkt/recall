@@ -83,7 +83,7 @@ If the terms are split across a question and its reply, use `recall search "appr
 - **To check the latest decision or a reversal**, open each relevant session in full with `recall show <session-id>` from the start. Excerpts and nearby messages can miss later corrections or the end of a long reply.
 - **To verify just the matching exchange**, run the result’s `inspect` command with all its arguments.
 
-You can keep reading an existing compatible database. The next `recall index` adds an index to speed up message lookup by session. No `rebuild` is needed.
+Existing compatible indexes need no rebuild. If recall reports an unsupported schema, keep the original database. Run `recall index --db-path ./fresh.db` with an unused path, then verify the new index with `recall doctor --db-path ./fresh.db`. Only sessions with available logs can be indexed again.
 
 `show --chunk` requires `--verify`, which checks only the matching exchange in the index. If the same sequence of roles and messages appears more than once in a session, `--verify` alone cannot tell which occurrence you opened. Search again if the content has changed. The check excludes neighboring messages (limited to 4,000 characters each) and the log on disk. When the range is known, you get the full exchange even if it spans several chunks and the result’s `chunk` field is null. When the range is unknown, `inspect` opens the full session.
 
@@ -97,7 +97,7 @@ For filters, run `recall search --help`. In scripts, use `--json` and check `deg
 | Codex | `~/.codex/sessions` | `RECALL_CODEX_DIR` |
 | Codex archive | `~/.codex/archived_sessions` | `RECALL_CODEX_ARCHIVED_DIR` |
 
-When a Codex rollout filename ends in `-<session UUID>_<extra UUID>.jsonl` or its compressed equivalent, recall uses `<session UUID>_<extra UUID>` for that conversation if the first UUID matches the log metadata. The original conversation keeps its ID. Run `recall index` to recover both from existing logs and use the full ID from search results with `recall show`.
+When a Codex rollout filename ends in `-<session UUID>_<extra UUID>.jsonl` or its compressed equivalent, recall uses `<session UUID>_<extra UUID>` for that conversation if the first UUID matches the log metadata. The original conversation keeps its ID. Use the full ID from search results with `recall show`. If an older index combined the conversations, keep it and run `recall index --db-path ./fresh.db` with an unused path while both logs are available.
 
 Use absolute paths. If you override the Codex sessions directory, set the archive directory explicitly to include archived logs. If one Codex root is missing, recall preserves its indexed sessions and reconciles the other root after a complete scan.
 
@@ -111,7 +111,7 @@ If `recall doctor` reports a `message_coverage` failure, some messages have no m
 
 Some Unicode characters now produce different embeddings. recall keeps the previous index and uses a new default directory for each model. If `RECALL_DB` points to the old index, unset it. Omit `--db-path` or choose an unused path. Run `recall index` to build the new index from available logs. Until then, the new index has no sessions. You can reuse the cached model files for both supported models.
 
-To search the previous index by keyword, pass its path to `recall search --db-path`. For semantic search on that index, use the previous binary with the original model. Keep the old index if any logs are missing. For custom models, run `recall model download` with your `--model-manifest` first. Some older tokenizer configurations no longer load. Use separate `RECALL_MODEL_DIR` directories for models with different files.
+To search a previous index with a compatible schema by keyword, pass its path to `recall search --db-path`. For semantic search on that index, use the previous binary with the original model. Keep the old index if any logs are missing. For custom models, run `recall model download` with your `--model-manifest` first. Some older tokenizer configurations no longer load. Use separate `RECALL_MODEL_DIR` directories for models with different files.
 
 ## Development
 

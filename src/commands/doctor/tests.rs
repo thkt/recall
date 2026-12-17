@@ -178,7 +178,8 @@ fn message_coverage_reports_unsafe_ranges_and_missing_sessions_without_writing()
     conn.seed_message("a", "user", "question");
     conn.seed_message("b", "user", "other");
     conn.seed_message("a", "assistant", "correction");
-    db::record_message_ranges(&conn).unwrap();
+    conn.set_message_range("a", Some(1), Some(3));
+    conn.set_message_range("b", Some(2), Some(2));
     let check = |ok| {
         conn.batch("PRAGMA query_only=ON");
         let checks = db_checks(&conn);
@@ -201,8 +202,6 @@ fn message_coverage_reports_unsafe_ranges_and_missing_sessions_without_writing()
     );
     check(false);
     conn.set_message_range("a", Some(1), None);
-    check(true);
-    conn.drop_message_ranges();
     check(true);
     conn.batch("DELETE FROM sessions WHERE session_id='a'");
     check(false);

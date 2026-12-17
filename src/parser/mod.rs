@@ -115,7 +115,7 @@ pub(crate) fn is_compressed_log(path: &Path) -> bool {
     })
 }
 
-pub(crate) fn codex_rollout_variant(path: &Path, session_id: &str) -> Option<String> {
+fn codex_rollout_variant(path: &Path, session_id: &str) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     let stem = name
         .strip_suffix(COMPRESSED_LOG_SUFFIX)

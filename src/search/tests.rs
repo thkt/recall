@@ -8,7 +8,7 @@ use std::fs;
 
 use super::*;
 use crate::date::MS_PER_DAY;
-use crate::db::{open_db, open_db_readonly, record_message_ranges, setup_test_db};
+use crate::db::{open_db, open_db_readonly, setup_test_db};
 use crate::embedder::MockEmbedder;
 use crate::indexer::index_chunks;
 
@@ -434,7 +434,7 @@ fn a_missing_session_that_could_rank_first_marks_text_and_vector_results_incompl
     );
     conn.seed_message("ghost", "user", "authentication notes kept");
     check(&conn, None);
-    record_message_ranges(&conn).unwrap();
+    conn.set_message_range("valid", Some(1), Some(1));
     check(&conn, None);
 }
 

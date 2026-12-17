@@ -344,15 +344,7 @@ fn codex_rollouts_with_an_extra_uuid_keep_both_conversations() {
         let meta = json!({"type":"session_meta","payload":{"id":id}});
         format!("{meta}\n{}\n", item("user", text))
     };
-    fs::write(path(id), body("sapphire")).unwrap();
-    c.run(&["index"]);
-    fs::rename(path(id), path(&variant)).unwrap();
-    c.connect()
-        .execute(
-            "UPDATE sessions SET file_path = ?",
-            [path(&variant).to_str().unwrap()],
-        )
-        .unwrap();
+    fs::write(path(&variant), body("sapphire")).unwrap();
     c.run(&["index"]);
     assert_eq!(c.one(&["sapphire"])["session_id"], variant);
     fs::write(path(id), body("emerald")).unwrap();

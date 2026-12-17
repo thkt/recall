@@ -16,7 +16,7 @@ const CHUNK_ROWS: &str = "SELECT json_array(id, session_id, content, timestamp, 
      src_rowid_lo, src_rowid_hi, generation) FROM qa_chunks ORDER BY id";
 
 #[test]
-fn a_missing_path_becomes_an_empty_then_current_index_and_reopen_removes_obsolete_indexes() {
+fn a_missing_path_becomes_an_empty_then_current_index_and_reopens_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.db");
     open_existing_db(&path).unwrap_err();
@@ -55,6 +55,14 @@ fn a_missing_path_becomes_an_empty_then_current_index_and_reopen_removes_obsolet
         "SELECT json_array(type, \"notnull\", dflt_value) FROM pragma_table_info('qa_chunks') WHERE name = 'embedded'",
         &[r#"["INTEGER",1,"0"]"#],
     );
+    conn.assert_strings(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
+        &["qa_chunks_insert_generation"],
+    );
+    conn.assert_strings(
+        "SELECT sql FROM sqlite_master WHERE name = 'idx_qa_chunks_pending'",
+        &["CREATE INDEX idx_qa_chunks_pending ON qa_chunks(id) WHERE embedded = 0"],
+    );
     let objects = "SELECT type || ' ' || name FROM sqlite_master ORDER BY type, name";
     let complete = conn.strings(objects);
     let fresh = schema_snapshot(&conn);
@@ -62,9 +70,6 @@ fn a_missing_path_becomes_an_empty_then_current_index_and_reopen_removes_obsolet
 
     let conn = open_db(&path).unwrap();
     assert_eq!(schema_snapshot(&conn), fresh);
-    conn.batch("CREATE INDEX idx_sessions_project ON sessions(project)");
-    drop(conn);
-    assert_eq!(open_db(&path).unwrap().strings(indexes), expected);
     for name in ["sessions-only.db", "interrupted.db"] {
         let path = dir.path().join(name);
         let unfinished = Connection::open(&path).unwrap();
@@ -75,8 +80,7 @@ fn a_missing_path_becomes_an_empty_then_current_index_and_reopen_removes_obsolet
             assert!(table_def(&unfinished, "qa_chunks").unwrap().is_none());
             unfinished.batch("DROP TABLE messages_data");
         } else {
-            unfinished.batch(SESSIONS_V0_14);
-            unfinished.batch("ALTER TABLE sessions ADD COLUMN message_rowid_lo INTEGER; ALTER TABLE sessions ADD COLUMN message_rowid_hi INTEGER");
+            unfinished.batch(SESSIONS_TABLE);
         }
         assert_eq!(
             schema_state(&unfinished).unwrap(),
@@ -90,49 +94,18 @@ fn a_missing_path_becomes_an_empty_then_current_index_and_reopen_removes_obsolet
 }
 
 #[test]
-fn an_index_without_message_ranges_recovers_them_and_keeps_its_rows_and_chunks_on_reopen() {
-    let tmp = NamedTempFile::new().unwrap();
-    let conn = open_db(tmp.path()).unwrap();
-    conn.drop_message_ranges();
-    conn.batch(
-        "INSERT INTO sessions (session_id) VALUES ('a'), ('b'), ('quiet');
-         INSERT INTO messages (rowid, session_id, role, text) VALUES
-             (1, 'a', 'user', 'a first'), (2, 'b', 'user', 'b only'),
-             (3, 'gone', 'user', 'no session'), (4, 'a', 'assistant', 'a last');
-         INSERT INTO qa_chunks (id, session_id, content) VALUES (1, 'a', 'kept chunk');",
-    );
-    drop(conn);
-    let conn = open_db(tmp.path()).unwrap();
-    assert_eq!(schema_state(&conn).unwrap(), SchemaState::Current);
-    conn.assert_strings(
-        "SELECT json_array(session_id, message_rowid_lo, message_rowid_hi)
-             FROM sessions ORDER BY session_id",
-        &[r#"["a",1,4]"#, r#"["b",2,2]"#, r#"["quiet",1,0]"#],
-    );
-    conn.assert_strings(
-        "SELECT text FROM messages ORDER BY rowid",
-        &["a first", "b only", "a last"],
-    );
-    conn.assert_strings(
-        "SELECT json_array(content, embedded) FROM qa_chunks",
-        &[r#"["kept chunk",0]"#],
-    );
-    conn.assert_strings(
-        "SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
-        &["qa_chunks_insert_generation"],
-    );
-    conn.assert_strings(
-        "SELECT sql FROM sqlite_master WHERE name = 'idx_qa_chunks_pending'",
-        &["CREATE INDEX idx_qa_chunks_pending ON qa_chunks(id) WHERE embedded = 0"],
-    );
-    let before = (schema_snapshot(&conn), embeddings(&conn));
-    drop(conn);
-    let conn = open_db(tmp.path()).unwrap();
-    assert_eq!((schema_snapshot(&conn), embeddings(&conn)), before);
-    conn.assert_strings(
-        "SELECT text FROM messages WHERE messages MATCH 'first'",
-        &["a first"],
-    );
+fn missing_message_range_columns_are_refused_without_changing_the_index() {
+    for column in ["message_rowid_lo", "message_rowid_hi"] {
+        let tmp = NamedTempFile::new().unwrap();
+        let conn = open_db(tmp.path()).unwrap();
+        conn.seed_message("orphan", "user", "kept");
+        conn.batch(&format!("ALTER TABLE sessions DROP COLUMN {column}"));
+        let before = schema_snapshot(&conn);
+        let error = open_db(tmp.path()).unwrap_err();
+        assert!(error.to_string().contains("recall index --db-path"));
+        assert_eq!(schema_snapshot(&conn), before);
+        conn.assert_strings("SELECT text FROM messages", &["kept"]);
+    }
 }
 
 fn schema_snapshot(conn: &Connection) -> (i64, Vec<String>) {
@@ -152,9 +125,9 @@ pub(crate) fn embeddings(conn: &Connection) -> Vec<(i64, Value)> {
     .unwrap()
 }
 
-pub(crate) const SESSIONS_V0_14: &str = "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, source TEXT, file_path TEXT, \
+pub(crate) const SESSIONS_TABLE: &str = "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, source TEXT, file_path TEXT, \
      project TEXT, slug TEXT, timestamp INTEGER, mtime REAL, file_size INTEGER, \
-     session_type TEXT, files_scanned INTEGER, chunks_indexed INTEGER)";
+     session_type TEXT, chunks_indexed INTEGER, message_rowid_lo INTEGER, message_rowid_hi INTEGER)";
 const BEKKO_WITH_PREFIXES: &str =
     "9c0f62385acd2e15f312fb41a5619d8da289865e3cf47030f03158cc24ac1aa8";
 
@@ -211,7 +184,6 @@ fn open_index_with_vector_ranges(path: &Path, dims: usize) -> Connection {
 #[test]
 fn schema_markers_distinguish_unsupported_earlier_vector_layout_incomplete_and_current_indexes() {
     let (_dir, mut conn) = setup_test_db();
-    conn.drop_message_ranges();
     conn.batch("ALTER TABLE sessions ADD COLUMN files_scanned INTEGER;
         DROP INDEX idx_qa_chunks_pending;
         ALTER TABLE qa_chunks DROP COLUMN embedded;
@@ -228,6 +200,10 @@ fn schema_markers_distinguish_unsupported_earlier_vector_layout_incomplete_and_c
             SchemaState::Refused(Refusal::Unsupported),
             &[
                 "ALTER TABLE sessions DROP COLUMN session_type",
+                "ALTER TABLE sessions DROP COLUMN message_rowid_lo",
+                "ALTER TABLE sessions DROP COLUMN message_rowid_hi",
+                "ALTER TABLE sessions RENAME COLUMN message_rowid_lo TO old_message_rowid_lo",
+                "ALTER TABLE sessions RENAME COLUMN message_rowid_hi TO old_message_rowid_hi",
                 "ALTER TABLE sessions DROP COLUMN file_size",
                 "ALTER TABLE sessions DROP COLUMN chunks_indexed",
                 "DROP TABLE messages; CREATE VIRTUAL TABLE messages USING fts5(session_id UNINDEXED, role, text, tokenize='unicode61')",

@@ -3,6 +3,8 @@ use crate::error::RecallError;
 use anyhow::Result;
 use rusqlite::Connection;
 
+pub(crate) const REINDEX_SEPARATELY: &str = "keep this database and run `recall index --db-path <new-path>` with the available logs. Verify the new index before switching";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemaState {
     Empty,
@@ -24,10 +26,7 @@ impl Refusal {
                 "this index was not fully created",
                 "run `recall index` to finish it",
             ),
-            Self::Unsupported => (
-                "this index's schema predates recall 0.14.0 and cannot be opened",
-                "build a new index with `recall index` at another `--db-path`, or upgrade this one by running `recall classify` from recall 0.16.1 on it",
-            ),
+            Self::Unsupported => ("this index has an unsupported schema", REINDEX_SEPARATELY),
             Self::VectorLayout => (
                 "this index stores its embeddings in an earlier layout",
                 "unset `RECALL_DB` and drop `--db-path` to build a new index with `recall index`, or use this index with the recall version that built it",
@@ -42,11 +41,28 @@ impl Refusal {
 }
 
 pub fn schema_state(conn: &Connection) -> Result<SchemaState> {
-    let mut state = SchemaState::Current;
-    const SESSION_MARKERS: &[&str] = &["session_type", "file_size", "chunks_indexed"];
+    const SESSION_COLUMNS: &[&str] = &[
+        "session_type",
+        "file_size",
+        "chunks_indexed",
+        "message_rowid_lo",
+        "message_rowid_hi",
+    ];
+    let mut state = if table_def(conn, "sessions")?.is_none() {
+        SchemaState::Empty
+    } else {
+        let sessions = conn.prepare("SELECT * FROM sessions LIMIT 0")?;
+        if SESSION_COLUMNS
+            .iter()
+            .all(|name| sessions.column_index(name).is_ok())
+        {
+            SchemaState::Current
+        } else {
+            SchemaState::Refused(Refusal::Unsupported)
+        }
+    };
     for (name, required) in [
-        ("sessions", SESSION_MARKERS),
-        ("messages", &[FTS_TOKENIZER]),
+        ("messages", &[FTS_TOKENIZER][..]),
         ("qa_chunks", &["src_rowid_lo", "generation"]),
         ("vec_chunks", &[]),
     ] {
@@ -63,7 +79,6 @@ pub fn schema_state(conn: &Connection) -> Result<SchemaState> {
             {
                 state = SchemaState::Refused(Refusal::Unsupported);
             }
-            None if name == "sessions" => state = SchemaState::Empty,
             None if state == SchemaState::Current => {
                 state = SchemaState::Refused(Refusal::Incomplete)
             }

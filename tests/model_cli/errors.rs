@@ -37,7 +37,7 @@ fn reject_old_index() {
         &["index"],
         &["rebuild"],
     ] {
-        assert!(c.error(args, 65).contains("predates"));
+        assert!(c.error(args, 65).contains("recall index --db-path"));
         assert_eq!(snapshot(&c), before);
     }
 }
@@ -130,9 +130,6 @@ fn corrupt_rows() {
     c.run(&["index"]);
     assert!(string(&c.one(&["unsafe"])["inspect"]).contains("unsafe"));
     assert!(!c.human(&["search", "unsafe"], 0).0.contains('\x07'));
-    c.sql("ALTER TABLE sessions DROP COLUMN message_rowid_lo; ALTER TABLE sessions DROP COLUMN message_rowid_hi;");
-    c.run(&["index"]);
-    assert_eq!(texts(&c.run(&["show", "good"]))[0], "fresh news");
     c.sql("INSERT INTO messages VALUES(42,'user','needle'); INSERT INTO messages VALUES(NULL,'user','missing');");
     assert!(c.search(&["needle"]).is_empty());
     c.error(&["search", "missing", "--include-automated"], 65);
@@ -144,6 +141,47 @@ fn corrupt_rows() {
         c.error(&["search", "--file", "file"], 65)
             .contains("scanned-files")
     );
+}
+
+#[test]
+fn missing_message_range_columns_leave_the_database_untouched() {
+    let c = Cli::new();
+    fs::write(c.log("good"), turn("user", "kept").to_string()).unwrap();
+    let manifest = stage_model(&c);
+    let command = |args: &[&str]| {
+        let mut cmd = c.json(args);
+        cmd.env("RECALL_MODEL_MANIFEST", &manifest)
+            .env("RECALL_MODEL_DIR", c.root.path());
+        cmd
+    };
+    envelope(&mut command(&["index"]));
+    let writer = c.connect();
+    writer.execute_batch("ALTER TABLE sessions DROP COLUMN message_rowid_lo; ALTER TABLE sessions DROP COLUMN message_rowid_hi;").unwrap();
+    let before = snapshot(&c);
+    for args in [&["doctor"][..], &["doctor", "--fix"]] {
+        let report = envelope(&mut command(args));
+        let check = &report["data"]["checks"][0];
+        assert_eq!(check["name"], "schema");
+        assert_eq!(check["ok"], false);
+        assert_eq!(report["data"]["repaired"], Value::Null);
+        assert!(snapshot(&c) == before, "{args:?}");
+    }
+    for args in [
+        &["index"][..],
+        &["rebuild"],
+        &["classify"],
+        &["classify", "--dry-run"],
+        &["status"],
+        &["search", "kept"],
+        &["show", "good"],
+    ] {
+        assert!(
+            output(&mut command(args), 65)
+                .1
+                .contains("recall index --db-path")
+        );
+        assert!(snapshot(&c) == before, "{args:?}");
+    }
 }
 
 #[test]

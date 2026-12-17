@@ -393,13 +393,6 @@ pub(crate) trait TestSql: Borrow<Connection> {
         db::read_rows(self.borrow(), sql, params, decode).unwrap_or_else(|e| panic!("{sql}: {e}"))
     }
 
-    fn drop_message_ranges(&self) {
-        self.batch(
-            "ALTER TABLE sessions DROP COLUMN message_rowid_lo;
-                    ALTER TABLE sessions DROP COLUMN message_rowid_hi;",
-        );
-    }
-
     fn set_message_range(&self, id: &str, lo: Option<i64>, hi: Option<i64>) {
         self.run("UPDATE sessions SET message_rowid_lo = ?2, message_rowid_hi = ?3 WHERE session_id = ?1", (id, lo, hi));
     }
