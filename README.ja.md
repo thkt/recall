@@ -2,12 +2,31 @@
 
 # recall
 
-Apple Silicon搭載のMacで、ローカルに保存したClaude CodeとCodexの会話をキーワードや意味の近さで検索するCLIです。APIキーは不要です。
+Apple Silicon 搭載の Mac と Ubuntu 24.04（x86_64）で、ローカルに保存したClaude CodeとCodexの会話をキーワードや意味の近さで検索するCLIです。APIキーは不要です。
 
 ## 使い始める
 
+Apple Silicon Mac
+
 ```sh
 brew install thkt/tap/recall
+```
+
+Ubuntu 24.04 (x86_64)
+
+[リリース](https://github.com/thkt/recall/releases)から `recall-x86_64-unknown-linux-gnu.tar.gz` をダウンロードし、保存先で次を実行してください。
+
+```sh
+mkdir -p "$HOME/.local/bin"
+tar -xzf recall-x86_64-unknown-linux-gnu.tar.gz -C "$HOME/.local/bin" recall
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Ubuntu でソースからビルドする場合は Rust 1.100.1 以降と `build-essential`、`cmake`、`pkg-config` を用意し、リポジトリのルートで `cargo install --locked --path .` を実行してください。GPU は不要です。
+
+索引を作成して検索する
+
+```sh
 recall index
 recall "authentication"
 ```
