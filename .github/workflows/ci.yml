@@ -23,11 +23,13 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y elan
       - run: make -f verification/Makefile lean
 
+  linux:
+    permissions:
+      contents: read
+    uses: $/.github/workflows/linux.yml
+
   test:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, macOS, ARM64]
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/../target
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -49,11 +51,11 @@ jobs:
       - name: Install ast-grep
         env:
           AST_GREP_VERSION: 0.51.3
-          AST_GREP_SHA256: 7954eab1e2803d1485f263377be7f359db6d3915312b5d773cd575eb009330b1
+          AST_GREP_SHA256: 22803eb0c5bf83164fb7fd76d4721d355ecf0c8466ef47342c1ec7d80897ca47
         run: |
           dir="$RUNNER_TEMP/ast-grep"
           mkdir -p "$dir"
-          curl -fsSL -o "$dir/ast-grep.zip" "https://github.com/ast-grep/ast-grep/releases/download/${AST_GREP_VERSION}/app-aarch64-apple-darwin.zip"
+          curl -fsSL -o "$dir/ast-grep.zip" "https://github.com/ast-grep/ast-grep/releases/download/${AST_GREP_VERSION}/app-x86_64-unknown-linux-gnu.zip"
           echo "${AST_GREP_SHA256}  $dir/ast-grep.zip" | shasum -a 256 -c -
           unzip -q "$dir/ast-grep.zip" ast-grep -d "$dir/bin"
           test "$("$dir/bin/ast-grep" --version)" = "ast-grep ${AST_GREP_VERSION}"
@@ -95,7 +97,10 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-          components: llvm-tools-preview
+          components: llvm-tools-preview, clippy
+
+      - name: Check macOS-specific code
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Install coverage tools
         uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
