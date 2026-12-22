@@ -99,11 +99,13 @@ impl Run {
         };
         stage("total", &[start]);
         stage("database_open", &[start, "complete"]);
+        stage("model_load_probe", &[start]);
         stage(
             "enumeration",
             &[start, "complete; unavailable roots reported separately"],
         );
-        stage("model_load_probe", &[start, probe]);
+        stage("model_load_probe_wait", &[start, "complete"]);
+        stage("model_load_probe", &[probe]);
         stage("fts_transaction", &[start]);
         stage("index_prepare", &[start, "complete"]);
         stage(
@@ -143,7 +145,7 @@ fn index_announces_its_work_in_order_and_each_commit_is_visible_to_another_reade
         let writer_path = path.clone();
         let (model_awaited, awaiting) = mpsc::channel();
         let (observer, lines) = recording_with(move |_, line| {
-            if line.starts_with("index: model_load_probe: started") {
+            if line.starts_with("index: model_load_probe_wait: started") {
                 model_awaited.send(()).unwrap();
             }
             let Some((stage, _)) = line
@@ -201,7 +203,9 @@ fn index_announces_its_work_in_order_and_each_commit_is_visible_to_another_reade
         if let Ok(output) = &outcome {
             let snapshot = &output.data["observations"];
             assert_eq!(observed, snapshot.to_string());
-            assert!(snapshot["seconds"]["model_load_probe"].as_f64().unwrap() >= 0.020);
+            for key in ["model_load_probe", "model_load_probe_wait"] {
+                assert!(snapshot["seconds"][key].as_f64().unwrap() >= 0.020, "{key}");
+            }
             if kind != Run::Unavailable {
                 let appended = u64::from(kind == Run::Appended);
                 let first = u64::from(kind == Run::First);
@@ -266,4 +270,37 @@ fn interactive_progress_tracks_each_stages_units_and_preserves_the_saved_counts(
     let out = logs.run_observed(true, mock_loader, observer).unwrap();
     assert_eq!(out.data["observations"]["counts"]["chunks_saved"], 1);
     assert_eq!(out.data["embedded"], 1);
+}
+
+#[test]
+fn model_time_covers_the_whole_load_and_the_wait_covers_only_what_indexing_waited_for() {
+    let logs = SessionLogs::new("claude", "session.jsonl");
+    let (loaded, awaiting) = mpsc::channel();
+    let (observer, lines) = recording_with(move |_, line| {
+        if line.starts_with("index: enumeration: complete") {
+            awaiting.recv_timeout(Duration::from_secs(30)).unwrap();
+            thread::sleep(Duration::from_millis(500));
+        }
+    });
+    let model = move || {
+        thread::sleep(Duration::from_millis(200));
+        loaded.send(()).unwrap();
+        mock_loader()
+    };
+    let output = logs.run_observed(false, model, observer).unwrap();
+    let seconds = &output.data["observations"]["seconds"];
+    let of = |key: &str| seconds[key].as_f64().unwrap_or_default();
+    assert!(of("model_load_probe") >= 0.2, "{seconds}");
+    assert!(of("total") - of("model_load_probe") > 0.25, "{seconds}");
+    assert!(
+        of("model_load_probe_wait") < of("model_load_probe"),
+        "{seconds}"
+    );
+    for (key, state) in [
+        ("model_load_probe", "ready"),
+        ("model_load_probe_wait", "complete"),
+    ] {
+        let line = format!("index: {key}: {state} ({:.6}s)", of(key));
+        assert!(lines.borrow().contains(&line), "{line}");
+    }
 }

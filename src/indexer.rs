@@ -22,7 +22,8 @@ use scan::{LogPresence, ScanCoverage, collect_sources};
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, iter, thread};
 
 use anyhow::{Context, Result};
@@ -413,15 +414,22 @@ fn index_all(
     ];
 
     let (existing, force) = (ctx.existing, ctx.force);
+    let parsing = Mutex::new(Duration::ZERO);
+    let mut parse_wait = Duration::ZERO;
     let read = |(fpath, source): &scan::LogInput| {
-        read_log(existing, force, fpath, || parse_log(fpath, *source, None))
+        read_log(existing, force, fpath, || {
+            let start = Instant::now();
+            let parsed = parse_log(fpath, *source, None);
+            *parsing.lock().unwrap() += start.elapsed();
+            parsed
+        })
     };
-    thread::scope(|scope| -> Result<()> {
+    let outcome = thread::scope(|scope| -> Result<()> {
         let mut parsed = read_ahead(scope, sources, &read);
         let logs = iter::from_fn(|| {
             let waiting = Instant::now();
             let log = parsed.next();
-            observer.add_seconds("parse", waiting.elapsed().as_secs_f64());
+            parse_wait += waiting.elapsed();
             log
         });
         for (position, ((fpath, source), log)) in sources.iter().zip(logs).enumerate() {
@@ -443,7 +451,10 @@ fn index_all(
             stage.progress(position + 1, sources.len());
         }
         Ok(())
-    })?;
+    });
+    observer.add_seconds("parse_wait", parse_wait.as_secs_f64());
+    observer.add_seconds("parse", parsing.into_inner().unwrap().as_secs_f64());
+    outcome?;
 
     stage.finish("processed; awaiting FTS transaction commit");
     if sources.is_empty() {
@@ -524,7 +535,7 @@ pub(crate) fn index_from_dirs_observed(
     fts.finish("committed");
     observer.add_seconds(
         "fts_excluding_parse",
-        (observer.seconds("fts_transaction") - observer.seconds("parse")).max(0.0),
+        (observer.seconds("fts_transaction") - observer.seconds("parse_wait")).max(0.0),
     );
     let optimize = observer.stage("fts_finalize");
     let bulk_run = opts.force || indexed >= BULK_RUN_MIN_FILES;
