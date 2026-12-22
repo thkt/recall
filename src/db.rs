@@ -162,7 +162,9 @@ fn create_schema(conn: &mut Connection) -> Result<()> {
             generation INTEGER NOT NULL DEFAULT 0,
             embedded INTEGER NOT NULL DEFAULT 0
         );
-        CREATE INDEX IF NOT EXISTS idx_qa_chunks_session ON qa_chunks(session_id);"
+        CREATE INDEX IF NOT EXISTS idx_qa_chunks_session ON qa_chunks(session_id);
+        CREATE INDEX IF NOT EXISTS idx_qa_chunks_embedded ON qa_chunks(session_id)
+            WHERE embedded = 1;"
     ))?;
 
     create_generation_tracking(conn)?;
