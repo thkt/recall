@@ -117,17 +117,39 @@ fn a_table_with_another_distance_is_left_to_the_vec0_query() {
 }
 
 #[test]
-fn a_missing_or_shortened_vector_block_is_an_error_instead_of_fewer_results() {
+fn a_damaged_vector_block_is_an_error_instead_of_fewer_results() {
+    let keep = |slots: usize| {
+        format!(
+            "UPDATE vec_chunks_chunks SET validity = substr(validity, 1, {slots} / 8), rowids = substr(rowids, 1, {slots} * 8) WHERE chunk_id = 1;
+             UPDATE vec_chunks_vector_chunks00 SET vectors = substr(vectors, 1, {slots} * {EMBEDDING_DIMS}) WHERE rowid = 1"
+        )
+    };
     for damage in [
-        "DELETE FROM vec_chunks_vector_chunks00 WHERE rowid = 2",
-        "UPDATE vec_chunks_vector_chunks00 SET vectors = substr(vectors, 1, 5120) WHERE rowid = 2",
+        "DELETE FROM vec_chunks_vector_chunks00 WHERE rowid = 1",
+        "UPDATE vec_chunks_vector_chunks00 SET vectors = substr(vectors, 1, 5120) WHERE rowid = 1",
+        "UPDATE vec_chunks_chunks SET rowids = CAST(rowids || x'00' AS BLOB) WHERE chunk_id = 1",
+        "UPDATE vec_chunks_chunks SET validity = substr(validity, 1, 64) WHERE chunk_id = 1",
+        &keep(512),
+        &keep(0),
     ] {
         let (_dir, conn) = setup_test_db();
         let tx = conn.unchecked_transaction().unwrap();
-        store_chunks(&tx, 1..=1025);
+        store_chunks(&tx, 1..=20);
         tx.batch(damage);
         tx.commit().unwrap();
         let nearest = NearestChunks::new(&conn, &unfiltered(), vector(0), 0);
         assert!(nearest.first(10).is_err(), "{damage}");
     }
+}
+
+#[test]
+fn a_chunk_whose_row_is_gone_is_left_out() {
+    let (_dir, conn) = setup_test_db();
+    store_chunks(&conn, 1..=3);
+    let nearest = NearestChunks::new(&conn, &unfiltered(), vector(0), 0);
+    conn.batch("DELETE FROM qa_chunks WHERE id = 2");
+    assert_eq!(
+        squared_distances(nearest.first(3).unwrap()),
+        squared_distances(nearest.query_vec0(3).unwrap())
+    );
 }

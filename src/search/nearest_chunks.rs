@@ -2,13 +2,15 @@ use std::collections::HashSet;
 use std::iter;
 
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, params_from_iter, types::Value};
+use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value};
 use tracing::debug;
 
 use super::{SearchOptions, VecHit, filter::SessionQuery};
-use crate::db::{embedded_chunks, read_rows, table_def, vec_chunks_def};
+use crate::db::{collect_present, embedded_chunks, read_rows, table_def, vec_chunks_def};
 use crate::embedder::quantize_int8;
 use crate::embedding::EMBEDDING_DIMS;
+
+const BLOCK_SLOTS: usize = 1024;
 
 pub(super) struct NearestChunks<'a> {
     conn: &'a Connection,
@@ -49,15 +51,12 @@ impl<'a> NearestChunks<'a> {
         let mut session = self
             .conn
             .prepare("SELECT session_id FROM qa_chunks WHERE id = ?1")?;
-        let mut hits: Vec<VecHit> = scanned
-            .iter()
-            .take(k)
-            .map(|chunk| {
-                let session_id = session.query_row([chunk.id], |row| row.get(0))?;
-                let distance = f64::from(chunk.squared_distance).sqrt();
-                Ok((session_id, chunk.id, distance))
-            })
-            .collect::<Result<_>>()?;
+        let mut hits: Vec<VecHit> = collect_present(scanned.iter().take(k).map(|chunk| {
+            let distance = f64::from(chunk.squared_distance).sqrt();
+            session
+                .query_row([chunk.id], |row| Ok((row.get(0)?, chunk.id, distance)))
+                .optional()
+        }))?;
         hits.sort_by(|a, b| {
             a.2.total_cmp(&b.2)
                 .then_with(|| (&a.0, a.1).cmp(&(&b.0, b.1)))
@@ -123,15 +122,13 @@ fn scan_vectors(
     )?;
     let mut blocks = blocks.query([])?;
     while let Some(block) = blocks.next()? {
-        let validity = block.get_ref(0)?.as_blob()?;
-        let (ids, _) = block.get_ref(1)?.as_blob()?.as_chunks();
-        let (vectors, _) = block.get_ref(2)?.as_blob()?.as_chunks();
-        ensure!(
-            ids.len() == vectors.len() && ids.len() == validity.len() * 8,
-            "vector block sizes do not match"
-        );
+        let validity: &[u8; BLOCK_SLOTS / 8] = block.get_ref(0)?.as_blob()?.try_into()?;
+        let ids: &[u8; BLOCK_SLOTS * 8] = block.get_ref(1)?.as_blob()?.try_into()?;
+        let vectors: &[u8; BLOCK_SLOTS * EMBEDDING_DIMS] =
+            block.get_ref(2)?.as_blob()?.try_into()?;
+        let slots = iter::zip(ids.as_chunks().0, vectors.as_chunks().0);
         // why-not: slots are read backwards because vec0 prefers the later slot of a block on a tie
-        for (slot, (&id, vector)) in iter::zip(ids, vectors).enumerate().rev() {
+        for (slot, (&id, vector)) in slots.enumerate().rev() {
             let id = i64::from_ne_bytes(id);
             if validity[slot / 8] >> (slot % 8) & 1 == 1 && searchable.contains(&id) {
                 scanned.push(ScannedChunk {
