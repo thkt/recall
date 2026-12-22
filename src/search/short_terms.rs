@@ -1,14 +1,16 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, params_from_iter};
 use tracing::debug;
 
-use crate::db::{message_tail, read_scalar};
+use crate::db::{json_ids, message_tail, read_rows, read_scalar};
 use crate::fts_query::{KeywordQuery, fts_quote, has_trigram, is_word};
 
 const MAX_CLAUSE_TERMS: usize = 16;
 const MAX_NARROWED_TERMS: usize = 256;
+const MAX_CLAUSES_READ: usize = 3;
+const MESSAGES_PER_CANDIDATE: i64 = 4;
 
-struct Candidates {
-    size: i64,
+struct Lookup {
+    uses: i64,
     selects: Vec<&'static str>,
     params: Vec<String>,
 }
@@ -24,12 +26,10 @@ pub(super) fn narrow_scan(conn: &Connection, query: &KeywordQuery) -> KeywordQue
     } = &mut query
         && params.len() <= MAX_NARROWED_TERMS
     {
-        match smallest_candidates(conn, clauses) {
-            Ok(Some(mut candidates)) => {
-                let rows = candidates.selects.join(" UNION ALL ");
-                *predicate = format!("rowid IN ({rows}) AND ({predicate})");
-                candidates.params.append(params);
-                *params = candidates.params;
+        match rare_candidates(conn, clauses) {
+            Ok(Some(ids)) => {
+                *predicate = format!("rowid IN (SELECT value FROM json_each(?)) AND ({predicate})");
+                params.insert(0, json_ids(ids.iter()));
             }
             Ok(None) => {}
             Err(error) => debug!(%error, "short terms are matched by reading every message"),
@@ -38,41 +38,63 @@ pub(super) fn narrow_scan(conn: &Connection, query: &KeywordQuery) -> KeywordQue
     query
 }
 
-fn smallest_candidates(
+fn rare_candidates(
     conn: &Connection,
     clauses: &[Vec<String>],
-) -> rusqlite::Result<Option<Candidates>> {
+) -> rusqlite::Result<Option<Vec<i64>>> {
     let messages = read_scalar::<Option<i64>>(
         conn,
-        "SELECT max(id) FROM messages_content WHERE EXISTS (
+        "SELECT CASE WHEN EXISTS (
             SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_tail'
-         )",
+         ) THEN (SELECT count(*) FROM messages_docsize) END",
         [],
     )?;
-    let Some(mut limit) = messages else {
+    let Some(messages) = messages else {
         return Ok(None);
     };
     conn.execute_batch(
         "CREATE VIRTUAL TABLE IF NOT EXISTS temp.trigram_counts USING fts5vocab(main, messages, row);
          CREATE VIRTUAL TABLE IF NOT EXISTS temp.trigram_uses USING fts5vocab(main, messages, instance);",
     )?;
-    let mut smallest = None;
+    let mut lookups = Vec::new();
+    let limit = messages / MESSAGES_PER_CANDIDATE;
+    let mut best = messages;
     for clause in clauses {
-        if let Some(candidates) = clause_candidates(conn, clause, limit)? {
-            limit = candidates.size;
-            smallest = Some(candidates);
+        let budget = if clause.iter().any(|term| has_trigram(term)) {
+            best
+        } else {
+            messages
+        };
+        if let Some(lookup) = clause_lookup(conn, clause, budget, limit)? {
+            best = best.min(lookup.uses);
+            lookups.push(lookup);
         }
     }
-    Ok(smallest)
+    lookups.sort_by_key(|lookup| lookup.uses);
+    for lookup in lookups.into_iter().take(MAX_CLAUSES_READ) {
+        let sql = format!(
+            "SELECT DISTINCT * FROM ({}) LIMIT {limit} + 1",
+            lookup.selects.join(" UNION ALL ")
+        );
+        let ids: Vec<i64> = read_rows(conn, &sql, params_from_iter(lookup.params), |row| {
+            row.get(0)
+        })?;
+        let found = ids.len() as i64;
+        if found <= limit {
+            return Ok(Some(ids));
+        }
+    }
+    Ok(None)
 }
 
-fn clause_candidates(
+fn clause_lookup(
     conn: &Connection,
     clause: &[String],
+    budget: i64,
     limit: i64,
-) -> rusqlite::Result<Option<Candidates>> {
-    let mut candidates = Candidates {
-        size: 0,
+) -> rusqlite::Result<Option<Lookup>> {
+    let mut lookup = Lookup {
+        uses: 0,
         selects: Vec::new(),
         params: Vec::new(),
     };
@@ -80,21 +102,36 @@ fn clause_candidates(
         return Ok(None);
     }
     for term in clause {
-        let left = limit - candidates.size;
+        let left = budget - lookup.uses;
         if has_trigram(term) {
             let phrase = fts_quote(term);
-            candidates.size += read_scalar::<i64>(
+            lookup.uses += read_scalar::<i64>(
                 conn,
                 "SELECT count(*) FROM (SELECT 1 FROM messages WHERE text MATCH ?1 LIMIT ?2 + 1)",
                 (&phrase, left),
             )?;
-            candidates
+            lookup
                 .selects
                 .push("SELECT rowid FROM messages WHERE text MATCH ?");
-            candidates.params.push(phrase);
+            lookup.params.push(phrase);
         } else if let Some((first, end)) = trigram_range(term) {
-            candidates.size += count_uses(conn, &first, &end, left)?;
-            candidates.selects.push(concat!(
+            lookup.uses += count_uses(conn, &first, &end, left)?;
+            if first.chars().count() == 2 && lookup.uses <= budget {
+                let tails = read_scalar::<i64>(
+                    conn,
+                    concat!(
+                        "SELECT count(*) FROM (SELECT 1 FROM messages_content WHERE ",
+                        message_tail!(),
+                        " = ?1 LIMIT ?2 + 1)"
+                    ),
+                    (&first, limit.min(budget - lookup.uses)),
+                )?;
+                if tails > limit {
+                    return Ok(None);
+                }
+                lookup.uses += tails;
+            }
+            lookup.selects.push(concat!(
                 "SELECT doc FROM temp.trigram_uses WHERE term >= ? AND term < ? AND col = 'text'
                  UNION ALL SELECT id FROM messages_content WHERE ",
                 message_tail!(),
@@ -102,15 +139,15 @@ fn clause_candidates(
                 message_tail!(),
                 " LIKE '%' || ? || '%'"
             ));
-            candidates.params.extend([first.clone(), end, first]);
+            lookup.params.extend([first.clone(), end, first]);
         } else {
             return Ok(None);
         }
-        if candidates.size > limit {
+        if lookup.uses > budget {
             return Ok(None);
         }
     }
-    Ok(Some(candidates))
+    Ok(Some(lookup))
 }
 
 fn trigram_range(term: &str) -> Option<(String, String)> {

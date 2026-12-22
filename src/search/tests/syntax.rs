@@ -562,3 +562,20 @@ fn turn_search_resets_on_unmatched_questions_and_preserves_reply_scores() {
         assert_eq!(hits.sessions["active"].row, best);
     }
 }
+
+#[test]
+fn batched_short_branches_scan_once_without_building_trigram_candidates() {
+    let (_dir, conn) = db_with_messages(&[("a", "認 db"), ("b", "認 io"), ("c", "認")]);
+    let Query::Text { keyword, .. } = Query::parse(Some("(認 AND db) OR (認 AND io)")).unwrap()
+    else {
+        panic!("expected a text query");
+    };
+    assert_eq!(keyword.len(), 2);
+    let mut hits = TextHits::default();
+    hits.collect_matches(&conn, &keyword, None);
+    assert!(hits.first_error.is_none());
+    assert_eq!(hits.sessions.len(), 2);
+    assert_eq!(hits.sessions["a"].branch, 0);
+    assert_eq!(hits.sessions["b"].branch, 1);
+    conn.assert_count("temp.sqlite_master WHERE name = 'trigram_uses'", 0);
+}
