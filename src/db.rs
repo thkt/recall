@@ -74,7 +74,7 @@ pub(crate) use schema::Refusal;
 pub(crate) use schema::{REINDEX_SEPARATELY, SchemaState, require_supported_schema, schema_state};
 
 #[allow(unsafe_code)]
-fn ensure_sqlite_vec() -> anyhow::Result<()> {
+fn ensure_sqlite_vec() -> Result<()> {
     static REGISTER: OnceLock<i32> = OnceLock::new();
     let code = *REGISTER.get_or_init(|| unsafe {
         sqlite3_auto_extension(Some(transmute::<*const (), RawAutoExtension>(

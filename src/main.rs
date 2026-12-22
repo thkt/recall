@@ -27,15 +27,15 @@ use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::commands::report_model_load;
-use crate::model::{ModelHost, download_and_verify_model};
-use crate::runtime::init_subscriber;
 use anyhow::Result;
 use clap::error::ErrorKind as ClapErrorKind;
 use clap::{Parser, Subcommand};
 
+use crate::commands::report_model_load;
 use crate::envelope::CommandOutput;
 use crate::error::{ErrorCode, RecallError};
+use crate::model::{ModelHost, download_and_verify_model};
+use crate::runtime::init_subscriber;
 
 const LOG_FILTER_VERBOSE: &str = "recall=info";
 const LOG_FILTER_DEFAULT: &str = "recall=warn";

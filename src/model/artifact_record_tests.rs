@@ -1,13 +1,14 @@
 use super::*;
-use crate::commands::index::index_embedder;
-use crate::commands::open_or_create_db;
+use crate::commands::{index::index_embedder, open_or_create_db};
 use crate::embedding::Embed;
-use crate::model::tests::{FakeHost, no_recover};
-use crate::model::{ModelHost, cache, sha256_hex};
-use crate::test_support::files::write;
-use crate::test_support::permissions::temporary_mode;
-use crate::test_support::rewrite_with_mtime;
-use crate::test_support::{expected_s1, failing_model, seed_healthy_index};
+use crate::model::{
+    ModelHost, cache, sha256_hex,
+    tests::{FakeHost, no_recover},
+};
+use crate::test_support::{
+    expected_s1, failing_model, files::write, permissions::temporary_mode, rewrite_with_mtime,
+    seed_healthy_index,
+};
 use crate::{dispatch, parse_cli};
 use crossbeam_utils::atomic::AtomicCell;
 use std::sync::Arc;

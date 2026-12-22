@@ -1,9 +1,7 @@
-use crate::test_support::QUANTIZATION_CASES;
 #[path = "../../tests/support/child.rs"]
 mod child;
 mod embedded_states;
 
-use crate::test_support::TestSql as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -11,8 +9,9 @@ use super::*;
 use crate::db::{open_db, read_tuples, setup_test_db};
 use crate::embedding::{EMBEDDING_DIMS, EmbedError};
 use crate::index_observer::{recording, recording_with, stable_lines};
-use crate::test_support::read_column;
-use crate::test_support::{seed_text_vector, seed_unrecorded_vector};
+use crate::test_support::{
+    QUANTIZATION_CASES, TestSql as _, read_column, seed_text_vector, seed_unrecorded_vector,
+};
 use std::{cell::RefCell, rc::Rc};
 
 pub(crate) fn embed_pending(conn: &mut Connection, embedder: &dyn Embed) -> Result<EmbedResult> {

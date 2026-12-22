@@ -1,10 +1,8 @@
 use itertools::Itertools;
 use serde_json::Value;
 
-use super::is_uuid;
+use super::{ParseResult, Role, is_uuid, read_first_string, update_earliest};
 use crate::date::parse_calendar_date;
-
-use super::{ParseResult, Role, read_first_string, update_earliest};
 
 pub(super) const SKIP_MARKERS: &[&str] = &[
     "<user_instructions>",

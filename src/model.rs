@@ -21,8 +21,8 @@ use std::{
 mod artifact_record;
 mod cache;
 mod digest;
-pub(crate) use digest::hash_file;
-use digest::sha256_hex;
+pub(crate) use digest::digest_hex;
+use digest::{hash_file, sha256_hex};
 mod record;
 use artifact_record::resolve_artifacts;
 pub(crate) use artifact_record::{ArtifactCheck, ResolvedArtifacts};

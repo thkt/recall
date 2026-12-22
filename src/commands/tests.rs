@@ -1,8 +1,7 @@
-use crate::test_support::TestSql as _;
 use std::{fs, sync::Arc};
 
 use super::*;
-use crate::test_support::{counts::MISSING_MODEL_NOTE, mock_loader};
+use crate::test_support::{TestSql as _, counts::MISSING_MODEL_NOTE, mock_loader};
 
 #[test]
 fn new_indexes_are_owner_only_and_reopening_keeps_their_permissions() {

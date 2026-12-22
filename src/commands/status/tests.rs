@@ -1,9 +1,9 @@
 use crate::commands::open_or_create_db;
-use crate::test_support::TestSql as _;
-use crate::test_support::{bare_empty_db, seed_text_vector, seed_unrecorded_vector};
 
 use super::*;
-use crate::test_support::counts::status_report;
+use crate::test_support::{
+    TestSql as _, bare_empty_db, counts::status_report, seed_text_vector, seed_unrecorded_vector,
+};
 
 #[test]
 fn status_counts_chunks_marked_embedded_and_reports_model_availability_independently() {

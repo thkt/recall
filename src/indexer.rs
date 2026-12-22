@@ -1,4 +1,3 @@
-use crate::db::{chunk_pending, execute_rows, read_rows, read_scalar};
 mod chunk_state;
 mod chunker;
 mod chunks;
@@ -29,7 +28,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use tracing::info;
 
 use crate::classify::{is_automated, session_label};
-use crate::db::{ChunkRemoval, EMPTY_MESSAGE_RANGE};
+use crate::db::{
+    ChunkRemoval, EMPTY_MESSAGE_RANGE, chunk_pending, execute_rows, read_rows, read_scalar,
+};
 use crate::index_observer::Observer;
 use crate::parser::{Message, ParseResult, Role, Source, parse_log};
 
@@ -286,12 +287,12 @@ fn upsert_session(
 fn index_file_with_parser(
     ctx: &IndexContext,
     fpath: &Path,
-    source: &Source,
+    source: Source,
     stats: &mut ReuseStats,
     parse: impl FnOnce(&Path, Source) -> Result<Option<ParseResult>>,
 ) -> Result<IndexOutcome> {
     let (Some(fpath_str), Some(before)) = (fpath.to_str(), resolve_file_stamp(fpath)) else {
-        save_read_error(ctx.tx, fpath, *source)?;
+        save_read_error(ctx.tx, fpath, source)?;
         return Ok(IndexOutcome::Failed);
     };
     let previous = ctx.existing.get(fpath_str);
@@ -317,15 +318,15 @@ fn index_file_with_parser(
         }
     }
 
-    let mut parsed = match parse(fpath, *source) {
+    let mut parsed = match parse(fpath, source) {
         Ok(Some(parsed)) => parsed,
         Ok(None) => return Ok(IndexOutcome::Empty),
         Err(_) => {
-            save_read_error(ctx.tx, fpath, *source)?;
+            save_read_error(ctx.tx, fpath, source)?;
             return Ok(IndexOutcome::Failed);
         }
     };
-    save_line_diagnostics(ctx.tx, fpath, *source, parsed.diagnostics)?;
+    save_line_diagnostics(ctx.tx, fpath, source, parsed.diagnostics)?;
 
     if parsed.messages.is_empty() {
         if !parsed.diagnostics.is_empty() {
@@ -373,7 +374,7 @@ fn index_all(
     ];
 
     for (position, (fpath, source)) in sources.iter().enumerate() {
-        let key = match index_file_with_parser(ctx, fpath, source, &mut reuse, |path, source| {
+        let key = match index_file_with_parser(ctx, fpath, *source, &mut reuse, |path, source| {
             let start = Instant::now();
             let parsed = parse_log(path, source, None);
             observer.add_seconds("parse", start.elapsed().as_secs_f64());

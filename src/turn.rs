@@ -1,6 +1,5 @@
-use crate::{ansi, error::RecallError};
+use crate::{ansi, error::RecallError, model::digest_hex};
 use anyhow::Result;
-use itertools::Itertools;
 use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::ops::RangeInclusive;
@@ -73,5 +72,5 @@ fn digest(
             hash.update(value);
         }
     }
-    Ok(found.then(|| format!("{:02x}", hash.finalize().iter().format(""))))
+    Ok(found.then(|| digest_hex(&hash.finalize())))
 }

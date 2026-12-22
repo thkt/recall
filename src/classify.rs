@@ -1,4 +1,3 @@
-use crate::db::read_scalar;
 use std::collections::BTreeMap;
 use std::fs::{File, Permissions, metadata};
 use std::io;
@@ -10,6 +9,7 @@ use anyhow::Result;
 use rusqlite::{Connection, ErrorCode, TransactionBehavior};
 
 use crate::ansi;
+use crate::db::read_scalar;
 use crate::error::RecallError;
 use crate::parser::{self, Source};
 
