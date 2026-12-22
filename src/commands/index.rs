@@ -1,5 +1,5 @@
-use std::env;
 use std::path::PathBuf;
+use std::{env, panic, thread};
 
 use anyhow::{Context, Result};
 use rusqlite::Connection;
@@ -129,7 +129,7 @@ fn index_output(
 pub(crate) fn index_and_report_observed(
     db_path: &Option<PathBuf>,
     opts: &indexer::IndexOptions,
-    load_embedder: impl FnOnce() -> EmbedderLoad,
+    load_embedder: impl FnOnce() -> EmbedderLoad + Send,
     observer: index_observer::Observer,
 ) -> Result<CommandOutput> {
     let pipeline = observer.stage("total");
@@ -138,20 +138,34 @@ pub(crate) fn index_and_report_observed(
     let mut conn = open_or_create_db(&path)?;
     opening.finish("complete");
 
-    let loading = observer.stage("model_load_probe");
-    let load_result = load_embedder().and_then(|embedder| {
-        embedder
-            .probe_document()
-            .map(|_| embedder)
-            .map_err(probe_failure("embedder inference probe: embed_document"))
-    });
-    loading.finish(if load_result.is_ok() {
-        "ready"
-    } else {
-        "unavailable; embedding deferred"
-    });
-
-    let stats = indexer::index_from_dirs_observed(&mut conn, opts, load_result.is_ok(), &observer)?;
+    let (stats, load_result) = thread::scope(|scope| -> Result<_> {
+        let loading = scope.spawn(|| {
+            load_embedder().and_then(|embedder| {
+                embedder
+                    .probe_document()
+                    .map(|_| embedder)
+                    .map_err(probe_failure("embedder inference probe: embed_document"))
+            })
+        });
+        let mut load_result = None;
+        let embed_capable = || {
+            let waiting = observer.stage("model_load_probe");
+            let loaded = loading
+                .join()
+                .unwrap_or_else(|payload| panic::resume_unwind(payload));
+            waiting.finish(if loaded.is_ok() {
+                "ready"
+            } else {
+                "unavailable; embedding deferred"
+            });
+            load_result.insert(loaded).is_ok()
+        };
+        let stats = indexer::index_from_dirs_observed(&mut conn, opts, embed_capable, &observer)?;
+        Ok((
+            stats,
+            load_result.context("the model load was not awaited")?,
+        ))
+    })?;
     observer.set_counts([("sessions_stored", stats.total_sessions)]);
     let skipped_roots = report_indexed_sessions(&stats, observer.detailed());
 

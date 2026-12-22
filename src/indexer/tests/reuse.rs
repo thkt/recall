@@ -238,7 +238,7 @@ fn reconciliation_rollback_and_failed_inference_preserve_reusable_work_for_resum
     write_conversation(path, &["stable\nanswer", "tail\nnew tail"]);
     conn.batch("CREATE TEMP TRIGGER fail_reconcile BEFORE UPDATE OF chunks_indexed ON sessions BEGIN SELECT RAISE(ABORT, 'reconciliation failed'); END;");
     assert_eq!(
-        index_from_dirs_observed(&mut conn, &opts, true, &Observer::default())
+        index_from_dirs_observed(&mut conn, &opts, || true, &Observer::default())
             .err()
             .map(|error| error.to_string())
             .as_deref(),

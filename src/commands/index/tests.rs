@@ -15,7 +15,7 @@ impl SessionLogs {
         self.tmp.path().join("recall.db")
     }
 
-    fn run(&self, force: bool, model: impl FnOnce() -> EmbedderLoad) -> CommandOutput {
+    fn run(&self, force: bool, model: impl FnOnce() -> EmbedderLoad + Send) -> CommandOutput {
         self.run_observed(force, model, index_observer::Observer::stderr())
             .unwrap()
     }
@@ -23,7 +23,7 @@ impl SessionLogs {
     pub(crate) fn run_observed(
         &self,
         force: bool,
-        model: impl FnOnce() -> EmbedderLoad,
+        model: impl FnOnce() -> EmbedderLoad + Send,
         observer: index_observer::Observer,
     ) -> Result<CommandOutput> {
         index_and_report_observed(&Some(self.db_path()), &self.opts(force), model, observer)
@@ -97,5 +97,22 @@ fn index_reports_failed_inference_keeps_searchable_text_and_retries_only_the_pen
         );
         index.db().assert_count("vec_chunks", saved as i64 + 1);
         assert_eq!(index.hits("quokka"), 1);
+    }
+}
+
+#[test]
+fn a_changed_log_keeps_its_embedded_version_searchable_until_the_model_is_available() {
+    let index = SessionLogs::new("claude", "s1.jsonl");
+    index.write("s1.jsonl", "quokka original");
+    index.embed_first();
+    index.write("s1.jsonl", "wombat replacement");
+    for (model, original, replacement) in [
+        (missing_model as fn() -> EmbedderLoad, 1, 0),
+        (mock_loader, 0, 1),
+    ] {
+        index.run(false, model);
+        assert_eq!(index.hits("quokka"), original);
+        assert_eq!(index.hits("wombat"), replacement);
+        index.db().assert_count("vec_chunks", 1);
     }
 }

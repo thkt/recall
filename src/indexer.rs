@@ -2,6 +2,7 @@ mod chunk_state;
 mod chunker;
 mod chunks;
 mod diagnostics;
+mod read_ahead;
 mod scan;
 
 #[cfg(test)]
@@ -13,15 +14,16 @@ pub use diagnostics::FileParseDiagnostics;
 use diagnostics::{
     cleanup_parse_diagnostics, load_parse_diagnostics, save_line_diagnostics, save_read_error,
 };
+use read_ahead::read_ahead;
 #[cfg(test)]
 pub(crate) use scan::SkippedReason;
 pub(crate) use scan::SkippedRoot;
 use scan::{LogPresence, ScanCoverage, collect_sources};
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::{fs, iter, thread};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -39,6 +41,20 @@ struct SessionEntry {
     source: Option<Source>,
     stored_stamp: Option<(f64, u64)>,
     chunks_indexed: Option<i64>,
+    read_error: bool,
+}
+
+impl SessionEntry {
+    fn is_current(&self, stamp: FileStamp) -> bool {
+        !self.read_error
+            && chunk_state::parser_is_current(self.chunks_indexed)
+            && self.stored_stamp.is_some_and(|(mtime, size)| {
+                size == stamp.size
+                    && stamp
+                        .mtime_secs()
+                        .is_some_and(|new| (mtime - new).abs() < 0.001)
+            })
+    }
 }
 
 pub struct IndexStats {
@@ -284,41 +300,65 @@ fn upsert_session(
     insert_session_files(ctx.tx, session_id, &parsed.scanned_files)
 }
 
-fn index_file_with_parser(
+enum LogRead {
+    Unreadable,
+    Unchanged,
+    Parsed {
+        result: Box<Result<Option<ParseResult>>>,
+        stable_stamp: Option<FileStamp>,
+    },
+}
+
+fn read_log(
+    existing: &HashMap<String, SessionEntry>,
+    force: bool,
+    fpath: &Path,
+    parse: impl FnOnce() -> Result<Option<ParseResult>>,
+) -> LogRead {
+    let (Some(fpath_str), Some(before)) = (fpath.to_str(), resolve_file_stamp(fpath)) else {
+        return LogRead::Unreadable;
+    };
+    if !force
+        && existing
+            .get(fpath_str)
+            .is_some_and(|entry| entry.is_current(before))
+    {
+        return LogRead::Unchanged;
+    }
+    let result = Box::new(parse());
+    LogRead::Parsed {
+        result,
+        stable_stamp: (resolve_file_stamp(fpath) == Some(before)).then_some(before),
+    }
+}
+
+fn index_log(
     ctx: &IndexContext,
     fpath: &Path,
     source: Source,
     stats: &mut ReuseStats,
-    parse: impl FnOnce(&Path, Source) -> Result<Option<ParseResult>>,
+    read: LogRead,
 ) -> Result<IndexOutcome> {
-    let (Some(fpath_str), Some(before)) = (fpath.to_str(), resolve_file_stamp(fpath)) else {
-        save_read_error(ctx.tx, fpath, source)?;
-        return Ok(IndexOutcome::Failed);
+    let (result, stable_stamp) = match read {
+        LogRead::Unreadable => {
+            save_read_error(ctx.tx, fpath, source)?;
+            return Ok(IndexOutcome::Failed);
+        }
+        LogRead::Unchanged => return Ok(IndexOutcome::Unchanged),
+        LogRead::Parsed {
+            result,
+            stable_stamp,
+        } => (result, stable_stamp),
     };
+    let fpath_str = fpath.to_str().context("parsed log path is not UTF-8")?;
     let previous = ctx.existing.get(fpath_str);
-    if let Some(entry) = previous {
-        if !ctx.force
-            && chunk_state::parser_is_current(entry.chunks_indexed)
-            && let Some((mtime, size)) = entry.stored_stamp
-            && size == before.size
-            && before
-                .mtime_secs()
-                .is_some_and(|new| (mtime - new).abs() < 0.001)
-            && !ctx
-                .tx
-                .prepare_cached(
-                    "SELECT 1 FROM parse_diagnostics WHERE file_path = ? AND read_error = 1",
-                )?
-                .exists([fpath_str])?
-        {
-            return Ok(IndexOutcome::Unchanged);
-        }
-        if ctx.preserves(&entry.session_id)? {
-            return Ok(IndexOutcome::Preserved(entry.session_id.clone()));
-        }
+    if let Some(entry) = previous
+        && ctx.preserves(&entry.session_id)?
+    {
+        return Ok(IndexOutcome::Preserved(entry.session_id.clone()));
     }
 
-    let mut parsed = match parse(fpath, source) {
+    let mut parsed = match *result {
         Ok(Some(parsed)) => parsed,
         Ok(None) => return Ok(IndexOutcome::Empty),
         Err(_) => {
@@ -352,7 +392,6 @@ fn index_file_with_parser(
         return Ok(IndexOutcome::Preserved(parsed.metadata.session_id));
     }
 
-    let stable_stamp = (resolve_file_stamp(fpath) == Some(before)).then_some(before);
     upsert_session(ctx, fpath_str, previous, stable_stamp, parsed, stats)?;
     Ok(IndexOutcome::Indexed)
 }
@@ -373,29 +412,38 @@ fn index_all(
         ("files_deferred", 0),
     ];
 
-    for (position, (fpath, source)) in sources.iter().enumerate() {
-        let key = match index_file_with_parser(ctx, fpath, *source, &mut reuse, |path, source| {
-            let start = Instant::now();
-            let parsed = parse_log(path, source, None);
-            observer.add_seconds("parse", start.elapsed().as_secs_f64());
-            parsed
-        })? {
-            IndexOutcome::Indexed => "files_updated",
-            IndexOutcome::Unchanged => "files_unchanged",
-            IndexOutcome::Empty => "files_empty",
-            IndexOutcome::Failed => "files_failed",
-            IndexOutcome::Preserved(session_id) => {
-                preserved.insert(session_id);
-                "files_deferred"
+    let (existing, force) = (ctx.existing, ctx.force);
+    let read = |(fpath, source): &scan::LogInput| {
+        read_log(existing, force, fpath, || parse_log(fpath, *source, None))
+    };
+    thread::scope(|scope| -> Result<()> {
+        let mut parsed = read_ahead(scope, sources, &read);
+        let logs = iter::from_fn(|| {
+            let waiting = Instant::now();
+            let log = parsed.next();
+            observer.add_seconds("parse", waiting.elapsed().as_secs_f64());
+            log
+        });
+        for (position, ((fpath, source), log)) in sources.iter().zip(logs).enumerate() {
+            let key = match index_log(ctx, fpath, *source, &mut reuse, log)? {
+                IndexOutcome::Indexed => "files_updated",
+                IndexOutcome::Unchanged => "files_unchanged",
+                IndexOutcome::Empty => "files_empty",
+                IndexOutcome::Failed => "files_failed",
+                IndexOutcome::Preserved(session_id) => {
+                    preserved.insert(session_id);
+                    "files_deferred"
+                }
+            };
+            if position == 0 {
+                observer.set_counts(FILE_COUNTS);
             }
-        };
-        if position == 0 {
-            observer.set_counts(FILE_COUNTS);
+            observer.add_count(key, 1);
+            observer.set_counts([("files_remaining", sources.len() - position - 1)]);
+            stage.progress(position + 1, sources.len());
         }
-        observer.add_count(key, 1);
-        observer.set_counts([("files_remaining", sources.len() - position - 1)]);
-        stage.progress(position + 1, sources.len());
-    }
+        Ok(())
+    })?;
 
     stage.finish("processed; awaiting FTS transaction commit");
     if sources.is_empty() {
@@ -406,30 +454,43 @@ fn index_all(
 
 pub(crate) const BULK_RUN_MIN_FILES: usize = 500;
 
+fn data_version(conn: &Connection) -> rusqlite::Result<i64> {
+    read_scalar(conn, "PRAGMA main.data_version", [])
+}
+
+fn enumerate(opts: &IndexOptions, observer: &Observer) -> ScanCoverage {
+    let enumeration = observer.stage("enumeration");
+    let scan = collect_sources(opts);
+    let files = scan.inputs.len();
+    observer.set_counts([
+        ("files_discovered", files),
+        ("files_remaining", files),
+        ("files_updated_committed", 0),
+    ]);
+    enumeration.finish("complete; unavailable roots reported separately");
+    info!(count = files, "Found source files");
+    scan
+}
+
 pub(crate) fn index_from_dirs_observed(
     conn: &mut Connection,
     opts: &IndexOptions,
-    embed_capable: bool,
+    embed_capable: impl FnOnce() -> bool,
     observer: &Observer,
 ) -> Result<IndexStats> {
     let start = Instant::now();
+
+    let version = data_version(conn)?;
+    let mut scan = enumerate(opts, observer);
+    let embed_capable = embed_capable();
 
     let fts = observer.stage("fts_transaction");
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .context("Failed to begin transaction")?;
-
-    let enumeration = observer.stage("enumeration");
-    let scan = collect_sources(opts);
-    let sources = &scan.inputs;
-    observer.set_counts([
-        ("files_discovered", sources.len()),
-        ("files_remaining", sources.len()),
-        ("files_updated_committed", 0),
-    ]);
-    enumeration.finish("complete; unavailable roots reported separately");
-
-    info!(count = sources.len(), "Found source files");
+    if data_version(&tx)? != version {
+        scan = enumerate(opts, observer);
+    }
 
     let preparation = observer.stage("index_prepare");
     let existing = load_existing_sessions(&tx)?;
@@ -446,7 +507,7 @@ pub(crate) fn index_from_dirs_observed(
         force: opts.force,
         embed_capable,
     };
-    let (reuse, preserved) = index_all(&ctx, sources, observer)?;
+    let (reuse, preserved) = index_all(&ctx, &scan.inputs, observer)?;
     let skipped_roots = reconcile_unseen_sessions(&tx, &existing, &scan, &preserved)?;
     let unresolved_files = cleanup_parse_diagnostics(&tx, &scan)?;
     tx.commit().context("Failed to commit transaction")?;
@@ -519,7 +580,9 @@ fn reconcile_unseen_sessions(
 fn load_existing_sessions(conn: &Connection) -> Result<HashMap<String, SessionEntry>> {
     Ok(read_rows(
         conn,
-        "SELECT file_path, session_id, source, mtime, file_size, chunks_indexed FROM sessions",
+        "SELECT s.file_path, s.session_id, s.source, s.mtime, s.file_size, s.chunks_indexed,
+                d.read_error IS 1
+         FROM sessions s LEFT JOIN parse_diagnostics d ON d.file_path = s.file_path",
         [],
         |row| {
             let source: String = row.get(2)?;
@@ -533,6 +596,7 @@ fn load_existing_sessions(conn: &Connection) -> Result<HashMap<String, SessionEn
                     source: Source::from_db(&source),
                     stored_stamp: row.get::<_, Option<f64>>(3)?.zip(size),
                     chunks_indexed: row.get(5)?,
+                    read_error: row.get(6)?,
                 },
             ))
         },

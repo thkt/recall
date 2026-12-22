@@ -129,7 +129,7 @@ fn only_supported_session_logs_are_indexed_and_a_broken_codex_frame_keeps_its_ow
             diagnostics.push(diagnostic(&corrupt, Source::Codex, [0; 3], true));
         }
         let observer = Observer::default();
-        let scan = index_from_dirs_observed(&mut conn, &opts, true, &observer).unwrap();
+        let scan = index_from_dirs_observed(&mut conn, &opts, || true, &observer).unwrap();
         let counts = &observer.snapshot()["counts"];
         assert_eq!(counts["files_discovered"], 2 + usize::from(broken));
         scan.assert_sessions(2, 0, 2);
@@ -342,7 +342,7 @@ fn a_rewritten_archive_log_can_replace_only_the_session_it_still_owns() {
         fs::write(&archive, case.body).unwrap();
 
         let observer = Observer::default();
-        let stats = index_from_dirs_observed(&mut conn, &opts, true, &observer).unwrap();
+        let stats = index_from_dirs_observed(&mut conn, &opts, || true, &observer).unwrap();
         assert_eq!(stats.indexed, case.updated);
         assert_eq!(
             observer.snapshot()["counts"]["files_empty"],
