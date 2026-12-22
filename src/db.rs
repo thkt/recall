@@ -108,6 +108,13 @@ macro_rules! chunk_pending {
 }
 pub(crate) use chunk_pending;
 
+macro_rules! message_tail {
+    () => {
+        "(CASE WHEN instr(CAST(c2 AS BLOB), x'00') THEN NULL ELSE substr(c2, -2) END)"
+    };
+}
+pub(crate) use message_tail;
+
 macro_rules! embedded_chunks {
     () => {
         "SELECT id FROM qa_chunks WHERE embedded = 1"
@@ -152,6 +159,7 @@ fn create_schema(conn: &mut Connection) -> Result<()> {
             tokenize='{FTS_TOKENIZER}'
         );
         CREATE INDEX IF NOT EXISTS idx_messages_session ON messages_content(c0);
+        CREATE INDEX IF NOT EXISTS idx_messages_tail ON messages_content({});
         CREATE TABLE IF NOT EXISTS qa_chunks (
             id INTEGER PRIMARY KEY,
             session_id TEXT NOT NULL,
@@ -164,7 +172,8 @@ fn create_schema(conn: &mut Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_qa_chunks_session ON qa_chunks(session_id);
         CREATE INDEX IF NOT EXISTS idx_qa_chunks_embedded ON qa_chunks(session_id)
-            WHERE embedded = 1;"
+            WHERE embedded = 1;",
+        message_tail!()
     ))?;
 
     create_generation_tracking(conn)?;

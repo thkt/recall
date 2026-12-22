@@ -3,6 +3,7 @@ use std::collections::HashMap;
 
 use rusqlite::{Connection, limits::Limit, types::ValueRef};
 
+use super::short_terms::narrow_scan;
 use crate::db::json_ids;
 
 pub(super) struct TextHit {
@@ -52,7 +53,14 @@ impl TextHits {
         question: Option<&str>,
     ) {
         let ranked = queries.iter().all(KeywordQuery::ranked);
-        let question = question.map(KeywordQuery::literal);
+        let narrowed: Vec<_>;
+        let queries = if question.is_some() {
+            queries
+        } else {
+            narrowed = queries.iter().map(|q| narrow_scan(conn, q)).collect();
+            &narrowed
+        };
+        let question = question.map(|text| narrow_scan(conn, &KeywordQuery::literal(text)));
         let shared = ranked && queries.len() > 1 && question.is_some();
         let (scope, values) = question
             .as_ref()
@@ -78,7 +86,8 @@ impl TextHits {
         conn: &Connection,
         terms: &[KeywordQuery],
     ) -> rusqlite::Result<()> {
-        let (anchor, values) = terms[0].condition();
+        let anchor = narrow_scan(conn, &terms[0]);
+        let (anchor, values) = anchor.condition();
         let mut args = values.collect::<Vec<_>>();
         let mut hits = vec!["SELECT id, 1 AS mask, score FROM anchor".to_owned()];
         let mut short = Vec::new();

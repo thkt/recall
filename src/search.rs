@@ -22,6 +22,7 @@ pub(crate) mod filter;
 mod excerpt;
 mod hybrid;
 mod message_sessions;
+mod short_terms;
 
 use filter::SessionQuery;
 use hybrid::{Candidate, rrf_merge_sessions};
