@@ -178,7 +178,10 @@ fn create_schema(conn: &mut Connection) -> Result<()> {
 
     create_generation_tracking(conn)?;
 
-    conn.execute_batch(&vec_chunks_table_sql())?;
+    conn.execute_batch(&format!(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS {}",
+        vec_chunks_def()
+    ))?;
 
     conn.execute_batch(concat!(
         "CREATE INDEX IF NOT EXISTS idx_qa_chunks_pending ON qa_chunks(id) WHERE ",
@@ -187,10 +190,8 @@ fn create_schema(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-fn vec_chunks_table_sql() -> String {
-    format!(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0(embedding INT8[{EMBEDDING_DIMS}]);"
-    )
+pub(crate) fn vec_chunks_def() -> String {
+    format!("vec_chunks USING vec0(embedding INT8[{EMBEDDING_DIMS}])")
 }
 
 fn create_generation_tracking(conn: &mut Connection) -> Result<()> {

@@ -11,8 +11,7 @@ use itertools::{Either, Itertools};
 use rusqlite::Connection;
 use tracing::warn;
 
-use crate::db::{embedded_chunks, json_ids, read_rows, read_scalar, table_def};
-use crate::embedder::quantize_int8;
+use crate::db::{embedded_chunks, json_ids, read_scalar, table_def};
 use crate::error::RecallError;
 use crate::model;
 use crate::parser::{SessionData, Source};
@@ -22,11 +21,12 @@ pub(crate) mod filter;
 mod excerpt;
 mod hybrid;
 mod message_sessions;
+mod nearest_chunks;
 mod short_terms;
 
-use filter::SessionQuery;
 use hybrid::{Candidate, rrf_merge_sessions};
 use message_sessions::TextHits;
+use nearest_chunks::NearestChunks;
 
 pub(crate) const MAX_LIMIT: u16 = 100;
 const VEC_CANDIDATE_COUNT: usize = 3 * MAX_LIMIT as usize;
@@ -330,27 +330,6 @@ fn has_vectors(conn: &Connection) -> Result<bool> {
     .inspect_err(|e| warn!(error = %e, "vec_chunks probe failed, using text search only"))
 }
 
-fn nearest_chunks_query(opts: &SearchOptions, embedding: Vec<f32>, now_ms: i64) -> SessionQuery {
-    let mut query = opts.filtered_query(
-        concat!(
-            "SELECT c.session_id, c.id, v.distance FROM qa_chunks c
-             JOIN (SELECT rowid, distance FROM vec_chunks
-                   WHERE embedding MATCH vec_int8(?) AND rowid IN (",
-            embedded_chunks!()
-        )
-        .to_owned(),
-        "qa_chunks.session_id",
-        vec![quantize_int8(embedding).into()],
-        now_ms,
-        None,
-    );
-    query.sql.push_str(
-        ") ORDER BY distance LIMIT ?) v ON c.id = v.rowid
-         ORDER BY v.distance, c.session_id, c.id",
-    );
-    query
-}
-
 fn query_vectors(
     conn: &Connection,
     embedder: &dyn Embed,
@@ -366,15 +345,11 @@ fn query_vectors(
         Err(EmbedError::NoTokens) => return Ok(None),
         Err(error) => return Err(error.into()).inspect_err(warn_failure),
     };
-    let query = nearest_chunks_query(opts, embedding, now_ms);
+    let chunks = model::timed("vector search", || {
+        NearestChunks::new(conn, opts, embedding, now_ms)
+    });
     let nearest = |k: usize| -> Result<(Vec<VecHit>, bool)> {
-        let limit = (k as i64).into();
-        let chunks: Vec<VecHit> = read_rows(
-            conn,
-            &query.sql,
-            rusqlite::params_from_iter(query.params.iter().chain([&limit])),
-            |row| row.try_into(),
-        )?;
+        let chunks = chunks.first(k)?;
         let full = chunks.len() == k;
         let sessions = chunks
             .into_iter()

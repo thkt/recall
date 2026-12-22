@@ -1,5 +1,5 @@
 use super::*;
-use crate::embedding::EMBEDDING_DIMS;
+use crate::search::nearest_chunks::searchable_chunks;
 
 #[test]
 fn combined_filters_apply_to_keyword_vector_and_file_results() {
@@ -316,12 +316,8 @@ fn vector_candidates_are_chosen_without_reading_chunk_rows() {
             ..at_now()
         },
     ] {
-        let query = nearest_chunks_query(&opts, vec![0.0; EMBEDDING_DIMS], NOW_MS);
-        let limit = 1.into();
-        let plan = conn.query_plan(
-            &query.sql,
-            rusqlite::params_from_iter(query.params.iter().chain([&limit])),
-        );
+        let query = searchable_chunks(&opts, NOW_MS);
+        let plan = conn.query_plan(&query.sql, rusqlite::params_from_iter(&query.params));
         assert!(
             plan.iter()
                 .any(|step| step.contains("qa_chunks USING COVERING INDEX idx_qa_chunks_embedded")),
