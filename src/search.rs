@@ -23,6 +23,7 @@ mod excerpt;
 mod hybrid;
 mod message_sessions;
 
+use filter::SessionQuery;
 use hybrid::{Candidate, rrf_merge_sessions};
 use message_sessions::TextHits;
 
@@ -328,6 +329,27 @@ fn has_vectors(conn: &Connection) -> Result<bool> {
     .inspect_err(|e| warn!(error = %e, "vec_chunks probe failed, using text search only"))
 }
 
+fn nearest_chunks_query(opts: &SearchOptions, embedding: Vec<f32>, now_ms: i64) -> SessionQuery {
+    let mut query = opts.filtered_query(
+        concat!(
+            "SELECT c.session_id, c.id, v.distance FROM qa_chunks c
+             JOIN (SELECT rowid, distance FROM vec_chunks
+                   WHERE embedding MATCH vec_int8(?) AND rowid IN (",
+            embedded_chunks!()
+        )
+        .to_owned(),
+        "qa_chunks.session_id",
+        vec![quantize_int8(embedding).into()],
+        now_ms,
+        None,
+    );
+    query.sql.push_str(
+        ") ORDER BY distance LIMIT ?) v ON c.id = v.rowid
+         ORDER BY v.distance, c.session_id, c.id",
+    );
+    query
+}
+
 fn query_vectors(
     conn: &Connection,
     embedder: &dyn Embed,
@@ -343,25 +365,7 @@ fn query_vectors(
         Err(EmbedError::NoTokens) => return Ok(None),
         Err(error) => return Err(error.into()).inspect_err(warn_failure),
     };
-    let embedding_bytes = quantize_int8(embedding);
-
-    let mut query = opts.filtered_query(
-        concat!(
-            "SELECT c.session_id, c.id, v.distance FROM qa_chunks c
-             JOIN (SELECT rowid, distance FROM vec_chunks
-                   WHERE embedding MATCH vec_int8(?) AND rowid IN (",
-            embedded_chunks!()
-        )
-        .to_owned(),
-        "qa_chunks.session_id",
-        vec![embedding_bytes.into()],
-        now_ms,
-        None,
-    );
-    query.sql.push_str(
-        ") ORDER BY distance LIMIT ?) v ON c.id = v.rowid
-         ORDER BY v.distance, c.session_id, c.id",
-    );
+    let query = nearest_chunks_query(opts, embedding, now_ms);
     let nearest = |k: usize| -> Result<(Vec<VecHit>, bool)> {
         let limit = (k as i64).into();
         let chunks: Vec<VecHit> = read_rows(

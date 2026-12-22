@@ -1,4 +1,6 @@
 use super::*;
+use crate::embedding::EMBEDDING_DIMS;
+
 #[test]
 fn combined_filters_apply_to_keyword_vector_and_file_results() {
     let (_dir, conn) = setup_test_db();
@@ -295,4 +297,35 @@ fn semantic_search_filters_before_the_cutoff_and_expands_repeated_candidates() {
     );
     mark_automated(&conn, &["noise"]);
     check(at_now(), &["target"]);
+}
+
+#[test]
+fn vector_candidates_are_chosen_without_reading_chunk_rows() {
+    let (_dir, conn) = setup_test_db();
+    for opts in [
+        at_now(),
+        SearchOptions {
+            include_automated: true,
+            ..at_now()
+        },
+        SearchOptions {
+            days: Some(7),
+            source: Some(Source::Codex),
+            file: Some("main.rs".into()),
+            current: CurrentSession::Exclude("current".into()),
+            ..at_now()
+        },
+    ] {
+        let query = nearest_chunks_query(&opts, vec![0.0; EMBEDDING_DIMS], NOW_MS);
+        let limit = 1.into();
+        let plan = conn.query_plan(
+            &query.sql,
+            rusqlite::params_from_iter(query.params.iter().chain([&limit])),
+        );
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("qa_chunks USING COVERING INDEX idx_qa_chunks_embedded")),
+            "{opts:?}: {plan:?}"
+        );
+    }
 }

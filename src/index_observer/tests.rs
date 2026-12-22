@@ -1,5 +1,6 @@
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc;
 use std::thread;
 
 use super::*;
@@ -9,6 +10,7 @@ use crate::test_support::{
     SessionLogs, TestSql as _, failing_model, mock_loader, printed_json_without_stage_timings,
     single_file_embedding_report,
 };
+use rusqlite::{Connection, TransactionBehavior};
 
 #[test]
 fn a_stage_ends_once_and_accounts_for_its_time_before_reporting_the_outcome() {
@@ -97,12 +99,12 @@ impl Run {
         };
         stage("total", &[start]);
         stage("database_open", &[start, "complete"]);
-        stage("model_load_probe", &[start, probe]);
-        stage("fts_transaction", &[start]);
         stage(
             "enumeration",
             &[start, "complete; unavailable roots reported separately"],
         );
+        stage("model_load_probe", &[start, probe]);
+        stage("fts_transaction", &[start]);
         stage("index_prepare", &[start, "complete"]);
         stage(
             "parse_fts",
@@ -138,7 +140,12 @@ fn index_announces_its_work_in_order_and_each_commit_is_visible_to_another_reade
     fs::write(&logs.file, line).unwrap();
     let run = |kind: Run, messages: i64, model: EmbedderLoad| {
         let path = logs.db_path();
+        let writer_path = path.clone();
+        let (model_awaited, awaiting) = mpsc::channel();
         let (observer, lines) = recording_with(move |_, line| {
+            if line.starts_with("index: model_load_probe: started") {
+                model_awaited.send(()).unwrap();
+            }
             let Some((stage, _)) = line
                 .strip_prefix("index: ")
                 .and_then(|s| s.split_once(": committed ("))
@@ -163,11 +170,15 @@ fn index_announces_its_work_in_order_and_each_commit_is_visible_to_another_reade
         });
         let outcome = logs.run_observed(
             false,
-            || {
-                assert_eq!(
-                    lines.borrow().last().map(String::as_str),
-                    Some("index: model_load_probe: started (not yet complete)")
-                );
+            move || {
+                awaiting
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("logs are enumerated while the model loads");
+                let mut writer = Connection::open(writer_path).unwrap();
+                writer.busy_timeout(Duration::ZERO).unwrap();
+                writer
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .expect("another connection can write while the model loads");
                 thread::sleep(Duration::from_millis(20));
                 model
             },

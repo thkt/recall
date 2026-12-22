@@ -155,6 +155,30 @@ fn a_batch_returns_one_vector_per_text_in_order_across_threads() {
 }
 
 #[test]
+fn only_the_rows_of_embedded_tokens_are_read_from_the_tensor_offset() {
+    let fixture = Fixture::new(false);
+    let data = fixture_rows();
+    let preceding = [0xff; 6];
+    let offsets = [preceding.len(), preceding.len() + data.len()];
+    let tensor = json!({"dtype": "F16", "shape": [4, WIDTH], "data_offsets": offsets});
+    fs::write(
+        fixture.dir.path().join("model.safetensors"),
+        safetensors(&tensor, &[&preceding[..], &data].concat()),
+    )
+    .unwrap();
+    let model = fixture.load();
+    let loaded = || -> Vec<bool> {
+        let rows = model.weights.rows.iter();
+        rows.map(|row| row.get().is_some()).collect()
+    };
+    assert_eq!(loaded(), [false; 4]);
+    for _ in 0..2 {
+        assert_eq!(model.embed_query("hello").unwrap(), unit(&[(1, 1.0)]));
+        assert_eq!(loaded(), [false, true, false, false]);
+    }
+}
+
+#[test]
 fn malformed_weights_are_rejected_with_the_reason() {
     let data = fixture_rows();
     let fixture = Fixture::new(false);

@@ -57,12 +57,12 @@ impl IndexOptions {
 
     #[track_caller]
     pub(crate) fn scan(&self, conn: &mut Connection, embed_capable: bool) -> IndexStats {
-        index_from_dirs_observed(conn, self, embed_capable, &Observer::default()).unwrap()
+        index_from_dirs_observed(conn, self, || embed_capable, &Observer::default()).unwrap()
     }
 
     fn scan_and_chunk(&self, conn: &mut Connection, embed_capable: bool) -> IndexedPass {
         let observer = Observer::default();
-        let scan = index_from_dirs_observed(conn, self, embed_capable, &observer).unwrap();
+        let scan = index_from_dirs_observed(conn, self, || embed_capable, &observer).unwrap();
         index_chunks_observed(conn, &observer).unwrap();
         IndexedPass {
             scan,
@@ -256,21 +256,22 @@ fn changing_a_log_around_parsing_retries_then_keeps_the_stable_stored_rows() {
         rewrite_with_mtime(&log.file, original, t0);
         let rewrite = || rewrite_with_mtime(&log.file, body, mtime);
         in_index_transaction(&mut conn, |ctx| {
-            index_file_with_parser(
+            let read = read_log(ctx.existing, ctx.force, &log.file, || {
+                if when == BeforeRead {
+                    rewrite();
+                }
+                let parsed = parse_log(&log.file, Source::Claude, None);
+                if when == AfterRead {
+                    rewrite();
+                }
+                parsed
+            });
+            index_log(
                 ctx,
                 &log.file,
                 Source::Claude,
                 &mut ReuseStats::default(),
-                |path, source| {
-                    if when == BeforeRead {
-                        rewrite();
-                    }
-                    let parsed = parse_log(path, source, None);
-                    if when == AfterRead {
-                        rewrite();
-                    }
-                    parsed
-                },
+                read,
             )
             .unwrap();
             if when == BeforeCommit {
@@ -636,9 +637,10 @@ fn a_failed_automerge_reset_reports_io_failure_after_the_sessions_commit() {
         WHEN NEW.k = 'automerge' AND NEW.v = 4
         BEGIN SELECT RAISE(ABORT, 'injected reset failure'); END;",
     );
-    let error = index_from_dirs_observed(&mut conn, &log.opts(false), false, &Observer::default())
-        .err()
-        .unwrap();
+    let error =
+        index_from_dirs_observed(&mut conn, &log.opts(false), || false, &Observer::default())
+            .err()
+            .unwrap();
     assert_eq!(error_envelope(&error).exit_code(), ExitCode::from(74));
     drop(conn);
     let reopened = log.open_index();
@@ -666,7 +668,7 @@ fn failed_fts_transaction_never_reports_saved_files() {
         conn.batch(&format!("CREATE TRIGGER fail_session BEFORE INSERT ON sessions WHEN (SELECT count(*) FROM sessions) = {completed} BEGIN SELECT RAISE(ABORT, 'injected FTS failure'); END;"));
         let (observer, lines) = recording();
         let opts = log.opts(false);
-        let error = index_from_dirs_observed(&mut conn, &opts, true, &observer)
+        let error = index_from_dirs_observed(&mut conn, &opts, || true, &observer)
             .err()
             .unwrap();
         assert_eq!(
@@ -685,9 +687,9 @@ fn failed_fts_transaction_never_reports_saved_files() {
         assert_eq!(
             stable_lines(&lines.borrow()),
             [
-                "index: fts_transaction: started (not yet complete)",
                 "index: enumeration: started (not yet complete)",
                 "index: enumeration: complete; unavailable roots reported separately",
+                "index: fts_transaction: started (not yet complete)",
                 "index: index_prepare: started (not yet complete)",
                 "index: index_prepare: complete",
                 "index: parse_fts: started (not yet complete)",
@@ -722,52 +724,29 @@ fn write_conversation(path: &Path, turns: &[&str]) {
 }
 
 #[test]
-fn a_later_index_writer_keeps_its_session_and_vectors_when_an_earlier_scan_finishes() {
-    use rusqlite::{Error as SqliteError, ErrorCode};
-    use std::{cell::RefCell, rc::Rc};
+fn a_session_saved_by_another_writer_after_the_enumeration_keeps_its_rows_and_vectors() {
+    use std::rc::Rc;
 
     for embed_capable in [false, true] {
         let (log, mut conn) = SessionLogs::with_index("claude", "new.jsonl");
-        let writer = log.open_index();
-        writer.busy_timeout(Duration::ZERO).unwrap();
-        let later = Rc::new(RefCell::new(writer));
-        let writer = Rc::clone(&later);
+        let log = Rc::new(log);
         let opts = log.opts(false);
-        let path = log.file.clone();
+        let other = Rc::clone(&log);
         let observer = Observer::with_reporter(move |_, line| {
-            if line.starts_with("index: enumeration: complete") {
-                assert!(!path.exists(), "enumeration must finish once");
-                write_conversation(&path, &["new question\nnew answer"]);
-                let error = index_from_dirs_observed(
-                    &mut writer.borrow_mut(),
-                    &opts,
-                    true,
-                    &Observer::default(),
-                )
-                .err()
-                .expect("enumeration holds the immediate write transaction");
-                assert_eq!(
-                    error
-                        .downcast_ref::<SqliteError>()
-                        .and_then(SqliteError::sqlite_error_code),
-                    Some(ErrorCode::DatabaseBusy),
-                    "{error:#}"
-                );
+            if line.starts_with("index: enumeration: complete") && !other.file.exists() {
+                write_conversation(&other.file, &["new question\nnew answer"]);
+                let mut writer = other.open_index();
+                let pass = other.opts(false).scan_and_chunk(&mut writer, true);
+                pass.scan.assert_sessions(1, 0, 1);
+                assert_eq!(embed_test_chunks(&mut writer), 1);
             }
         });
-        let opts = log.opts(false);
-        index_from_dirs_observed(&mut conn, &opts, embed_capable, &observer).unwrap();
-        assert!(conn.strings(SESSION_IDS).is_empty());
-        let mut later = later.borrow_mut();
-        assert_eq!(opts.scan_and_chunk(&mut later, true).scan.indexed, 1);
-        assert_eq!(embed_test_chunks(&mut later), 1);
+        let scan = index_from_dirs_observed(&mut conn, &opts, || embed_capable, &observer).unwrap();
+        scan.assert_sessions(0, 0, 1);
+        assert_eq!(observer.snapshot()["counts"]["files_discovered"], 1);
         conn.assert_strings(SESSION_IDS, &["new"]);
         conn.assert_strings(MESSAGE_TEXT, &["new question", "new answer"]);
         conn.assert_strings(EMBEDDED_CONTENTS, &["new question\nnew answer"]);
-        assert_eq!(
-            conn.strings(VECTOR_CONTENTS),
-            later.strings(VECTOR_CONTENTS)
-        );
     }
 }
 
@@ -799,6 +778,27 @@ fn file_outcome_counts_partition_empty_failed_and_deferred_work() {
             ]);
         }
         opts.assert_scan_counts(&mut conn, model_available, &expected);
+    }
+}
+
+#[test]
+fn a_log_that_was_unreadable_is_read_again_even_though_its_stamp_is_unchanged() {
+    let (log, mut conn) = SessionLogs::with_index("claude", "s.jsonl");
+    write_conversation(&log.file, &["question"]);
+    log.opts(false)
+        .scan(&mut conn, true)
+        .assert_sessions(1, 0, 1);
+
+    let locked = temporary_mode(&log.file, 0);
+    let failed = log.opts(true).scan(&mut conn, true);
+    let unreadable = diagnostic(&log.file, Source::Claude, [0; 3], true);
+    assert_reported_diagnostics(failed.unresolved_files, &conn, &[unreadable]);
+    drop(locked);
+
+    for indexed in [1, 0] {
+        let recovered = log.opts(false).scan(&mut conn, true);
+        recovered.assert_sessions(indexed, 0, 1);
+        assert_reported_diagnostics(recovered.unresolved_files, &conn, &[]);
     }
 }
 

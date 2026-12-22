@@ -44,7 +44,7 @@ impl SessionLogs {
     fn recorded(
         &self,
         force: bool,
-        model: impl FnOnce() -> EmbedderLoad,
+        model: impl FnOnce() -> EmbedderLoad + Send,
     ) -> (Result<CommandOutput>, Vec<String>) {
         let (observer, lines) = index_observer::recording();
         let outcome = self.run_observed(force, model, observer);

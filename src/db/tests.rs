@@ -41,6 +41,7 @@ fn a_missing_path_becomes_an_empty_then_current_index_and_reopens_unchanged() {
         "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name";
     let expected = [
         "idx_messages_session",
+        "idx_qa_chunks_embedded",
         "idx_qa_chunks_pending",
         "idx_qa_chunks_session",
         "idx_sessions_timestamp",
@@ -169,6 +170,7 @@ fn open_index_with_vector_ranges(path: &Path, dims: usize) -> Connection {
     let conn = open_db(path).unwrap();
     conn.batch(&format!(
         "DROP INDEX idx_qa_chunks_pending;
+        DROP INDEX idx_qa_chunks_embedded;
          ALTER TABLE qa_chunks DROP COLUMN embedded;
          ALTER TABLE qa_chunks ADD COLUMN vec_rowid_lo INTEGER;
          ALTER TABLE qa_chunks ADD COLUMN vec_rowid_hi INTEGER;
@@ -186,6 +188,7 @@ fn schema_markers_distinguish_unsupported_earlier_vector_layout_incomplete_and_c
     let (_dir, mut conn) = setup_test_db();
     conn.batch("ALTER TABLE sessions ADD COLUMN files_scanned INTEGER;
         DROP INDEX idx_qa_chunks_pending;
+        DROP INDEX idx_qa_chunks_embedded;
         ALTER TABLE qa_chunks DROP COLUMN embedded;
         DROP TABLE vec_chunks;
         CREATE VIRTUAL TABLE vec_chunks USING vec0(embedding FLOAT[768], +chunk_id INTEGER, +sub_idx INTEGER);");
