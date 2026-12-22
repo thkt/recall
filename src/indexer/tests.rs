@@ -1,5 +1,3 @@
-use crate::test_support::TestSql as _;
-use crate::test_support::permissions::temporary_mode;
 mod archive;
 mod chunk_states;
 mod refresh;
@@ -10,9 +8,12 @@ use crate::db::{embeddings, open_db, read_tuples, setup_test_db};
 use crate::embedder::{MockEmbedder, embed_pending};
 use crate::error::error_envelope;
 use crate::index_observer::{recording, stable_lines};
-use crate::test_support::counts::{FILE_OUTCOMES, completed_counts};
 use crate::test_support::{
-    SessionLogs, append_log, diagnostic, rewrite_with_mtime, seed_text_vector, stored_session_rows,
+    SessionLogs, TestSql as _, append_log,
+    counts::{FILE_OUTCOMES, completed_counts},
+    diagnostic,
+    permissions::temporary_mode,
+    rewrite_with_mtime, seed_text_vector, stored_session_rows,
 };
 use rusqlite::types::Type;
 use std::ffi::OsString;
@@ -258,7 +259,7 @@ fn changing_a_log_around_parsing_retries_then_keeps_the_stable_stored_rows() {
             index_file_with_parser(
                 ctx,
                 &log.file,
-                &Source::Claude,
+                Source::Claude,
                 &mut ReuseStats::default(),
                 |path, source| {
                     if when == BeforeRead {

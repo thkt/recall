@@ -1,10 +1,9 @@
 use super::*;
 use crate::db::embeddings;
 use crate::search;
-use crate::test_support::TestSql as _;
-use crate::test_support::claude::question as question_record;
 use crate::test_support::{
-    SessionLogs, mock_loader, printed_json_without_stage_timings, single_file_embedding_report,
+    SessionLogs, TestSql as _, claude::question as question_record, mock_loader,
+    printed_json_without_stage_timings, single_file_embedding_report,
 };
 use rusqlite::{Connection, types::Value::Blob};
 use std::{fs, sync::Arc, time::Duration};

@@ -2,10 +2,10 @@ use super::*;
 use crate::db;
 use crate::model::DegradedReason;
 
-use crate::test_support::TestSql as _;
 use crate::test_support::{
-    claude, command_index, counts::MODEL_NOT_INSTALLED_NOTE, expected_s1, mock_loader,
-    search_command, seed_healthy_index, seed_text_vector, seed_unrecorded_vector, test_process,
+    TestSql as _, claude, command_index, counts::MODEL_NOT_INSTALLED_NOTE, expected_s1,
+    mock_loader, search_command, seed_healthy_index, seed_text_vector, seed_unrecorded_vector,
+    test_process,
 };
 use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixStream;

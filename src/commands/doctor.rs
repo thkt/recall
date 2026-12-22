@@ -5,8 +5,7 @@ use anyhow::Result;
 use rusqlite::Connection;
 
 use crate::commands::{ReadIndex, report_missing_index, report_model_load};
-use crate::db;
-use crate::db::fix_orphan_embeddings;
+use crate::db::{self, fix_orphan_embeddings};
 use crate::embedding::EMBEDDING_DIMS;
 use crate::envelope::CommandOutput;
 use crate::error::RecallError;

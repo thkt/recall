@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 
-use crate::batch::split_batch;
-use crate::db::{DELETE_CHUNK_VECTOR, chunk_pending, collect_present, read_rows, read_scalar};
-use crate::embedding::Embed;
 use anyhow::Result;
 use itertools::Itertools;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
+use crate::batch::split_batch;
+use crate::db::{DELETE_CHUNK_VECTOR, chunk_pending, collect_present, read_rows, read_scalar};
+use crate::embedding::Embed;
 use crate::index_observer::Observer;
 
 #[derive(Default, serde::Serialize)]

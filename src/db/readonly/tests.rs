@@ -1,6 +1,6 @@
 use super::*;
 use crate::db::open_db;
-use crate::test_support::{TestSql as _, capture_warnings};
+use crate::test_support::{TestSql as _, capture_warnings, permissions};
 
 #[path = "../../../tests/support/index_directory.rs"]
 mod index_directory;
@@ -184,5 +184,3 @@ fn a_path_without_a_parent_component_stays_classified_writable() {
         "the filesystem root (no parent) must not be classified unwritable"
     );
 }
-
-use crate::test_support::permissions;

@@ -3,7 +3,7 @@ use itertools::Itertools;
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path};
 
-pub(super) fn digest_hex(bytes: &[u8]) -> String {
+pub(crate) fn digest_hex(bytes: &[u8]) -> String {
     format!("{:02x}", bytes.iter().format(""))
 }
 

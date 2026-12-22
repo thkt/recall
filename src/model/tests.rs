@@ -3,8 +3,7 @@ use super::*;
 use crate::db::setup_test_db;
 use crate::embedder::MockEmbedder;
 use crate::error::{RecallError, error_envelope};
-use crate::test_support::TestSql as _;
-use crate::test_support::seed_healthy_index;
+use crate::test_support::{TestSql as _, seed_healthy_index};
 use crossbeam_utils::atomic::AtomicCell;
 use std::os::unix::fs::MetadataExt;
 #[test]

@@ -22,8 +22,7 @@ use rusqlite::{
 };
 use tracing::subscriber::with_default;
 
-use crate::commands::open_or_create_db;
-use crate::commands::search::SearchArgs;
+use crate::commands::{open_or_create_db, search::SearchArgs};
 use crate::embedding::{Embed, EmbedError};
 use crate::envelope::CommandOutput;
 use crate::indexer::{FileParseDiagnostics, IndexOptions};
@@ -214,7 +213,7 @@ pub(crate) fn seed_healthy_index(conn: &Connection) {
 
 pub(crate) fn bare_empty_db(dir: &Path) -> PathBuf {
     let db_path = dir.join("recall.db");
-    drop(rusqlite::Connection::open(&db_path).unwrap());
+    drop(Connection::open(&db_path).unwrap());
     db_path
 }
 

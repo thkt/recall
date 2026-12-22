@@ -1,4 +1,3 @@
-use crate::test_support::TestSql as _;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::thread;
@@ -7,7 +6,7 @@ use super::*;
 use crate::db::open_db_readonly;
 use crate::model::{DegradedReason, EmbedderLoad};
 use crate::test_support::{
-    SessionLogs, failing_model, mock_loader, printed_json_without_stage_timings,
+    SessionLogs, TestSql as _, failing_model, mock_loader, printed_json_without_stage_timings,
     single_file_embedding_report,
 };
 

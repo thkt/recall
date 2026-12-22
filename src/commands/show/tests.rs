@@ -1,9 +1,8 @@
-use crate::test_support::TestSql as _;
 use serde_json::json;
 
 use crate::commands::open_or_create_db;
 use crate::db;
-use crate::test_support::command_index;
+use crate::test_support::{TestSql as _, command_index};
 use crate::turn::reference;
 
 use super::*;
