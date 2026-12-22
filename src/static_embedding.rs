@@ -2,12 +2,22 @@ use crate::embedding::{EMBEDDING_DIMS, Embed, EmbedError};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::File, io::Read, num::NonZeroUsize, os::unix::fs::FileExt, panic, path::Path,
-    sync::OnceLock, thread,
+    fs::File,
+    io::Read,
+    num::NonZeroUsize,
+    os::unix::fs::FileExt,
+    panic,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    thread,
 };
 use tokenizers::{EncodeOptions, Tokenizer, from_file};
 
+mod query_tokenizers;
+use query_tokenizers::QueryTokenizers;
+
 const WEIGHTS_TENSOR: &str = "embedding.weight";
+const MAX_NARROWED_QUERY_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum Encoder {
@@ -37,7 +47,66 @@ struct Weights {
 pub struct StaticEmbedding {
     weights: Weights,
     unknown: u32,
-    tokenizer: Tokenizer,
+    tokenizers: Tokenizers,
+}
+
+struct Tokenizers {
+    path: PathBuf,
+    complete: OnceLock<Tokenizer>,
+    for_queries: Option<QueryTokenizers>,
+}
+
+impl Tokenizers {
+    fn open(path: &Path) -> Result<Self> {
+        let tokenizers = Self {
+            path: path.into(),
+            complete: OnceLock::new(),
+            for_queries: QueryTokenizers::open(path).ok(),
+        };
+        if tokenizers.for_queries.is_none() {
+            tokenizers.complete()?;
+        }
+        Ok(tokenizers)
+    }
+
+    fn complete(&self) -> Result<&Tokenizer> {
+        if let Some(tokenizer) = self.complete.get() {
+            return Ok(tokenizer);
+        }
+        let tokenizer = from_file(&self.path).map_err(anyhow::Error::from_boxed)?;
+        Ok(self.complete.get_or_init(|| tokenizer))
+    }
+
+    fn token_to_id(&self, token: &str) -> Result<Option<u32>> {
+        match &self.for_queries {
+            Some(tokenizers) => Ok(tokenizers.token_to_id(token)),
+            None => Ok(self.complete()?.token_to_id(token)),
+        }
+    }
+
+    fn query_ids(&self, text: &str) -> Result<Vec<u32>> {
+        match &self.for_queries {
+            Some(tokenizers)
+                if self.complete.get().is_none() && text.len() <= MAX_NARROWED_QUERY_BYTES =>
+            {
+                token_ids(&tokenizers.for_text(text)?, text)
+            }
+            _ => token_ids(self.complete()?, text),
+        }
+    }
+}
+
+fn token_ids(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>> {
+    let options = EncodeOptions::no_specials().without_padding();
+    let encodings = tokenizer
+        .encode(text, &options)
+        .wait()
+        .map_err(anyhow::Error::from_boxed)?;
+    Ok(encodings
+        .first()
+        .context("tokenizer returned no encoding")?
+        .ids()
+        .to_vec())
 }
 
 fn f16_to_f32(bits: u16) -> f32 {
@@ -138,33 +207,19 @@ impl Weights {
 
 impl StaticEmbedding {
     pub fn load(weights: &Path, tokenizer: &Path, encoder: Encoder) -> Result<Self> {
-        let tokenizer = from_file(tokenizer).map_err(anyhow::Error::from_boxed)?;
+        let tokenizers = Tokenizers::open(tokenizer)?;
         let token = match encoder {
             Encoder::F16 => "[UNK]",
             Encoder::F32 => "<unk>",
         };
-        let unknown = tokenizer
-            .token_to_id(token)
+        let unknown = tokenizers
+            .token_to_id(token)?
             .with_context(|| format!("tokenizer has no {token} token"))?;
         Ok(Self {
             weights: Weights::open(weights, encoder, unknown)?,
             unknown,
-            tokenizer,
+            tokenizers,
         })
-    }
-
-    fn token_ids(&self, text: &str) -> Result<Vec<u32>> {
-        let options = EncodeOptions::no_specials().without_padding();
-        let encodings = self
-            .tokenizer
-            .encode(text, &options)
-            .wait()
-            .map_err(anyhow::Error::from_boxed)?;
-        Ok(encodings
-            .first()
-            .context("tokenizer returned no encoding")?
-            .ids()
-            .to_vec())
     }
 
     fn pool(&self, ids: &[u32]) -> Result<Vec<f32>> {
@@ -179,8 +234,8 @@ impl StaticEmbedding {
         Ok(sum.into_iter().map(|x| x / norm).collect())
     }
 
-    fn embed_one_document(&self, text: &str) -> Result<Vec<f32>> {
-        let ids = self.token_ids(text)?;
+    fn embed_one_document(&self, tokenizer: &Tokenizer, text: &str) -> Result<Vec<f32>> {
+        let ids = token_ids(tokenizer, text)?;
         if ids.is_empty() {
             return self.pool(&[self.unknown]);
         }
@@ -190,7 +245,7 @@ impl StaticEmbedding {
 
 impl Embed for StaticEmbedding {
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
-        let ids = self.token_ids(text)?;
+        let ids = self.tokenizers.query_ids(text)?;
         if ids.is_empty() {
             return Err(EmbedError::NoTokens);
         }
@@ -198,6 +253,7 @@ impl Embed for StaticEmbedding {
     }
 
     fn embed_documents_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        let tokenizer = self.tokenizers.complete()?;
         let threads = thread::available_parallelism().map_or(1, NonZeroUsize::get);
         let per_thread = texts.len().div_ceil(threads).max(1);
         let parts = thread::scope(|scope| {
@@ -206,7 +262,7 @@ impl Embed for StaticEmbedding {
                 .map(|part| {
                     scope.spawn(move || {
                         part.iter()
-                            .map(|text| self.embed_one_document(text))
+                            .map(|text| self.embed_one_document(tokenizer, text))
                             .collect::<Result<Vec<_>>>()
                     })
                 })
