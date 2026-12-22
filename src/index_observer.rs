@@ -117,7 +117,7 @@ impl Observer {
     pub(crate) fn stage(&self, name: &'static str) -> Stage<'_> {
         self.emit(|| format!("index: {name}: started (not yet complete)"));
         let bar = match name {
-            "model_load_probe" => self.progress_bar("Loading model", None),
+            "model_load_probe_wait" => self.progress_bar("Loading model", None),
             "enumeration" => self.progress_bar("Scanning logs", None),
             "parse_fts" if self.interactive => self.progress_bar(
                 "Indexing files",
@@ -132,6 +132,7 @@ impl Observer {
             observer: self,
             name,
             start: Instant::now(),
+            measured: None,
             last: Instant::now(),
             state: "unfinished; only earlier commit notifications confirm saves",
         }
@@ -174,6 +175,7 @@ pub(crate) struct Stage<'a> {
     observer: &'a Observer,
     name: &'static str,
     start: Instant,
+    measured: Option<Duration>,
     last: Instant,
     state: &'static str,
 }
@@ -200,6 +202,11 @@ impl Stage<'_> {
         });
     }
 
+    pub(crate) fn finish_measured(mut self, state: &'static str, duration: Duration) {
+        self.measured = Some(duration);
+        self.finish(state);
+    }
+
     pub(crate) fn finish(mut self, state: &'static str) {
         self.state = state;
     }
@@ -207,7 +214,10 @@ impl Stage<'_> {
 
 impl Drop for Stage<'_> {
     fn drop(&mut self) {
-        let seconds = self.start.elapsed().as_secs_f64();
+        let seconds = self
+            .measured
+            .unwrap_or_else(|| self.start.elapsed())
+            .as_secs_f64();
         self.observer.add_seconds(self.name, seconds);
         self.observer
             .emit(|| format!("index: {}: {} ({seconds:.6}s)", self.name, self.state));

@@ -658,6 +658,29 @@ fn a_failed_automerge_reset_reports_io_failure_after_the_sessions_commit() {
 }
 
 #[test]
+fn parse_time_counts_only_parsed_logs_and_fts_time_excludes_the_wait_for_them() {
+    let (log, mut conn) = SessionLogs::with_index("claude", "a.jsonl");
+    write_conversation(&log.file, &["question"]);
+    write_conversation(&log.claude.join("b.jsonl"), &["question"]);
+    for unchanged in [false, true] {
+        let observer = Observer::default();
+        index_from_dirs_observed(&mut conn, &log.opts(false), || true, &observer).unwrap();
+        let snapshot = observer.snapshot();
+        let of = |key: &str| {
+            snapshot["seconds"][key]
+                .as_f64()
+                .unwrap_or_else(|| panic!("{key}: {snapshot}"))
+        };
+        assert_eq!(of("parse") == 0.0, unchanged, "{snapshot}");
+        assert!(of("parse_wait") > 0.0, "{snapshot}");
+        assert_eq!(
+            of("fts_excluding_parse"),
+            of("fts_transaction") - of("parse_wait")
+        );
+    }
+}
+
+#[test]
 fn failed_fts_transaction_never_reports_saved_files() {
     for completed in [0, 1] {
         let (log, mut conn) = SessionLogs::with_index("claude", "s.jsonl");
@@ -905,4 +928,14 @@ fn pending_sessions_with_gaps_skip_completed_messages_and_keep_empty_sessions() 
         &["second", "fourth\nreply"],
     );
     assert_chunk_pass(&mut db, 0, 0, 0);
+}
+
+#[test]
+fn an_empty_scan_records_zero_parse_and_wait_times() {
+    let (log, mut conn) = SessionLogs::with_index("claude", "empty.jsonl");
+    let observer = Observer::default();
+    index_from_dirs_observed(&mut conn, &log.opts(false), || true, &observer).unwrap();
+    let snapshot = observer.snapshot();
+    assert_eq!(snapshot["seconds"]["parse"], 0.0);
+    assert_eq!(snapshot["seconds"]["parse_wait"], 0.0);
 }

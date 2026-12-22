@@ -53,12 +53,15 @@ impl TextHits {
         question: Option<&str>,
     ) {
         let ranked = queries.iter().all(KeywordQuery::ranked);
-        let narrowed: Vec<_>;
-        let queries = if question.is_some() {
-            queries
+        let narrowed;
+        let queries = if let [query] = queries
+            && !ranked
+            && question.is_none()
+        {
+            narrowed = [narrow_scan(conn, query)];
+            &narrowed[..]
         } else {
-            narrowed = queries.iter().map(|q| narrow_scan(conn, q)).collect();
-            &narrowed
+            queries
         };
         let question = question.map(|text| narrow_scan(conn, &KeywordQuery::literal(text)));
         let shared = ranked && queries.len() > 1 && question.is_some();

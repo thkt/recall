@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Instant;
 use std::{env, panic, thread};
 
 use anyhow::{Context, Result};
@@ -139,25 +140,30 @@ pub(crate) fn index_and_report_observed(
     opening.finish("complete");
 
     let (stats, load_result) = thread::scope(|scope| -> Result<_> {
-        let loading = scope.spawn(|| {
-            load_embedder().and_then(|embedder| {
+        let loading = observer.stage("model_load_probe");
+        let loader = scope.spawn(|| {
+            let start = Instant::now();
+            let loaded = load_embedder().and_then(|embedder| {
                 embedder
                     .probe_document()
                     .map(|_| embedder)
                     .map_err(probe_failure("embedder inference probe: embed_document"))
-            })
+            });
+            (loaded, start.elapsed())
         });
         let mut load_result = None;
         let embed_capable = || {
-            let waiting = observer.stage("model_load_probe");
-            let loaded = loading
+            let waiting = observer.stage("model_load_probe_wait");
+            let (loaded, duration) = loader
                 .join()
                 .unwrap_or_else(|payload| panic::resume_unwind(payload));
-            waiting.finish(if loaded.is_ok() {
+            waiting.finish("complete");
+            let state = if loaded.is_ok() {
                 "ready"
             } else {
                 "unavailable; embedding deferred"
-            });
+            };
+            loading.finish_measured(state, duration);
             load_result.insert(loaded).is_ok()
         };
         let stats = indexer::index_from_dirs_observed(&mut conn, opts, embed_capable, &observer)?;

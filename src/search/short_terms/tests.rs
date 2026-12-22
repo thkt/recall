@@ -61,6 +61,7 @@ fn is_narrowed(conn: &Connection, text: &str) -> bool {
 fn narrowed_short_terms_find_the_same_messages_as_reading_every_message() {
     let (_dir, conn) = setup_test_db();
     store_alternating_turns(&conn, &every_text_up_to_four_characters());
+    store_alternating_turns(&conn, &vec!["filler".to_owned(); 6_000]);
     let narrowed = [
         "認証",
         "au",
@@ -102,7 +103,8 @@ fn narrowed_short_terms_find_the_same_messages_as_reading_every_message() {
 #[test]
 fn symbols_and_terms_used_more_often_than_there_are_messages_are_matched_by_reading_everything() {
     let (_dir, conn) = setup_test_db();
-    let texts = ["認証する", "x->y", &"ログ出力 ".repeat(5)].map(str::to_owned);
+    let mut texts = vec!["filler".to_owned(); 4];
+    texts.extend(["認証する", "x->y", &"ログ出力 ".repeat(8)].map(str::to_owned));
     store_alternating_turns(&conn, &texts);
     for (query, narrowed) in [
         ("認証", true),
@@ -136,6 +138,7 @@ fn every_text_route_looks_up_short_terms_before_reading_messages() {
 fn a_failed_lookup_and_the_longest_accepted_query_still_match_by_reading_every_message() {
     let (_dir, conn) = setup_test_db();
     store_alternating_turns(&conn, &["認証 ->".to_owned(), "認証".to_owned()]);
+    store_alternating_turns(&conn, &vec!["filler".to_owned(); 6]);
     let long = format!("認証 {}", "\"->\" ".repeat(990));
     let parsed = Query::parse(Some(&long)).unwrap();
     assert_eq!(hits(&conn, &parsed, None), [("s0".to_owned(), 1, 0)]);
@@ -145,4 +148,64 @@ fn a_failed_lookup_and_the_longest_accepted_query_still_match_by_reading_every_m
     assert!(!is_narrowed(&conn, "認証"));
     let parsed = Query::parse(Some("認証")).unwrap();
     assert_eq!(hits(&conn, &parsed, None), [("s0".to_owned(), 1, 0)]);
+}
+
+#[test]
+fn terms_found_in_most_messages_are_matched_by_reading_everything_and_rare_terms_are_looked_up() {
+    let rare = "認証は未確認";
+    let common = ["設計です", "設計ですよ", "\0です"];
+    let mixed = [common[0], common[1]];
+    for texts in [&common[..1], &common[1..2], &common[2..], &mixed] {
+        let (_dir, conn) = setup_test_db();
+        let mut messages: Vec<_> = texts
+            .iter()
+            .cycle()
+            .take(99)
+            .map(ToString::to_string)
+            .collect();
+        messages.push(rare.to_owned());
+        store_alternating_turns(&conn, &messages);
+        let expect = |renumbered: bool| {
+            assert!(!is_narrowed(&conn, "です"), "{texts:?} {renumbered}");
+            if texts != &common[2..] {
+                for query in ["認証", "確認", "です 確認", "です 認証"] {
+                    assert!(is_narrowed(&conn, query), "{query} {texts:?} {renumbered}");
+                }
+            }
+        };
+        expect(false);
+        conn.batch(
+            "INSERT INTO messages(rowid, session_id, role, text) VALUES (100000, 's', 'user', 'last')",
+        );
+        expect(true);
+    }
+}
+
+#[test]
+fn common_endings_do_not_crowd_out_a_rare_term() {
+    let (_dir, conn) = setup_test_db();
+    let mut texts: Vec<_> = ["設計です", "行きます", "完了した"]
+        .into_iter()
+        .cycle()
+        .take(99)
+        .map(str::to_owned)
+        .collect();
+    texts.push("認証のことです".to_owned());
+    store_alternating_turns(&conn, &texts);
+    assert!(is_narrowed(&conn, "です ます した 認証"));
+    assert!(is_narrowed(&conn, "認証 AND (です OR 設計です)"));
+}
+
+#[test]
+fn sparse_message_ids_do_not_disable_short_term_lookups() {
+    let (_dir, conn) = setup_test_db();
+    conn.batch(
+        "INSERT INTO messages(rowid, session_id, role, text) VALUES
+         (0, 'a', 'user', '設計です'), (1, 'b', 'user', '設計です'),
+         (2, 'c', 'user', '設計です'), (9223372036854775807, 'd', 'user', '認証あり')",
+    );
+    assert!(!is_narrowed(&conn, "です"));
+    assert!(is_narrowed(&conn, "認証"));
+    let query = Query::parse(Some("認証")).unwrap();
+    assert_eq!(hits(&conn, &query, None), [("d".to_owned(), i64::MAX, 0)]);
 }
