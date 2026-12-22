@@ -210,8 +210,25 @@ impl Node<'_> {
         KeywordQuery::Filter {
             ranked,
             terms,
+            clauses: self.clauses(),
             predicate: filters.join(" AND "),
             params,
+        }
+    }
+
+    fn clauses(&self) -> Vec<Vec<String>> {
+        match self {
+            Self::Term(text) => vec![vec![(*text).to_owned()]],
+            Self::Group(Junction::And, nodes) => nodes.iter().flat_map(Self::clauses).collect(),
+            Self::Group(Junction::Or, nodes) => {
+                vec![
+                    nodes
+                        .iter()
+                        .flat_map(|n| n.clauses().swap_remove(0))
+                        .collect(),
+                ]
+            }
+            Self::Not(nodes) => nodes[0].clauses(),
         }
     }
 

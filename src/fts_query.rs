@@ -5,7 +5,7 @@ use std::{borrow::Cow, cmp::Reverse, iter};
 mod operator;
 use operator::Node;
 
-fn has_trigram(text: &str) -> bool {
+pub(crate) fn has_trigram(text: &str) -> bool {
     text.chars().nth(2).is_some()
 }
 
@@ -122,6 +122,10 @@ fn classify_script(c: char) -> Script {
     }
 }
 
+pub(crate) fn is_word(text: &str) -> bool {
+    text.chars().all(|c| classify_script(c) != Script::Other)
+}
+
 fn segment_script_boundaries(query: &str) -> String {
     let mut out = String::with_capacity(query.len() + 8);
     let mut in_quotes = false;
@@ -144,12 +148,13 @@ fn segment_script_boundaries(query: &str) -> String {
     out
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum KeywordQuery {
     Fts(String),
     Filter {
         ranked: Option<String>,
         terms: Vec<String>,
+        clauses: Vec<Vec<String>>,
         predicate: String,
         params: Vec<String>,
     },
