@@ -34,11 +34,11 @@ fn json_stdout_preserves_keys_and_scalars_and_strips_all_string_values_and_notes
         ),
     ] {
         let mut stdout = Vec::new();
-        write_success(&out, &mut stdout, false).unwrap();
+        write_success(&out, &mut stdout, Format::Json).unwrap();
         assert_eq!(stdout, format!("{expected}\n").as_bytes());
         for capacity in [expected.len() / 2, expected.len()] {
             let mut partial = vec![0; capacity];
-            let error = write_success(&out, partial.as_mut_slice(), false).unwrap_err();
+            let error = write_success(&out, partial.as_mut_slice(), Format::Json).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::WriteZero);
             assert_eq!(partial, stdout[..capacity]);
         }
@@ -51,7 +51,7 @@ fn a_closed_stdout_is_ignored_but_other_write_errors_fail() {
         let result = write_success(
             &CommandOutput::ok(serde_json::Value::Null),
             FailingWriter(failure),
-            false,
+            Format::Json,
         );
         assert_eq!(
             result.err().map(|e| e.kind()),
@@ -77,4 +77,60 @@ fn error_json_starts_on_its_own_line_after_terminal_progress() {
     let parsed: serde_json::Value = serde_json::from_str(line).unwrap();
     assert_eq!(parsed["notes"], serde_json::json!(["first", "second"]));
     assert_eq!(parsed["error"]["message"], "failure\u{9b}");
+}
+
+#[test]
+fn index_summary_reports_committed_work_and_keeps_warnings_visible() {
+    let mut out = CommandOutput::ok(serde_json::json!({
+        "observations": {"seconds":{"total":3.509}, "counts":{
+            "sessions_stored":33933, "files_updated_committed":127, "files_updated":128,
+            "chunks_saved":549, "embeddings_reused_committed":413, "files_failed":0,
+            "chunks_remaining_snapshot":0
+        }},
+        "failed_count":0
+    }));
+    let render = |out: &CommandOutput, format| {
+        let mut bytes = Vec::new();
+        write_success(out, &mut bytes, format).unwrap();
+        String::from_utf8(bytes).unwrap()
+    };
+    let summary = render(&out, Format::Index);
+    assert!(summary.starts_with("  ✓ Indexed in 3.51s"));
+    assert!(summary.contains("33,933 stored   127 files updated"));
+    assert!(summary.contains("549 saved   413 reused"));
+    assert!(!summary.contains("observations"));
+    assert!(!summary.contains("Pending"));
+    for (field, expected) in [
+        (
+            "/observations/counts/chunks_remaining_snapshot",
+            "1 embedding\n",
+        ),
+        ("/observations/counts/files_failed", "1 file   0 embeddings"),
+        ("/failed_count", "0 files   1 embedding\n"),
+    ] {
+        let Data::Json(data) = &out.data else {
+            unreachable!()
+        };
+        let mut data = data.clone();
+        *data.pointer_mut(field).unwrap() = 1.into();
+        let text = render(&CommandOutput::ok(data), Format::Index);
+        assert!(text.starts_with("  ! Indexed"), "{field}");
+        assert!(text.contains(expected), "{text}");
+    }
+    out.degraded = true;
+    assert!(render(&out, Format::Index).starts_with("  ! Indexed"));
+    out.degraded = false;
+    out.notes.push("retry\x1b[2J later".into());
+    assert!(render(&out, Format::Index).starts_with("  ! Indexed"));
+    let Data::Json(data) = &mut out.data else {
+        unreachable!()
+    };
+    data["observations"]["counts"]["chunks_remaining_snapshot"] = 7.into();
+    data["observations"]["counts"]["files_failed"] = 2.into();
+    data["failed_count"] = 3.into();
+    let warning = render(&out, Format::Rebuild);
+    assert!(warning.starts_with("  ! Rebuilt in 3.51s"));
+    assert!(warning.contains("2 files   3 embeddings"));
+    assert!(warning.contains("7 embeddings"));
+    assert!(warning.ends_with("  ! retry later\n"));
 }

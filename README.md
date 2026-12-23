@@ -89,7 +89,7 @@ Existing compatible indexes need no rebuild. If recall reports an unsupported sc
 
 `show --chunk` requires `--verify`, which checks only the matching exchange in the index. If the same sequence of roles and messages appears more than once in a session, `--verify` alone cannot tell which occurrence you opened. Search again if the content has changed. The check excludes neighboring messages (limited to 4,000 characters each) and the log on disk. When the range is known, you get the full exchange even if it spans several chunks and the result’s `chunk` field is null. When the range is unknown, `inspect` opens the full session.
 
-For filters, run `recall search --help`. Commands write one JSON object to stdout with `data`, `degraded`, and `notes`. Check both `degraded` and `notes` even on exit code 0. On failure, the last line of stderr is a JSON object with `error.code`, `error.message`, `error.retryable`, and an optional `error.next_step`. If warnings preceded the failure, the same JSON object includes `notes`. Help and version output are plain text. Save `recall model manifest` directly as a JSON file for `--model-manifest`.
+For filters, run `recall search --help`. Except for terminal summaries from `index` and `rebuild`, commands write one JSON object to stdout with `data`, `degraded`, and `notes`. Check both `degraded` and `notes` even on exit code 0. On failure, the last line of stderr is a JSON object with `error.code`, `error.message`, `error.retryable`, and an optional `error.next_step`. If warnings preceded the failure, the same JSON object includes `notes`. Help and version output are plain text. Save `recall model manifest` directly as a JSON file for `--model-manifest`.
 
 ## Index
 
@@ -103,7 +103,7 @@ When a Codex rollout filename ends in `-<session UUID>_<extra UUID>.jsonl` or it
 
 Use absolute paths. If you override the Codex sessions directory, set the archive directory explicitly to include archived logs. If one Codex root is missing, recall preserves its indexed sessions and reconciles the other root after a complete scan.
 
-In a terminal, `recall index` and `recall rebuild` show live progress on stderr. Embedding progress counts saves among the chunks pending for this run. Use `--verbose` for stage diagnostics. The final JSON includes counts and timings in `data.observations`.
+In a terminal, `recall index` and `recall rebuild` show progress on stderr and a summary on stdout. Embedding progress counts saves among the chunks pending for this run. Use `--verbose` for stage diagnostics on stderr. Use `--json` to suppress progress and get the full report, including counts and timings in `data.observations`. Piping or redirecting stdout selects JSON automatically.
 
 `recall status` reports sessions by source in `data.sources` and embedding coverage in `data.embedded_percent` (null for zero chunks). Keyword search works without a model. Use `recall status --verbose` or `recall doctor --verbose` for the database path, `recall show <session-id> --verbose` for the log path, and `recall classify --dry-run` for individual labels and excerpts. Search results include `parent_session_id` when the parent can be identified from the subagent log path.
 

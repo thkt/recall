@@ -1,8 +1,8 @@
 use crate::runtime;
-use indicatif::{ProgressBar, ProgressFinish, ProgressStyle};
+use indicatif::{HumanCount, ProgressBar, ProgressFinish, ProgressStyle};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 #[cfg(test)]
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -14,17 +14,61 @@ pub(crate) struct Observer {
     seconds: RefCell<BTreeMap<&'static str, f64>>,
     counts: RefCell<BTreeMap<&'static str, usize>>,
     reporter: Option<Reporter>,
-    interactive: bool,
+    command: Option<&'static str>,
 }
 
 impl Observer {
-    pub(crate) fn human() -> Self {
+    pub(crate) fn human(force: bool) -> Self {
         Self {
-            interactive: io::stderr().is_terminal(),
+            command: Some(if force { "rebuild" } else { "index" }),
             reporter: None,
             seconds: RefCell::default(),
             counts: RefCell::default(),
         }
+    }
+
+    fn progress_header(&self, command: &str) -> String {
+        use std::fmt::Write;
+        let mut header = format!("  recall {command}\n\n");
+        let seconds = self.seconds.borrow();
+        let counts = self.counts.borrow();
+        for (stage, label, key, unit) in [
+            ("enumeration", "Scanning logs", "files_discovered", "files"),
+            (
+                "fts_transaction",
+                "Indexing",
+                "files_updated_committed",
+                "updated",
+            ),
+            (
+                "chunking",
+                "Chunking",
+                "sessions_chunked_committed",
+                "sessions",
+            ),
+        ] {
+            if let (Some(time), Some(&n)) = (seconds.get(stage), counts.get(key)) {
+                let unit = if n == 1 {
+                    unit.trim_end_matches('s')
+                } else {
+                    unit
+                };
+                let amount = HumanCount(n as u64).to_string();
+                writeln!(header, "  ✓ {label:<14} {amount:>7} {unit:<8} {time:>6.2}s").unwrap();
+            }
+        }
+        if let Some(&saved) = counts.get("chunks_saved")
+            && saved > 0
+        {
+            let mark = if Some(&saved) == counts.get("chunks_pending_snapshot") {
+                "✓"
+            } else {
+                "!"
+            };
+            let amount = HumanCount(saved as u64).to_string();
+            writeln!(header, "  {mark} Embedding      {amount:>7} saved").unwrap();
+        }
+        header
     }
 
     pub(crate) fn detailed(&self) -> bool {
@@ -36,19 +80,21 @@ impl Observer {
         label: &'static str,
         total: Option<usize>,
     ) -> Option<ProgressBar> {
-        if !self.interactive || total == Some(0) {
+        let command = self.command?;
+        if total == Some(0) {
             return None;
         }
         let template = if total.is_some() {
-            "  {spinner:.cyan} {msg}  {wide_bar:.cyan/dim} {pos}/{len}  {elapsed_precise}"
+            "{prefix}  {spinner:.cyan} {msg}  {wide_bar:.cyan/dim} {human_pos}/{human_len} {percent}%"
         } else {
-            "  {spinner:.cyan} {msg}  {elapsed_precise}"
+            "{prefix}  {spinner:.cyan} {msg}  {elapsed_precise}"
         };
         let style = ProgressStyle::with_template(template)
             .expect("valid progress template")
             .progress_chars("━╸─");
         let bar = ProgressBar::new_spinner()
             .with_style(style)
+            .with_prefix(self.progress_header(command))
             .with_message(label)
             .with_finish(ProgressFinish::AndClear);
         if let Some(total) = total {
@@ -68,7 +114,7 @@ impl Observer {
     pub(crate) fn with_reporter(reporter: impl Fn(&Observer, &str) + 'static) -> Self {
         Self {
             reporter: Some(Box::new(reporter)),
-            interactive: false,
+            command: None,
             seconds: RefCell::default(),
             counts: RefCell::default(),
         }
@@ -111,10 +157,9 @@ impl Observer {
         let bar = match name {
             "model_load_probe_wait" => self.progress_bar("Loading model", None),
             "enumeration" => self.progress_bar("Scanning logs", None),
-            "parse_fts" if self.interactive => self.progress_bar(
-                "Indexing files",
-                Some(self.recorded_count("files_discovered")),
-            ),
+            "parse_fts" if self.command.is_some() => {
+                self.progress_bar("Indexing", Some(self.recorded_count("files_discovered")))
+            }
             "fts_finalize" => self.progress_bar("Finalizing index", None),
             "compaction" => self.progress_bar("Compacting database", None),
             _ => None,
@@ -175,7 +220,7 @@ pub(crate) struct Stage<'a> {
 impl Stage<'_> {
     pub(crate) fn progress(&mut self, processed: usize, total: usize) {
         if self.name == "chunking" && processed == 0 {
-            self.bar = self.observer.progress_bar("Chunking sessions", Some(total));
+            self.bar = self.observer.progress_bar("Chunking", Some(total));
             return;
         }
         if let Some(bar) = &self.bar {

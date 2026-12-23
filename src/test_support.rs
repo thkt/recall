@@ -27,7 +27,7 @@ use crate::embedding::{Embed, EmbedError};
 use crate::envelope::{CommandOutput, Data};
 use crate::indexer::{FileParseDiagnostics, IndexOptions};
 use crate::model::EmbedderLoad;
-use crate::output::write_success;
+use crate::output::{Format, write_success};
 use crate::parser::{LineDiagnostics, ParseResult, Role, Source, parse_log};
 use crate::{db, embedder};
 
@@ -224,7 +224,7 @@ pub(crate) fn search_command(query: &str) -> SearchArgs {
 
 pub(crate) fn printed_envelope(out: &CommandOutput) -> serde_json::Value {
     let mut wire = Vec::new();
-    write_success(out, &mut wire, false).unwrap();
+    write_success(out, &mut wire, Format::Json).unwrap();
     serde_json::from_slice(&wire).unwrap()
 }
 

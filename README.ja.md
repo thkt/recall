@@ -89,7 +89,7 @@ recall show abc-123                # セッションIDまたは一意に特定�
 
 `show --chunk` に必須の `--verify` は、索引内の該当するやり取りだけを照合します。同じ会話で話者と本文が同じ順序で繰り返されると、`--verify` だけでは何回目のやり取りかを区別できません。内容が変わっていたら再検索してください。前後の発言（各4,000文字まで）やディスク上のログは照合しません。複数チャンクに分かれて `chunk` が null でも、範囲が分かれば該当のやり取りを省略せずに表示します。範囲が分からない場合、`inspect` は会話全体を開きます。
 
-絞り込み条件は `recall search --help` で確認できます。標準出力には `data`、`degraded`、`notes` を含むJSONオブジェクトが1つ返ります。終了コードが0でも `degraded` と `notes` を確認してください。失敗時は標準エラーの最終行にJSONで `error.code`、`error.message`、`error.retryable`、必要に応じて `error.next_step` が返ります。失敗までに発生した警告は同じJSONの `notes` に入ります。ヘルプとバージョンはテキストです。`recall model manifest` のJSONはそのまま保存して `--model-manifest` に指定できます。
+絞り込み条件は `recall search --help` で確認できます。`index` と `rebuild` の端末向け要約を除き、標準出力には `data`、`degraded`、`notes` を含むJSONオブジェクトが1つ返ります。終了コードが0でも `degraded` と `notes` を確認してください。失敗時は標準エラーの最終行にJSONで `error.code`、`error.message`、`error.retryable`、必要に応じて `error.next_step` が返ります。失敗までに発生した警告は同じJSONの `notes` に入ります。ヘルプとバージョンはテキストです。`recall model manifest` のJSONはそのまま保存して `--model-manifest` に指定できます。
 
 ## 索引
 
@@ -103,7 +103,7 @@ Codex のログ名が `-<セッションUUID>_<追加UUID>.jsonl` またはそ�
 
 場所を変更するときは絶対パスを指定します。Codexのセッション保存先を変更した場合、アーカイブも検索するにはその場所も指定してください。片方の保存先が見つからない場合は、そこのセッションを索引に残し、もう片方は走査が完了すれば削除済みのログも索引に反映します。
 
-端末では `recall index` と `recall rebuild` の進捗が標準エラーに表示されます。埋め込みの進捗は今回の処理対象のうち保存できた件数です。詳細な計測ログは `--verbose` で確認できます。最終結果の `data.observations` に件数と所要時間が入ります。
+端末では `recall index` と `recall rebuild` の進捗を標準エラーに、完了時の要約を標準出力に表示します。埋め込みの進捗は今回の処理対象のうち保存できた件数です。`--verbose` を付けると標準エラーに工程ごとの詳細を出力します。`--json` を付けるか、標準出力をパイプやファイルに送ると、進捗表示を止めてJSONを出力します。件数と所要時間は `data.observations` に入ります。
 
 `recall status` はソース別の会話数を `data.sources`、埋め込み済みの割合を `data.embedded_percent`（チャンクが0件なら null）で返します。モデルがなくてもキーワード検索は使えます。DBのパスは `recall status --verbose` と `recall doctor --verbose`、元ログのパスは `recall show <session-id> --verbose`、個別の分類結果と抜粋は `recall classify --dry-run` で確認できます。サブエージェントのログのパスから親を特定できる場合、検索結果に `parent_session_id` が入ります。
 

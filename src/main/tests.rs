@@ -16,7 +16,7 @@ fn explicit_commands_and_search_shorthand_reach_the_cli_parser() {
     let parse = |args: &[&str]| parse_cli(args.iter().map(OsString::from).collect()).unwrap();
     assert_matches!(
         parse(&["recall", "rebuild"]).command,
-        Some(Command::Rebuild)
+        Some(Command::Rebuild(_))
     );
     for (args, fix) in [
         (&["recall", "doctor"][..], false),
@@ -140,4 +140,38 @@ fn every_boolean_query_and_session_round_trips_in_process() {
         let out = dispatch(cli, &model::HOST).unwrap();
         serde_json::to_value(out).unwrap()["data"].take()
     });
+}
+
+#[test]
+fn index_commands_use_a_summary_only_on_a_terminal_without_json() {
+    for (cmd, expected) in [("index", Format::Index), ("rebuild", Format::Rebuild)] {
+        for flags in [
+            vec![],
+            vec!["--verbose"],
+            vec!["--json"],
+            vec!["--json", "--verbose"],
+        ] {
+            let cli = Cli::try_parse_from(["recall", cmd].into_iter().chain(flags.iter().copied()))
+                .unwrap();
+            let json = flags.contains(&"--json");
+            assert_eq!(cli.format(true), if json { Format::Json } else { expected });
+            assert_eq!(cli.format(false), Format::Json);
+            for (stdout, stderr) in [(true, true), (true, false), (false, true), (false, false)] {
+                let observer = cli.index_observer(stdout, stderr);
+                assert_eq!(observer.detailed(), flags.contains(&"--verbose"));
+                let bar = observer.progress_bar("Scanning logs", None);
+                if stdout && stderr && !json && !cli.verbose {
+                    assert_eq!(bar.unwrap().prefix().trim(), format!("recall {cmd}"));
+                } else {
+                    assert!(bar.is_none());
+                }
+            }
+        }
+    }
+    assert_eq!(
+        Cli::try_parse_from(["recall", "status"])
+            .unwrap()
+            .format(true),
+        Format::Json
+    );
 }
