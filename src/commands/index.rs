@@ -18,20 +18,11 @@ pub(crate) fn index_and_report(
     db_path: &Option<PathBuf>,
     force: bool,
     host: &ModelHost<'_>,
-    detailed: bool,
+    observer: index_observer::Observer,
 ) -> Result<CommandOutput> {
     let home = home_dir().context("Could not determine home directory")?;
     let opts = indexer::IndexOptions::resolve(&home, force, |key| env::var_os(key));
-    index_and_report_observed(
-        db_path,
-        &opts,
-        || host.load_cached(),
-        if detailed {
-            index_observer::Observer::stderr()
-        } else {
-            index_observer::Observer::human()
-        },
-    )
+    index_and_report_observed(db_path, &opts, || host.load_cached(), observer)
 }
 
 fn report_parse_diagnostics(

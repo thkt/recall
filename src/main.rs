@@ -23,6 +23,7 @@ mod turn;
 
 use std::env;
 use std::ffi::OsString;
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -33,6 +34,7 @@ use clap::{Parser, Subcommand};
 use crate::envelope::CommandOutput;
 use crate::error::RecallError;
 use crate::model::{ModelHost, download_and_verify_model};
+use crate::output::Format;
 use crate::runtime::init_subscriber;
 
 const LOG_FILTER_VERBOSE: &str = "recall=info";
@@ -63,13 +65,44 @@ struct Cli {
     model_manifest: Option<PathBuf>,
 }
 
+#[derive(Debug, clap::Args)]
+struct IndexArgs {
+    #[arg(
+        long,
+        help = "Print JSON and disable progress (automatic when stdout is redirected)"
+    )]
+    json: bool,
+}
+
+impl Cli {
+    fn index_observer(&self, stdout_tty: bool, stderr_tty: bool) -> index_observer::Observer {
+        if self.verbose {
+            return index_observer::Observer::stderr();
+        }
+        match self.format(stdout_tty && stderr_tty) {
+            Format::Index => index_observer::Observer::human(false),
+            Format::Rebuild => index_observer::Observer::human(true),
+            _ => index_observer::Observer::default(),
+        }
+    }
+
+    fn format(&self, terminal: bool) -> Format {
+        match self.command {
+            Some(Command::Index(IndexArgs { json: false })) if terminal => Format::Index,
+            Some(Command::Rebuild(IndexArgs { json: false })) if terminal => Format::Rebuild,
+            Some(Command::Model(ModelCommand::Manifest)) => Format::Manifest,
+            _ => Format::Json,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Parse, chunk, and embed new session logs (incremental).
-    Index,
+    Index(IndexArgs),
     /// Re-parse and re-embed every present session; a missing or unreadable
     /// source root keeps its existing index.
-    Rebuild,
+    Rebuild(IndexArgs),
     /// Manage the embedding model.
     #[command(subcommand)]
     Model(ModelCommand),
@@ -175,11 +208,11 @@ fn run(cli: Cli) -> Result<CommandOutput> {
 fn dispatch(cli: Cli, host: &ModelHost<'_>) -> Result<CommandOutput> {
     let db_path = || commands::resolve_db_path(&cli.db_path);
     match cli.command {
-        Some(Command::Index) => {
-            commands::index::index_and_report(&cli.db_path, false, host, cli.verbose)
-        }
-        Some(Command::Rebuild) => {
-            commands::index::index_and_report(&cli.db_path, true, host, cli.verbose)
+        Some(Command::Index(_) | Command::Rebuild(_)) => {
+            let force = matches!(cli.command, Some(Command::Rebuild(_)));
+            let observer =
+                cli.index_observer(io::stdout().is_terminal(), io::stderr().is_terminal());
+            commands::index::index_and_report(&cli.db_path, force, host, observer)
         }
         Some(Command::Model(ModelCommand::Download)) => {
             download_and_verify_model()?;
@@ -224,8 +257,8 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(code) => return code,
     };
-    let manifest = matches!(cli.command, Some(Command::Model(ModelCommand::Manifest)));
-    output::finish(run(cli), manifest)
+    let format = cli.format(io::stdout().is_terminal());
+    output::finish(run(cli), format)
 }
 
 #[cfg(test)]

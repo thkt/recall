@@ -410,3 +410,19 @@ fn only_verbose_emits_stage_diagnostics() {
         assert!(err.contains("index: embedding counts: ") && err.contains("index: observations: "));
     }
 }
+
+#[test]
+fn indexing_to_a_pipe_keeps_the_json_envelope_with_or_without_the_flag() {
+    let c = Cli::new();
+    for command in ["index", "rebuild"] {
+        for args in [vec![command], vec![command, "--json"]] {
+            let (stdout, stderr) = c.raw(&args);
+            assert_eq!(stdout.lines().count(), 1);
+            assert!(stderr.is_empty(), "{stderr}");
+            let out: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(out["data"]["observations"]["counts"]["sessions_stored"], 0);
+            assert_eq!(out["degraded"], true);
+            assert!(!out["notes"].as_array().unwrap().is_empty());
+        }
+    }
+}

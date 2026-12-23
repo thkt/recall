@@ -250,8 +250,7 @@ fn index_announces_its_work_in_order_and_each_commit_is_visible_to_another_reade
 
 #[test]
 fn interactive_progress_tracks_each_stages_units_and_preserves_the_saved_counts() {
-    let mut observer = Observer::human();
-    observer.interactive = true;
+    let observer = Observer::human(false);
     observer.set_counts([("files_discovered", 5)]);
     for (name, total) in [("parse_fts", 5), ("chunking", 3)] {
         let mut stage = observer.stage(name);
@@ -302,5 +301,39 @@ fn model_time_covers_the_whole_load_and_the_wait_covers_only_what_indexing_waite
     ] {
         let line = format!("index: {key}: {state} ({:.6}s)", of(key));
         assert!(lines.borrow().contains(&line), "{line}");
+    }
+}
+
+#[test]
+fn progress_lists_completed_stages_above_the_current_stage() {
+    for (force, command) in [(false, "index"), (true, "rebuild")] {
+        let observer = Observer::human(force);
+        observer.set_counts([
+            ("files_discovered", 35255),
+            ("files_updated_committed", 127),
+            ("sessions_chunked_committed", 94),
+        ]);
+        observer.add_seconds("enumeration", 0.957);
+        observer.add_seconds("fts_transaction", 2.38);
+        let chunking = observer.progress_bar("Chunking", Some(94)).unwrap();
+        let header = chunking.prefix();
+        assert!(header.starts_with(&format!("  recall {command}\n")));
+        assert!(header.contains("35,255 files"));
+        assert!(header.contains("127 updated"));
+        assert!(!header.contains("94 sessions"));
+        drop(chunking);
+        observer.add_seconds("chunking", 0.034);
+        let embedding = observer
+            .progress_bar("Embeddings saved", Some(549))
+            .unwrap();
+        assert!(embedding.prefix().contains("94 sessions"));
+        assert!(embedding.prefix().contains("0.03s"));
+        drop(embedding);
+        observer.start_embedding(549);
+        observer.set_counts([("chunks_saved", 549)]);
+        let compact = observer.stage("compaction");
+        let header = compact.bar.as_ref().unwrap().prefix();
+        assert!(header.contains("✓ Embedding"));
+        assert!(header.contains("549 saved"));
     }
 }
