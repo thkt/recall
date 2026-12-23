@@ -84,7 +84,7 @@ fn changing_inputs_retry_the_whole_classification_and_never_publish_partial_resu
                         Some(RecallError::TempFailure(_))
                     ));
                 } else {
-                    let rows = result.unwrap();
+                    let (rows, _) = result.unwrap();
                     assert_eq!(rows.len(), 2);
                     assert!(rows.iter().all(|r| r.automated));
                 }
@@ -134,7 +134,7 @@ fn retry_reads_new_sessions_and_recomputes_labels_from_the_latest_first_turn() {
     let log = dir.path().join("new.jsonl");
     fs::write(&log, r#"{"type":"user","message":{"content":"question"}}"#).unwrap();
     let mut attempt = 0;
-    let result =
+    let (result, _) =
         reclassify_sessions_observed(&mut db, false, false, |phase| match (attempt, phase) {
             (0, Snapshot) => {
                 writer.run(

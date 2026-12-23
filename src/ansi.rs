@@ -1,7 +1,14 @@
 use std::borrow::Cow;
 
 pub fn strip_control_chars(s: &str) -> Cow<'_, str> {
-    if s.chars().all(|c| !c.is_control() || c == '\n') {
+    let clean = if s.is_ascii() {
+        s.bytes().fold(true, |clean, byte| {
+            clean & (!byte.is_ascii_control() || byte == b'\n')
+        })
+    } else {
+        s.chars().all(|c| !c.is_control() || c == '\n')
+    };
+    if clean {
         return Cow::Borrowed(s);
     }
     enum State {
@@ -45,6 +52,23 @@ mod tests {
     fn clean_text_including_newlines_is_borrowed() {
         for input in ["", "normal text", "line1\nline2", "日本語"] {
             assert!(matches!(strip_control_chars(input), Cow::Borrowed(s) if s == input));
+        }
+    }
+
+    #[test]
+    fn ascii_and_mixed_text_keep_the_same_whitespace_and_control_rules() {
+        for prefix in ["a".repeat(128), "日本語".repeat(32)] {
+            for byte in 0..=127u8 {
+                let input = format!("{prefix}{}", char::from(byte));
+                let expected = match byte {
+                    b'\t' => format!("{prefix} "),
+                    b'\n' | b' '..=b'~' => input.clone(),
+                    _ => prefix.clone(),
+                };
+                let clean = strip_control_chars(&input);
+                assert_eq!(clean, expected);
+                assert_eq!(matches!(clean, Cow::Borrowed(_)), input == expected);
+            }
         }
     }
 

@@ -21,12 +21,12 @@ fn inspect_windows() {
     }
     c.run(&["index"]);
     assert_eq!(texts(&c.run(&["show", "one"])), clean);
-    assert_eq!(c.one(&["\"認証\""])["excerpt"], decision);
-    let first = c.one(&["\"plain\""]);
-    for (row, word) in ["plain", "red", "abc", "界", "認証"].iter().enumerate() {
-        let found = c.one(&[&format!("\"{word}\"")]);
+    let words = ["plain", "red", "abc", "界", "認証"];
+    let hits = words.map(|word| c.one(&[&format!("\"{word}\"")]));
+    assert_eq!(hits[4]["excerpt"], decision);
+    for (row, (word, found)) in words.into_iter().zip(&hits).enumerate() {
         for width in [0, 1, 3, 51] {
-            let mut args = inspect(&found);
+            let mut args = inspect(found);
             let at = args.iter().position(|s| *s == "--window").unwrap() + 1;
             let arg = width.to_string();
             args[at] = &arg;
@@ -50,18 +50,21 @@ fn inspect_windows() {
         }
     }
     c.sql("UPDATE qa_chunks SET src_rowid_lo=NULL WHERE id=1");
-    c.error(&inspect(&first), 64);
+    c.error(&inspect(&hits[0]), 64);
     assert_eq!(c.one(&["\"plain\""])["inspect"], "recall show one");
     fs::write(c.log("one-more"), format!("{}\n", turn("user", &decision))).unwrap();
     c.run(&["index"]);
-    for query in ["\"認証\"", "\"OAuth\"", "認証 AND OAuth"] {
+    let [first, second, third] = ["\"認証\"", "\"OAuth\"", "認証 AND OAuth"].map(|query| {
         let hits = c.search(&[query]);
         assert_eq!(hits.len(), 2);
-        let hit = hits.iter().find(|h| h["session_id"] == "one").unwrap();
+        let hit = hits.into_iter().find(|h| h["session_id"] == "one").unwrap();
         let excerpt = string(&hit["excerpt"]);
         assert!(excerpt.len() <= 512 && excerpt.contains("OAuth"));
-        assert_eq!(texts(&c.run(&inspect(hit))), [decision.as_str()]);
-    }
+        hit
+    });
+    assert_eq!(first["inspect"], second["inspect"]);
+    assert_eq!(first["inspect"], third["inspect"]);
+    assert_eq!(texts(&c.run(&inspect(&first))), [decision.as_str()]);
 }
 
 #[test]
@@ -72,7 +75,11 @@ fn inspect_references() {
     c.pairs("alpha", &[lunar, solar]);
     c.run(&["index"]);
     let hit = c.one(&["\"solar\""]);
+    assert!(hit.get("slug").is_none());
     let saved = inspect(&hit);
+    assert_eq!(saved[1], "--chunk");
+    c.error(&["show"], 64);
+    c.error(&["show", "--verify", "wrong"], 64);
     let verify = saved.iter().position(|s| *s == "--verify").unwrap();
     c.error(&saved[..verify], 64);
     c.error(&["show", "alpha", "--verify", saved[verify + 1]], 64);
@@ -94,9 +101,8 @@ fn inspect_references() {
     c.run(&["rebuild"]);
     let hit = c.one(&["\"solar\""]);
     let saved = inspect(&hit);
-    for found in [&hit, &c.one(&["\"最終決定\""])] {
-        assert_eq!(texts(&c.run(&inspect(found))), ["solar", answer.as_str()]);
-    }
+    assert_eq!(c.one(&["\"最終決定\""])["inspect"], hit["inspect"]);
+    assert_eq!(texts(&c.run(&saved)), ["solar", answer.as_str()]);
     let anchor = saved[saved.iter().position(|s| *s == "--chunk").unwrap() + 1]
         .parse::<i64>()
         .unwrap();
@@ -132,12 +138,12 @@ fn preview() {
     let conn = c.connect();
     conn.execute("UPDATE sessions SET session_type=NULL", [])
         .unwrap();
-    let (out, err) = c.human(&["classify", "--dry-run"], 0);
+    let report = envelope(&mut c.command(&["classify", "--dry-run"]));
     assert_eq!(
-        out.lines().next().unwrap(),
-        format!("human [interactive] 質問 {}bc", "あ".repeat(75))
+        report["data"]["sessions"],
+        json!([{"session_id":"human","label":"interactive","excerpt":format!("質問 {}bc", "あ".repeat(75))}])
     );
-    assert!(err.contains("missing file"));
+    assert!(report["notes"].to_string().contains("missing file"));
     let label: Option<String> = conn
         .query_row("SELECT session_type FROM sessions", [], |row| row.get(0))
         .unwrap();

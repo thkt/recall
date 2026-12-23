@@ -7,8 +7,6 @@ mod scan;
 
 #[cfg(test)]
 pub(crate) use chunks::index_chunks;
-#[cfg(test)]
-use chunks::{PENDING_ROWS, READ_MESSAGE};
 use chunks::{index_chunks_observed, reconcile_chunks};
 pub use diagnostics::FileParseDiagnostics;
 use diagnostics::{
@@ -256,22 +254,6 @@ fn upsert_session(
         parsed.origin.automated(),
     ));
 
-    ctx.tx.execute(
-        "INSERT OR REPLACE INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime, session_type, file_size, chunks_indexed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        rusqlite::params![
-            session_id,
-            meta.source.as_str(),
-            meta.file_path,
-            meta.project,
-            meta.slug,
-            meta.timestamp,
-            stamp.and_then(FileStamp::mtime_secs),
-            session_type,
-            stamp.and_then(|s| i64::try_from(s.size).ok()),
-            chunk_state::PARSED_WITH_CHUNKS_PENDING,
-        ],
-    )?;
-
     let mut msg_stmt = ctx
         .tx
         .prepare_cached("INSERT INTO messages (session_id, role, text) VALUES (?1, ?2, ?3)")?;
@@ -292,9 +274,25 @@ fn upsert_session(
     let (lo, hi) = rowids.unwrap_or(EMPTY_MESSAGE_RANGE);
     ctx.tx
         .prepare_cached(
-            "UPDATE sessions SET message_rowid_lo = ?1, message_rowid_hi = ?2 WHERE session_id = ?3",
+            "INSERT OR REPLACE INTO sessions (
+                session_id, source, file_path, project, slug, timestamp, mtime, session_type,
+                file_size, chunks_indexed, message_rowid_lo, message_rowid_hi
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )?
-        .execute(rusqlite::params![lo, hi, session_id])?;
+        .execute(rusqlite::params![
+            session_id,
+            meta.source.as_str(),
+            meta.file_path,
+            meta.project,
+            meta.slug,
+            meta.timestamp,
+            stamp.and_then(FileStamp::mtime_secs),
+            session_type,
+            stamp.and_then(|s| i64::try_from(s.size).ok()),
+            chunk_state::PARSED_WITH_CHUNKS_PENDING,
+            lo,
+            hi,
+        ])?;
     if reuse {
         reconcile_chunks(ctx.tx, session_id, &messages, meta.timestamp, stats)?;
     }

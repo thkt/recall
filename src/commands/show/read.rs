@@ -9,7 +9,11 @@ use itertools::Itertools;
 use rusqlite::{Connection, OptionalExtension};
 use tracing::warn;
 
-pub(super) fn resolve_session(conn: &Connection, session_id: &str) -> Result<SessionData> {
+pub(super) fn resolve_session(
+    conn: &Connection,
+    session_id: Option<&str>,
+    chunk: Option<i64>,
+) -> Result<SessionData> {
     let select = "SELECT session_id, source, file_path, project, slug, timestamp FROM sessions";
     let decode = |row: &rusqlite::Row<'_>| {
         let source_str: String = row.get(1)?;
@@ -24,6 +28,22 @@ pub(super) fn resolve_session(conn: &Connection, session_id: &str) -> Result<Ses
             slug: row.get(4)?,
             timestamp: row.get(5)?,
         })
+    };
+    let Some(session_id) = session_id else {
+        let id = chunk.ok_or_else(|| {
+            RecallError::Usage("A session ID or verified chunk is required".into())
+        })?;
+        let sql =
+            format!("{select} WHERE session_id = (SELECT session_id FROM qa_chunks WHERE id = ?1)");
+        return conn
+            .query_row(&sql, [id], decode)
+            .optional()?
+            .ok_or_else(|| {
+                RecallError::Usage(format!(
+                    "No session found for chunk {id}. Run recall search again."
+                ))
+                .into()
+            });
     };
     let exact = format!("{select} WHERE session_id = ?1");
     if let Some(session) = conn.query_row(&exact, [session_id], decode).optional()? {

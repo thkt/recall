@@ -114,7 +114,11 @@ fn stale() {
     fs::write(c.db.with_extension("db-wal"), "uncheckpointed").unwrap();
     let before = snapshot(&c);
     let _restore = temporary_mode(c.root.path(), 0o555);
-    assert!(c.human(&["status"], 0).1.contains("read-only"));
+    assert!(
+        envelope(&mut c.command(&["status"]))["notes"]
+            .to_string()
+            .contains("read-only")
+    );
     for args in [["classify", "--dry-run"], ["show", "absent"]] {
         assert!(c.error(&args, 65).contains("read-only"));
     }
@@ -128,8 +132,9 @@ fn corrupt_rows() {
         fs::write(c.log(id), turn("user", text).to_string()).unwrap();
     }
     c.run(&["index"]);
-    assert!(string(&c.one(&["unsafe"])["inspect"]).contains("unsafe"));
-    assert!(!c.human(&["search", "unsafe"], 0).0.contains('\x07'));
+    let hit = c.one(&["unsafe"]);
+    assert_eq!(hit["session_id"], "unsafe");
+    assert_eq!(c.run(&inspect(&hit))["session_id"], "unsafe");
     c.sql("INSERT INTO messages VALUES(42,'user','needle'); INSERT INTO messages VALUES(NULL,'user','missing');");
     assert!(c.search(&["needle"]).is_empty());
     c.error(&["search", "missing", "--include-automated"], 65);
@@ -149,7 +154,7 @@ fn missing_message_range_columns_leave_the_database_untouched() {
     fs::write(c.log("good"), turn("user", "kept").to_string()).unwrap();
     let manifest = stage_model(&c);
     let command = |args: &[&str]| {
-        let mut cmd = c.json(args);
+        let mut cmd = c.command(args);
         cmd.env("RECALL_MODEL_MANIFEST", &manifest)
             .env("RECALL_MODEL_DIR", c.root.path());
         cmd
@@ -176,8 +181,7 @@ fn missing_message_range_columns_leave_the_database_untouched() {
         &["show", "good"],
     ] {
         assert!(
-            output(&mut command(args), 65)
-                .1
+            string(&failure(&mut command(args), 65)["error"]["message"])
                 .contains("recall index --db-path")
         );
         assert!(snapshot(&c) == before, "{args:?}");
@@ -187,7 +191,7 @@ fn missing_message_range_columns_leave_the_database_untouched() {
 #[test]
 fn manifest() {
     let c = Cli::new();
-    let original = c.run(&["model", "manifest"]);
+    let original = c.manifest(&[]);
     let spec = c.root.path().join("manifest");
     let path = spec.to_str().unwrap();
     for (key, value) in [
@@ -214,10 +218,7 @@ fn manifest() {
         assert!(!c.db.exists());
     }
     fs::write(path, original.to_string()).unwrap();
-    assert_eq!(
-        c.run(&["--model-manifest", path, "model", "manifest"]),
-        original
-    );
+    assert_eq!(c.manifest(&["--model-manifest", path]), original);
     let cache = c.root.path().join("missing");
     fs::create_dir_all(&cache).unwrap();
     let weights = cache.join("model.safetensors");
@@ -228,18 +229,21 @@ fn manifest() {
     fs::write(path, unreachable.to_string()).unwrap();
     c.error(&["--model-manifest", path, "model", "download"], 75);
     assert_eq!(fs::read(weights).unwrap(), b"not weights");
-    assert!(c.human(&["--help"], 0).0.contains("Usage:"));
+    assert!(c.raw(&["--help"]).0.contains("Usage:"));
     for args in [
         &["model", "serve"][..],
         &["index", "--token-budget", "2048"],
         &["rebuild", "--forward-pause-ms", "700"],
     ] {
-        assert!(c.human(args, 64).1.contains(args[1]));
+        assert!(c.error(args, 64).contains(args[1]));
     }
     c.error(&[], 64);
+    c.error(&["--json", "status"], 64);
+    c.error(&["search"], 64);
+    assert!(c.raw(&["--version"]).0.contains(env!("CARGO_PKG_VERSION")));
     let xdg = c.root.path().join("xdg");
     for base in [None, Some(""), Some("relative"), xdg.to_str()] {
-        let mut cmd = c.json(&["index"]);
+        let mut cmd = c.command(&["index"]);
         cmd.env_remove("RECALL_DB")
             .env_remove("RECALL_CLAUDE_DIR")
             .env_remove("RECALL_CODEX_DIR");
@@ -269,7 +273,7 @@ fn streams() {
     drop(reader);
     let invalid = OwnedFd::from(UnixDatagram::unbound().unwrap());
     for (dest, code) in [(Stdio::from(writer), 0), (Stdio::from(invalid), 74)] {
-        let (_, err) = output(c.json(&["model", "manifest"]).stdout(dest), code);
+        let (_, err) = output(c.command(&["model", "manifest"]).stdout(dest), code);
         if code == 0 {
             assert!(err.is_empty());
         } else {
@@ -278,4 +282,48 @@ fn streams() {
             assert_eq!(report["error"]["retryable"], false);
         }
     }
+}
+
+#[test]
+fn failures_keep_earlier_warnings_and_the_original_error() {
+    let c = Cli::new();
+    c.pairs("first", &[("original", "answer")]);
+    c.run(&["index"]);
+    let syntax = failure(
+        &mut c.command(&["search", "x NOT", "--exclude-current"]),
+        65,
+    );
+    assert!(
+        syntax["notes"]
+            .to_string()
+            .contains("--exclude-current has no effect")
+    );
+    c.sql("CREATE TRIGGER stop BEFORE INSERT ON qa_chunks BEGIN SELECT RAISE(ABORT,'stop insert'); END");
+    c.pairs("second", &[("another", "answer")]);
+    for command in ["index", "rebuild"] {
+        let report = failure(
+            c.command(&[command]).env("RECALL_CODEX_DIR", "relative"),
+            74,
+        );
+        assert!(string(&report["error"]["message"]).contains("stop insert"));
+        assert!(
+            report["notes"]
+                .to_string()
+                .contains("root could not be fully read")
+        );
+    }
+}
+
+#[test]
+fn manifest_escapes_terminal_controls_without_changing_the_model() {
+    let c = Cli::new();
+    let mut model = c.manifest(&[]);
+    model["model_id"] = json!("日本語\u{1b}[31m\u{7f}\u{9b}32m\\u009b");
+    let path = c.root.path().join("custom.json");
+    fs::write(&path, model.to_string()).unwrap();
+    let args = ["--model-manifest", path.to_str().unwrap()];
+    let (out, _) = c.raw(&[args[0], args[1], "model", "manifest"]);
+    assert!(!out.trim_end_matches('\n').contains(char::is_control));
+    fs::write(&path, out).unwrap();
+    assert_eq!(c.manifest(&args), model);
 }

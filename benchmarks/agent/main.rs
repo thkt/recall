@@ -144,8 +144,7 @@ fn recall(root: &Path) -> Command {
         .env("RECALL_DB", root.join("index.db"))
         .env("RECALL_MODEL_DIR", root.join("empty"))
         .env("RECALL_CLAUDE_DIR", root.join("input"))
-        .env("RECALL_CODEX_DIR", root.join("codex"))
-        .arg("--json");
+        .env("RECALL_CODEX_DIR", root.join("codex"));
     cmd
 }
 
@@ -184,6 +183,7 @@ const HELP: &str = r#"AIによる会話復元の評価
   agent DIR prompt
   agent DIR TASK search QUERY [OPTIONS]
   agent DIR TASK show SESSION_ID [OPTIONS]
+  agent DIR TASK show --chunk ID --window 0 --verify DIGEST
   agent DIR score < answers.json
 
 DIR は評価用ディレクトリ、TASK は問番号（1〜10）です。

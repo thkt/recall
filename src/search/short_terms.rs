@@ -1,3 +1,4 @@
+use itertools::Itertools;
 use rusqlite::{Connection, params_from_iter};
 use tracing::debug;
 
@@ -116,30 +117,51 @@ fn clause_lookup(
             lookup.params.push(phrase);
         } else if let Some((first, end)) = trigram_range(term) {
             lookup.uses += count_uses(conn, &first, &end, left)?;
-            if first.chars().count() == 2 && lookup.uses <= budget {
+            if lookup.uses > budget {
+                return Ok(None);
+            }
+            lookup.selects.push(
+                "SELECT doc FROM temp.trigram_uses WHERE term >= ? AND term < ? AND col = 'text'",
+            );
+            lookup.params.extend([first.clone(), end]);
+            if let Some((a, b)) = first.chars().collect_tuple() {
+                let upper_first = format!("{}{b}", a.to_ascii_uppercase());
+                let upper_last = format!("{a}{}", b.to_ascii_uppercase());
+                let upper = first.to_ascii_uppercase();
+                let cap = limit.min(budget - lookup.uses);
                 let tails = read_scalar::<i64>(
                     conn,
                     concat!(
                         "SELECT count(*) FROM (SELECT 1 FROM messages_content WHERE ",
                         message_tail!(),
-                        " = ?1 LIMIT ?2 + 1)"
+                        " IN (?, ?, ?, ?) LIMIT ? + 1)"
                     ),
-                    (&first, limit.min(budget - lookup.uses)),
+                    (&first, &upper_first, &upper_last, &upper, cap),
                 )?;
                 if tails > limit {
                     return Ok(None);
                 }
                 lookup.uses += tails;
+                lookup.selects.push(concat!(
+                    "SELECT id FROM messages_content WHERE ",
+                    message_tail!(),
+                    " IS NULL OR ",
+                    message_tail!(),
+                    " IN (?, ?, ?, ?)"
+                ));
+                lookup
+                    .params
+                    .extend([first, upper_first, upper_last, upper]);
+            } else {
+                lookup.selects.push(concat!(
+                    "SELECT id FROM messages_content WHERE ",
+                    message_tail!(),
+                    " IS NULL OR ",
+                    message_tail!(),
+                    " LIKE '%' || ? || '%'"
+                ));
+                lookup.params.push(first);
             }
-            lookup.selects.push(concat!(
-                "SELECT doc FROM temp.trigram_uses WHERE term >= ? AND term < ? AND col = 'text'
-                 UNION ALL SELECT id FROM messages_content WHERE ",
-                message_tail!(),
-                " IS NULL OR ",
-                message_tail!(),
-                " LIKE '%' || ? || '%'"
-            ));
-            lookup.params.extend([first.clone(), end, first]);
         } else {
             return Ok(None);
         }

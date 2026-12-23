@@ -127,7 +127,7 @@ pub(crate) fn reclassify_sessions(
     conn: &mut Connection,
     all: bool,
     dry_run: bool,
-) -> Result<Vec<ClassifyOutcome>> {
+) -> Result<(Vec<ClassifyOutcome>, Vec<String>)> {
     reclassify_sessions_observed(conn, all, dry_run, |_| {})
 }
 
@@ -181,7 +181,7 @@ fn reclassify_sessions_observed(
     all: bool,
     dry_run: bool,
     mut observe: impl FnMut(ClassifyPhase),
-) -> Result<Vec<ClassifyOutcome>> {
+) -> Result<(Vec<ClassifyOutcome>, Vec<String>)> {
     'attempt: for _ in 0..3 {
         let version: i64 = read_scalar(conn, "PRAGMA main.data_version", [])?;
         let rows = read_classify_rows(conn, all, dry_run)?;
@@ -244,12 +244,10 @@ fn reclassify_sessions_observed(
             }
             tx.commit()?;
         }
-        for (reason, count) in unavailable {
-            eprintln!(
-                "warning: provenance unavailable ({reason}): {count} session(s); existing labels retained, unclassified rows use first-turn fallback"
-            );
-        }
-        return Ok(outcomes);
+        let warnings = unavailable.into_iter().map(|(reason,count)| format!(
+            "provenance unavailable ({reason}): {count} session(s); existing labels retained, unclassified rows use first-turn fallback"
+        )).collect();
+        return Ok((outcomes, warnings));
     }
     Err(RecallError::TempFailure(
         "classification inputs kept changing or the database writer remained busy after 3 attempts; no classification changes applied; rerun `recall classify` with the same options".to_owned()

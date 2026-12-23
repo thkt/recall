@@ -99,7 +99,7 @@ impl Args {
 
     fn search(&self, model: Option<&Path>, query: &str) -> Result<(f64, bool, bool)> {
         let mut command = self.command(model);
-        command.args(["search", query, "--json"]);
+        command.args(["search", query]);
         let start = Instant::now();
         let output = command.output()?;
         let elapsed = start.elapsed().as_secs_f64();
@@ -144,7 +144,7 @@ impl Args {
             missing.join(", ")
         );
         let empty = tempfile::tempdir()?;
-        let status = self.command(None).args(["status", "--json"]).output()?;
+        let status = self.command(None).arg("status").output()?;
         ensure!(
             status.status.success(),
             "`recall status` failed: {}",

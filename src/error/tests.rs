@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn reported_errors_preserve_the_exit_code_message_hint_and_retry_policy() {
     use crate::model::verify_download;
-    use RecallError::{DataError, Internal, QuerySyntax, TempFailure, Usage};
+    use RecallError::{DataError, QuerySyntax, TempFailure, Usage};
 
     let usage = (
         64,
@@ -23,7 +23,6 @@ fn reported_errors_preserve_the_exit_code_message_hint_and_retry_policy() {
         "TEMP_FAILURE",
         Some("Retry the command; the failure may be transient."),
     );
-    let internal = (70, "INTERNAL", None);
     let io = (74, "IO_ERROR", None);
     let unknown = (104, "UNKNOWN", None);
 
@@ -33,7 +32,6 @@ fn reported_errors_preserve_the_exit_code_message_hint_and_retry_policy() {
         (Usage(msg.into()), msg, usage),
         (QuerySyntax(msg.into()), msg, syntax),
         (DataError(msg.into()), msg, data),
-        (Internal(msg.into()), msg, internal),
         (TempFailure(msg.into()), msg, retry),
         (
             verify_download(Err(anyhow::anyhow!("net")), || {
@@ -72,7 +70,7 @@ fn reported_errors_preserve_the_exit_code_message_hint_and_retry_policy() {
             let retryable = exit == 75;
             assert_eq!(report.exit_code(), ExitCode::from(exit));
             assert_eq!(
-                report.json(),
+                serde_json::to_string(&report).unwrap(),
                 format!(
                     r#"{{"error":{{"code":"{code}","message":{message}{hint},"retryable":{retryable}}}}}"#
                 )

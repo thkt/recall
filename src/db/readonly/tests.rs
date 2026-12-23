@@ -142,10 +142,9 @@ fn a_read_only_mount_without_shared_memory_opens_the_checkpoint_and_requires_a_c
         );
     };
     run(Command::new("hdiutil")
-        .args(["create", "-volname", "recalltest", "-srcfolder"])
-        .arg(&src)
-        .args(["-fs", "HFS+", "-format", "UDZO", "-ov"])
-        .arg(&dmg));
+        .args(["makehybrid", "-hfs", "-hfs-volume-name", "recalltest", "-o"])
+        .arg(&dmg)
+        .arg(&src));
     let mount = tempfile::tempdir().unwrap();
     run(Command::new("hdiutil")
         .args(["attach", "-readonly", "-nobrowse", "-mountpoint"])

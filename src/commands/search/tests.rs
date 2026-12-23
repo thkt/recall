@@ -14,6 +14,29 @@ use std::time::Duration;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 #[test]
+fn search_omits_empty_and_repeated_slugs_after_removing_control_characters() {
+    let (_dir, path) = command_index(|conn| {
+        for (id, slug) in [
+            ("empty", ""),
+            ("color", "\x1b[31m\x1b[0m"),
+            ("prefix-one", "\x1b[1mprefix\x1b[0m"),
+            ("pre\x07fix-two", "prefix"),
+        ] {
+            conn.seed_session(id);
+            conn.run(
+                "UPDATE sessions SET slug=?1 WHERE session_id=?2",
+                [slug, id],
+            );
+            conn.seed_message(id, "user", "authentication");
+        }
+    });
+    let out = run_search_with(search_command("authentication"), &Some(path), no_load).unwrap();
+    let rows = out.json()["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|row| row.get("slug").is_none()), "{rows:?}");
+}
+
+#[test]
 fn tied_search_rows_keep_their_order_fields_excerpts_and_inspect_commands() {
     let id = "a1b2c3d4-e5f6-7890-1234-567890abcdef";
     let raw_id = format!("{id}\x1b]open");
@@ -26,50 +49,38 @@ fn tied_search_rows_keep_their_order_fields_excerpts_and_inspect_commands() {
              INSERT INTO qa_chunks (id, session_id, content, src_rowid_lo, src_rowid_hi) VALUES
               (7, 'b' || char(7), ' authentication ' || char(27) || '[31mfailed' || char(27) || '[0m' || char(10) || 'at login' || char(7) || ' ', 2, 2);");
         conn.run("INSERT INTO sessions (session_id, source, file_path, project, slug, timestamp)
-             VALUES (?1, 'claude', '/logs/a.jsonl', '/home/me/other', 'add-login-tests', 1709251200000)", [&raw_id]);
+             VALUES (?1, 'claude', '/logs/a.jsonl', '/home/me/other', 'a1b2c3d4-e5f', 1709251200000)", [&raw_id]);
         for session in ["c", "b\x07", &raw_id] {
             conn.seed_message(session, "user", "authentication flow discussion");
         }
         conn.run("INSERT INTO qa_chunks (id, session_id, content, src_rowid_lo, src_rowid_hi) VALUES (42, ?1, ?2, 3, 3)", [&raw_id, &format!("Q: authentication\n{long}")]);
     });
-    let markdown = format!(
-        concat!(
-            "Found 3 sessions:\n\n[1] 2024-03-01 | add-login-tests | other [claude]\n    /home/me/other\n    ID: {id}\n",
-            "    > Q: authentication\n    > {long}\n    inspect: recall show {id} --chunk 42 --window 0 --verify d621091cc6f1bc1b10680ab0e75f1e44e6a82d657c56f000cf3048b8c0f8fc39\n\n",
-            "[2] 2024-03-01 | fix-login | app [codex]\n    /work/app\n    ID: b\n    Parent: parent\n",
-            "    > authentication failed\n    > at login\n    inspect: recall show b --chunk 7 --window 0 --verify cdc0d201b42c0bdef2b708e876a0348980f4de7d1bf7a49a7d864448589666bd\n\n",
-            "[3] 2024-03-01 | auth-talk | unknown [claude]\n    ID: c\n",
-            "    > **authentication** flow di...\n    inspect: recall show c\n\n",
-        ),
-        id = id,
-        long = long
-    );
     let data = serde_json::json!({"results": [
-        { "session_id":id, "project":"/home/me/other", "slug":"add-login-tests", "source":"claude",
+        { "session_id":id, "project":"/home/me/other", "source":"claude",
           "timestamp":1709251200000_i64, "chunk":42, "excerpt":format!("Q: authentication\n{long}"),
-          "inspect":format!("recall show {id}") },
-        { "session_id":"b", "project":"/work/app", "slug":"fix-login", "source":"codex",
+          "inspect":"recall show --chunk 42 --window 0 --verify d621091cc6f1bc1b10680ab0e75f1e44e6a82d657c56f000cf3048b8c0f8fc39" },
+        { "session_id":"b", "parent_session_id":"parent", "project":"/work/app", "slug":"fix-login", "source":"codex",
           "timestamp":1709251200000_i64, "chunk":7, "excerpt":" authentication failed\nat login ",
-          "inspect":"recall show b --chunk 7 --window 0 --verify cdc0d201b42c0bdef2b708e876a0348980f4de7d1bf7a49a7d864448589666bd" },
+          "inspect":"recall show --chunk 7 --window 0 --verify cdc0d201b42c0bdef2b708e876a0348980f4de7d1bf7a49a7d864448589666bd" },
         { "session_id":"c", "project":"", "slug":"auth-talk", "source":"claude",
           "timestamp":1709251200000_i64, "chunk":null, "excerpt":"**authentication** flow di...", "inspect":"recall show c" },
     ]});
     let path = Some(path);
     let run = || run_search_with(search_command("authentication"), &path, no_load).unwrap();
-    run().assert_clean_output(&markdown, &data);
+    run().assert_clean_output(&data);
     let conn = db::open_existing_db(path.as_ref().unwrap()).unwrap();
     seed_unrecorded_vector(&conn, 42, "previous owner");
-    run().assert_clean_output(&markdown, &data);
+    run().assert_clean_output(&data);
     conn.batch("UPDATE qa_chunks SET embedded = 1 WHERE id = 42");
     let mut replies = search_command("authentication");
     replies.options.question = Some("authentication".into());
     let scoped = run_search_with(replies, &path, no_load).unwrap();
-    assert_eq!(scoped.data["results"], serde_json::json!([]));
+    assert_eq!(scoped.json()["results"], serde_json::json!([]));
     let out = run_search_with(search_command("authentication"), &path, || {
         Err(DegradedReason::NotInstalled)
     })
     .unwrap();
-    out.assert_output(&markdown, &data, true, &[MODEL_NOT_INSTALLED_NOTE]);
+    out.assert_output(&data, true, &[MODEL_NOT_INSTALLED_NOTE]);
 }
 
 fn no_load() -> EmbedderLoad {
@@ -92,8 +103,8 @@ fn search_by_file_without_a_query_lists_its_session_without_loading_the_model() 
         args.options.file = Some("/proj/a.rs".to_owned());
         let out = run_search_with(args, &Some(db_path), no_load).unwrap();
 
-        let (data, markdown) = expected_s1("", None);
-        out.assert_clean_output(&markdown, &data);
+        let data = expected_s1("", None);
+        out.assert_clean_output(&data);
     }
 }
 
@@ -120,14 +131,13 @@ fn text_search_starts_before_model_loading_finishes_and_shows_vector_only_matche
         conn.run("INSERT INTO qa_chunks (id, session_id, content, timestamp) VALUES (7, ?1, 'authentication', 1709251200000)", [id]);
         seed_text_vector(conn, 7, "authentication");
     });
-    let (data, markdown) = claude::search_results(
+    let data = claude::search_results(
         "proj",
         "authentication",
         [claude::ExpectedHit {
             id,
             slug: "garden-notes",
             chunk: Some(7),
-            date: "2024-03-01",
             timestamp: 1709251200000,
         }],
     );
@@ -154,7 +164,7 @@ fn text_search_starts_before_model_loading_finishes_and_shows_vector_only_matche
             },
         )
         .unwrap();
-        out.assert_clean_output(&markdown, &data);
+        out.assert_clean_output(&data);
     }
 }
 
@@ -180,13 +190,13 @@ fn a_literal_name_skips_the_model_but_plain_search_can_find_a_renamed_decision()
     let path = Some(path);
     let quoted = run_search_with(search_command(r#""Orion""#), &path, no_load).unwrap();
     assert!(!quoted.degraded);
-    let hits = quoted.data["results"].as_array().unwrap();
+    let hits = quoted.json()["results"].as_array().unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0]["session_id"], "old");
 
     let plain = run_search_with(search_command("Orion"), &path, mock_loader).unwrap();
     assert!(!plain.degraded);
-    let hits = plain.data["results"].as_array().unwrap();
+    let hits = plain.json()["results"].as_array().unwrap();
     assert_eq!(hits.len(), 2);
     assert!(hits.iter().any(|h| h["session_id"] == "old"));
     assert!(
@@ -213,10 +223,10 @@ fn turn_matches_require_text_even_when_an_unrelated_vector_matches() {
     args.turn = true;
     let out = run_search_with(args, &path, no_load).unwrap();
     assert!(!out.degraded);
-    let hits = out.data["results"].as_array().unwrap();
+    let hits = out.json()["results"].as_array().unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0]["session_id"], "pair");
     assert_eq!(hits[0]["inspect"], "recall show pair");
     let plain = run_search_with(search_command(query), &path, mock_loader).unwrap();
-    assert_eq!(plain.data["results"][0]["session_id"], "vector");
+    assert_eq!(plain.json()["results"][0]["session_id"], "vector");
 }

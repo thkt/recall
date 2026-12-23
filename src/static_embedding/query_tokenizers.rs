@@ -1,11 +1,14 @@
-use std::{collections::HashMap, fs, path::Path};
+use std::{collections::HashMap, fmt};
 
 use anyhow::{Context, Error, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{Error as DeError, MapAccess, Visitor},
+};
 use serde_json::{Map, Value, json};
 use tokenizers::{
-    Tokenizer, from_str,
-    pipeline::{Model, PreTokenizer, normalize_all},
+    Tokenizer, TruncationParams, canonicalize_value, from_json,
+    pipeline::{Model, PreTokenize, PreTokenizer, PreTokenizerScratch, Span, normalize_all},
 };
 
 #[derive(Deserialize)]
@@ -17,85 +20,186 @@ struct TokenizerFile {
 
 #[derive(Deserialize)]
 struct ModelFile {
-    vocab: HashMap<String, u32>,
+    vocab: Vocabulary,
     unk_token: String,
     #[serde(flatten)]
     settings: Map<String, Value>,
 }
 
-pub(super) struct QueryTokenizers {
-    file: TokenizerFile,
-    longest_token: usize,
-    continuing_prefix: String,
-    without_words: Tokenizer,
+struct Vocabulary {
+    ids: HashMap<Box<str>, u32>,
 }
 
-impl TokenizerFile {
-    fn tokenizer(&self, tokens: impl IntoIterator<Item = (String, u32)>) -> Result<Tokenizer> {
-        let ModelFile {
-            vocab,
-            unk_token,
-            settings,
-        } = &self.model;
-        let unknown = vocab
-            .get(unk_token)
-            .context("the vocabulary has no unknown token")?;
-        let mut vocab: HashMap<_, _> = tokens.into_iter().collect();
-        vocab.insert(unk_token.clone(), *unknown);
-        let mut model = settings.clone();
-        model.insert("vocab".into(), json!(vocab));
-        model.insert("unk_token".into(), json!(unk_token));
-        let mut file = self.components.clone();
-        file.insert("model".into(), model.into());
-        from_str(&Value::from(file).to_string()).map_err(Error::from_boxed)
+impl<'de> Deserialize<'de> for Vocabulary {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Words;
+        impl<'de> Visitor<'de> for Words {
+            type Value = Vocabulary;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map of tokens to IDs")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Vocabulary, A::Error> {
+                let mut words = Vec::new();
+                while let Some((word, id)) = map.next_entry::<Box<str>, u32>()? {
+                    if i32::try_from(id).is_err() {
+                        return Err(DeError::custom("WordPiece trie IDs must fit in 31 bits"));
+                    }
+                    words.push((word, id));
+                }
+                Ok(Vocabulary {
+                    ids: words.into_iter().collect(),
+                })
+            }
+        }
+        deserializer.deserialize_map(Words)
     }
 }
 
-impl QueryTokenizers {
-    pub(super) fn open(path: &Path) -> Result<Self> {
-        let file: TokenizerFile = serde_json::from_slice(&fs::read(path)?)?;
-        let without_words = file.tokenizer([])?;
-        let Model::WordPiece(model) = without_words.get_model() else {
-            bail!("only a WordPiece vocabulary can be narrowed to a query");
+#[derive(Default)]
+pub(super) struct TokenScratch {
+    pre_tokenizer: PreTokenizerScratch,
+    spans: Vec<Span>,
+    candidate: String,
+}
+
+pub(super) struct WordPieceLookup {
+    vocab: Vocabulary,
+    pipeline: Tokenizer,
+    unknown: u32,
+    prefix: String,
+    max_chars: Option<usize>,
+    max_bytes: Box<[usize]>,
+}
+
+fn leading_pair(word: &str) -> Option<usize> {
+    word.as_bytes()
+        .first_chunk()
+        .copied()
+        .map(u16::from_le_bytes)
+        .map(usize::from)
+}
+
+impl WordPieceLookup {
+    pub(super) fn parse(json: &str) -> Result<Self> {
+        let TokenizerFile {
+            model,
+            mut components,
+        } = serde_json::from_str(json)?;
+        let ModelFile {
+            vocab,
+            unk_token,
+            mut settings,
+        } = model;
+        let unknown = *vocab
+            .ids
+            .get(unk_token.as_str())
+            .context("missing unknown token")?;
+        settings.insert("vocab".into(), json!({(unk_token.as_str()): unknown}));
+        settings.insert("unk_token".into(), unk_token.into());
+        components.insert("model".into(), settings.into());
+        let mut config = Value::Object(components);
+        canonicalize_value(&mut config)?;
+        let pipeline = from_json(&config.to_string()).map_err(Error::from_boxed)?;
+        let Model::WordPiece(model) = pipeline.get_model() else {
+            bail!("expected WordPiece");
         };
         ensure!(
-            matches!(without_words.get_pre_tokenizer(), PreTokenizer::Bert(_))
-                && without_words.get_piece_normalizer().is_none()
-                && without_words.get_added_vocabulary().is_empty(),
-            "words must be plain substrings of the normalized query"
+            matches!(pipeline.get_pre_tokenizer(), PreTokenizer::Bert(_))
+                && pipeline.get_piece_normalizer().is_none()
+                && pipeline.get_added_vocabulary().is_empty()
+                && pipeline
+                    .get_truncation()
+                    .is_none_or(|t| *t == TruncationParams::new(t.max_length)),
+            "unsupported WordPiece pipeline"
         );
+        let prefix = model.continuing_subword_prefix();
+        let mut max_bytes = vec![1; usize::from(u16::MAX) + 1].into_boxed_slice();
+        for word in vocab.ids.keys() {
+            for piece in [Some(word.as_ref()), word.strip_prefix(prefix)]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(pair) = leading_pair(piece) {
+                    max_bytes[pair] = max_bytes[pair].max(piece.len());
+                }
+            }
+        }
         Ok(Self {
-            longest_token: file.model.vocab.keys().map(String::len).max().unwrap_or(0),
-            continuing_prefix: model.continuing_subword_prefix().to_owned(),
-            file,
-            without_words,
+            max_bytes,
+            vocab,
+            unknown,
+            prefix: prefix.to_owned(),
+            max_chars: model.max_input_chars_per_word(),
+            pipeline,
         })
     }
 
     pub(super) fn token_to_id(&self, token: &str) -> Option<u32> {
-        self.file.model.vocab.get(token).copied()
+        self.vocab.ids.get(token).copied()
     }
 
-    pub(super) fn for_text(&self, text: &str) -> Result<Tokenizer> {
-        let normalized =
-            normalize_all(self.without_words.get_normalizers(), text).map_err(Error::from_boxed)?;
-        let tokens = normalized
-            .split_whitespace()
-            .flat_map(|word| word.char_indices().map(|(start, _)| &word[start..]))
-            .flat_map(|rest| {
-                rest.char_indices()
-                    .map(|(at, c)| at + c.len_utf8())
-                    .take_while(|&end| end <= self.longest_token)
-                    .map(|end| &rest[..end])
-            })
-            .flat_map(|piece| {
-                [
-                    piece.to_owned(),
-                    format!("{}{piece}", self.continuing_prefix),
-                ]
-            })
-            .filter_map(|token| self.token_to_id(&token).map(|id| (token, id)));
-        self.file.tokenizer(tokens)
+    pub(super) fn ids(&self, text: &str, scratch: &mut TokenScratch) -> Result<Vec<u32>> {
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let text =
+            normalize_all(self.pipeline.get_normalizers(), text).map_err(Error::from_boxed)?;
+        ensure!(
+            u32::try_from(text.len()).is_ok(),
+            "normalized text exceeds span limit"
+        );
+        scratch.spans.clear();
+        self.pipeline
+            .get_pre_tokenizer()
+            .pre_tokenize(&text, &mut scratch.pre_tokenizer, &mut scratch.spans)
+            .map_err(Error::from_boxed)?;
+        let mut ids = Vec::with_capacity(scratch.spans.len());
+        for span in &scratch.spans {
+            let word = &text[span.range()];
+            let start = ids.len();
+            if !self.append_word(word, &mut scratch.candidate, &mut ids) {
+                ids.truncate(start);
+                ids.push(self.unknown);
+            }
+        }
+        if let Some(limit) = self.pipeline.get_truncation() {
+            ids.truncate(limit.max_length);
+        }
+        Ok(ids)
+    }
+
+    fn append_word(&self, mut word: &str, candidate: &mut String, ids: &mut Vec<u32>) -> bool {
+        if self.max_chars.is_some_and(|max| word.chars().count() > max) {
+            return false;
+        }
+        let mut prefix = 0;
+        while !word.is_empty() {
+            let budget = leading_pair(word).map_or(1, |pair| self.max_bytes[pair]);
+            let rest = &word[..word.floor_char_boundary(budget)];
+            let mut piece = if prefix == 0 {
+                rest
+            } else {
+                candidate.clear();
+                candidate.push_str(&self.prefix);
+                candidate.push_str(rest);
+                candidate.as_str()
+            };
+            loop {
+                if piece.len() <= prefix {
+                    return false;
+                }
+                if let Some(id) = self.token_to_id(piece) {
+                    ids.push(id);
+                    word = &word[piece.len() - prefix..];
+                    break;
+                }
+                piece = &piece[..piece.floor_char_boundary(piece.len() - 1)];
+            }
+            prefix = self.prefix.len();
+        }
+        true
     }
 }
 

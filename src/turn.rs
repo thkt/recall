@@ -31,19 +31,20 @@ pub(crate) fn reference(
     let Some(range) = bounds(conn, session, id)? else {
         return Ok(None);
     };
-    Ok(digest(conn, session, &range)?.map(|hash| (id, hash)))
+    Ok(digest(conn, session, &range, |_, _, _| {})?.map(|hash| (id, hash)))
 }
 
-pub(crate) fn verified_bounds(
+pub(crate) fn read_verified(
     conn: &Connection,
     session_id: &str,
     chunk_id: i64,
     expected: &str,
+    visit: impl FnMut(i64, &str, &str),
 ) -> Result<RangeInclusive<i64>> {
     let changed =
         || RecallError::Usage("The indexed conversation changed. Run recall search again.".into());
     let bounds = bounds(conn, session_id, chunk_id)?.ok_or_else(changed)?;
-    if digest(conn, session_id, &bounds)?.as_deref() != Some(expected) {
+    if digest(conn, session_id, &bounds, visit)?.as_deref() != Some(expected) {
         return Err(changed().into());
     }
     Ok(bounds)
@@ -53,9 +54,10 @@ fn digest(
     conn: &Connection,
     session: &str,
     bounds: &RangeInclusive<i64>,
+    mut visit: impl FnMut(i64, &str, &str),
 ) -> Result<Option<String>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT role, text FROM messages WHERE session_id = ?1 AND rowid BETWEEN ?2 AND ?3 ORDER BY rowid"
+        "SELECT id, c1, c2 FROM messages_content WHERE c0 = ?1 AND id BETWEEN ?2 AND ?3 ORDER BY id"
     )?;
     let mut rows = stmt.query((session, bounds.start(), bounds.end()))?;
     let mut hash = Sha256::new();
@@ -64,10 +66,11 @@ fn digest(
     let mut found = false;
     while let Some(row) = rows.next()? {
         found = true;
-        for i in [0, 1] {
-            let Ok(value) = row.get_ref(i)?.as_str() else {
-                return Ok(None);
-            };
+        let (Ok(role), Ok(text)) = (row.get_ref(1)?.as_str(), row.get_ref(2)?.as_str()) else {
+            return Ok(None);
+        };
+        visit(row.get(0)?, role, text);
+        for value in [role, text] {
             hash.update((value.len() as u64).to_be_bytes());
             hash.update(value);
         }

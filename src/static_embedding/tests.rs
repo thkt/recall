@@ -137,6 +137,37 @@ fn a_document_without_tokens_is_embedded_as_the_unknown_row_and_a_query_without_
     }
 }
 
+fn word_piece_fixture() -> Fixture {
+    let fixture = Fixture::new(false);
+    let mut json = tokenizer_json(false);
+    json["pre_tokenizer"] = json!({"type": "BertPreTokenizer"});
+    json["model"] = json!({
+        "type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "##",
+        "max_input_chars_per_word": 100,
+        "vocab": {"[UNK]": 0, "hello": 1, "##s": 2, "認": 3}
+    });
+    fs::write(fixture.dir.path().join("tokenizer.json"), json.to_string()).unwrap();
+    fixture
+}
+
+#[test]
+fn word_piece_batches_match_single_documents_after_the_model_file_is_removed() {
+    let fixture = word_piece_fixture();
+    let model = fixture.load();
+    model.probe_document().unwrap();
+    fs::remove_file(fixture.dir.path().join("tokenizer.json")).unwrap();
+    let long = "hellos 認 ".repeat(2000);
+    let texts = ["hellos", ZERO_WIDTH_JOINER, "認", "unknown", &long];
+    let singles = texts.map(|text| document(&model, text));
+    assert_eq!(singles[1], unit(&[(0, 1.0)]));
+    assert_eq!(model.embed_documents_batch(&texts).unwrap(), singles);
+    let batch = model.embed_documents_batch(&texts.repeat(26)).unwrap();
+    assert_eq!(batch.len(), 130);
+    for group in batch.chunks(texts.len()) {
+        assert_eq!(group, singles);
+    }
+}
+
 #[test]
 fn a_batch_returns_one_vector_per_text_in_order_across_threads() {
     let model = Fixture::new(false).load();

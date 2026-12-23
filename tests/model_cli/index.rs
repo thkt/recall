@@ -8,20 +8,19 @@ fn item(role: &str, text: &str) -> Value {
 #[test]
 fn lifecycle() {
     let c = Cli::new();
-    assert_eq!(c.run(&["status"])["sessions"], 0);
-    assert_eq!(c.run(&["doctor"])["healthy"], false);
-    assert_eq!(
-        c.human(&["search", "missing"], 0).1,
-        "No sessions indexed. Run `recall index` first.\n"
-    );
-    c.error(&["show", "missing"], 64);
+    for args in [&["status"][..], &["doctor"], &["search", "missing"]] {
+        let report = envelope(&mut c.command(args));
+        assert_eq!(report["degraded"], true);
+        assert!(report["notes"].to_string().contains("recall index"));
+        if args[0] == "search" {
+            assert_eq!(report["data"]["results"], json!([]));
+        }
+    }
     assert!(
-        c.human(&["show", "missing"], 64)
-            .1
+        c.error(&["show", "missing"], 64)
             .contains("Database not found")
     );
     assert_eq!(c.run(&["classify", "--dry-run"])["classified"], 0);
-    assert!(c.search(&["missing"]).is_empty());
     assert!(!c.db.exists());
     assert_eq!(
         c.run(&["index"])["observations"]["counts"]["sessions_stored"],
@@ -48,7 +47,6 @@ fn lifecycle() {
             assert_eq!(issue[key], 1);
         }
     }
-    c.human(&["rebuild"], 0);
     assert_eq!(texts(&c.run(&["show", "remote"]))[0], "what is red?");
     assert_eq!(c.run(&["classify", "--all"])["classified"], 0);
     fs::write(&rollout, text).unwrap();
@@ -99,7 +97,7 @@ fn chunk_failure_recovery() {
     fs::write(c.log("new"), format!("{}\n", turn("user", "unrelated"))).unwrap();
     c.sql("CREATE TRIGGER stop_edit BEFORE INSERT ON qa_chunks WHEN NEW.session_id='existing' BEGIN SELECT RAISE(ABORT, 'stop edit'); END");
     for command in ["index", "rebuild"] {
-        assert!(c.human(&[command], 74).1.contains("stop edit"));
+        assert!(c.error(&[command], 74).contains("stop edit"));
         assert_eq!(ids(&c.search(&["original"])), ["existing"]);
         for (query, id) in [("correction", "existing"), ("unrelated", "new")] {
             let expected: Vec<_> = (command == "rebuild").then_some(id).into_iter().collect();
@@ -153,7 +151,7 @@ fn scan_changes() {
         write(&rollout(i), &format!("case-{i}"), source);
     }
     envelope(
-        c.json(&["index", "--verbose"])
+        c.command(&["index", "--verbose"])
             .env("RUST_LOG", "recall::indexer=debug"),
     );
     assert_eq!(c.run(&["status"])["sessions"], sources.len() + 1);
@@ -191,9 +189,9 @@ fn scan_changes() {
         expected
     );
     assert!(
-        c.human(&["search", "guarded", "--include-automated"], 0)
-            .0
-            .contains(parent)
+        c.search(&["guarded", "--include-automated"])
+            .iter()
+            .any(|hit| hit["session_id"] == "agent-one" && hit["parent_session_id"] == parent)
     );
     let skipped = |cmd: &mut Command| {
         assert!(
@@ -203,17 +201,17 @@ fn scan_changes() {
                 .is_empty()
         )
     };
-    skipped(c.json(&["index"]).env("RECALL_CODEX_DIR", "relative"));
+    skipped(c.command(&["index"]).env("RECALL_CODEX_DIR", "relative"));
     let hidden = c.root.path().join("hidden");
     fs::rename(&c.codex, &hidden).unwrap();
     skipped(
-        c.json(&["index"])
+        c.command(&["index"])
             .env("RECALL_CODEX_ARCHIVED_DIR", &c.claude),
     );
     fs::rename(hidden, &c.codex).unwrap();
     {
         let _restore = temporary_mode(&date, 0);
-        skipped(&mut c.json(&["index"]));
+        skipped(&mut c.command(&["index"]));
         assert_eq!(c.run(&["status"])["sessions"], sources.len() + 1);
     }
     let edge = c.claude.join("d/".repeat(9));
@@ -320,8 +318,8 @@ fn tokenizers_upgrade_keeps_the_previous_index_readable_and_separate() {
         .unwrap();
     let before = fs::read(&c.db).unwrap();
     c.pairs("current", &[("new question", "new answer")]);
-    envelope(c.json(&["index"]).env_remove("RECALL_DB"));
-    let current = envelope(c.json(&["status"]).env_remove("RECALL_DB"));
+    envelope(c.command(&["index"]).env_remove("RECALL_DB"));
+    let current = envelope(c.command(&["status"]).env_remove("RECALL_DB"));
     assert_eq!(current["data"]["sessions"], 2);
     assert_eq!(c.run(&["status"])["sessions"], 1);
     assert_eq!(c.one(&["question"])["session_id"], "previous");
@@ -355,7 +353,7 @@ fn codex_rollouts_with_an_extra_uuid_keep_both_conversations() {
         .with_added_extension("zst");
     for command in ["index", "index", "rebuild"] {
         envelope(
-            c.json(&[command])
+            c.command(&[command])
                 .env("RECALL_CODEX_ARCHIVED_DIR", &archive),
         );
         assert_eq!(c.run(&["status"])["sessions"], 2);
@@ -381,30 +379,34 @@ fn incremental_summary_counts_chunks_created_during_reconciliation() {
     c.pairs("one", &[("first", "answer")]);
     c.run(&["index"]);
     c.pairs("one", &[("first", "answer"), ("second", "another answer")]);
-    let (out, err) = c.human(&["index"], 0);
-    assert!(err.contains("1 new chunk"), "{err}");
-    assert!(out.is_empty());
-    assert!(!err.contains("index: ") && !err.contains('\x1b'));
+    let counts = &c.run(&["index"])["observations"]["counts"];
+    assert_eq!(
+        counts["chunks_created_committed"].as_u64().unwrap()
+            + counts["chunks_reconciled_created_committed"]
+                .as_u64()
+                .unwrap(),
+        1
+    );
     assert_eq!(c.run(&["status"])["qa_chunks"], 2);
 }
 
 #[test]
-fn display_modes_keep_diagnostics_for_verbose_and_json() {
+fn only_verbose_emits_stage_diagnostics() {
     let c = Cli::new();
     c.pairs("one", &[("first", "answer")]);
     for action in ["index", "rebuild"] {
-        let (_, plain) = c.human(&[action], 0);
-        assert!(!plain.contains("index: observations:"));
-        assert!(plain.contains("1 session") && plain.contains("1 pending"));
-        for flag in ["--verbose", "--json"] {
-            let (_, err) = c.human(&[action, flag], 0);
-            assert!(
-                err.contains("index: embedding counts: ") && err.contains("index: observations: ")
-            );
-        }
+        let (out, err) = c.raw(&[action]);
+        assert!(err.is_empty(), "{err}");
+        let report: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            report["data"]["observations"]["counts"]["sessions_stored"],
+            1
+        );
+        assert_eq!(
+            report["data"]["observations"]["counts"]["chunks_unattempted"],
+            1
+        );
+        let (_, err) = c.raw(&[action, "--verbose"]);
+        assert!(err.contains("index: embedding counts: ") && err.contains("index: observations: "));
     }
-    let (status, _) = c.human(&["status"], 0);
-    assert!(status.contains("Claude Code: 1") && status.contains("Codex: 0"));
-    assert!(status.contains("Embedded: 0/1 (0%)"));
-    assert!(!status.contains('\x1b'));
 }

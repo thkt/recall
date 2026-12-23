@@ -19,14 +19,8 @@ pub(crate) struct ChunkStats {
     pub peak_session_bytes: usize,
 }
 
-pub(super) const PENDING_ROWS: &str = concat!(
-    "SELECT s.session_id, m.rowid FROM messages m
-     CROSS JOIN sessions s ON s.session_id = m.session_id
-     WHERE m.rowid BETWEEN ?1 AND ?2 AND ",
-    chunks_pending!(),
-    " ORDER BY s.session_id, m.rowid"
-);
-pub(super) const READ_MESSAGE: &str = "SELECT role, text FROM messages WHERE rowid = ?1";
+pub(super) const SESSION_MESSAGES: &str = "SELECT c1 AS role, c2 AS text, id FROM messages_content
+     WHERE c0 = ?1 AND id BETWEEN ?2 AND ?3 ORDER BY id";
 
 #[cfg(test)]
 pub(crate) fn index_chunks(conn: &mut Connection) -> Result<ChunkStats> {
@@ -43,7 +37,6 @@ pub(super) fn index_chunks_observed(
         ("chunks_created_committed", 0),
     ]);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (mut start, mut end) = (i64::MAX, i64::MIN);
     let sessions: Vec<_> = read_rows(
         &tx,
         concat!(
@@ -58,14 +51,11 @@ pub(super) fn index_chunks_observed(
                 (Ok(lo), Ok(hi)) => (lo, hi),
                 _ => (i64::MIN, i64::MAX),
             };
-            if lo <= hi {
-                start = start.min(lo);
-                end = end.max(hi);
-            }
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<i64>>(1)?,
-                lo..=hi,
+                lo,
+                hi,
             ))
         },
     )?;
@@ -84,22 +74,13 @@ pub(super) fn index_chunks_observed(
     let mut stats = ChunkStats::default();
     let mut empty = 0;
     {
-        let mut keys = tx.prepare(PENDING_ROWS)?;
-        let mut read = tx.prepare(READ_MESSAGE)?;
-        let mut rows = keys.query([start, end])?;
-        let mut next = rows.next()?;
-        for (i, (session_id, timestamp, bounds)) in sessions.iter().enumerate() {
+        let mut read = tx.prepare(SESSION_MESSAGES)?;
+        for (i, (session_id, timestamp, lo, hi)) in sessions.iter().enumerate() {
             let mut body = Vec::new();
             let mut bytes = 0;
-            while let Some(row) = next
-                && row.get_ref(0)?.as_str()? == session_id.as_str()
-            {
-                let rowid = row.get::<_, i64>(1)?;
-                next = rows.next()?;
-                if !bounds.contains(&rowid) {
-                    continue;
-                }
-                let (role, text): (String, String) = read.query_row([rowid], |r| r.try_into())?;
+            let mut rows = read.query((session_id, lo, hi))?;
+            while let Some(row) = rows.next()? {
+                let (role, text, rowid): (String, String, i64) = row.try_into()?;
                 stats.messages_read += 1;
                 bytes += text.len();
                 if let Some(role) = Role::from_db(&role) {
@@ -118,7 +99,6 @@ pub(super) fn index_chunks_observed(
                 stage.progress(i + 1, total);
             }
         }
-        anyhow::ensure!(next.is_none(), "unmatched message owner during chunking");
     }
     for (session_id, ..) in sessions {
         chunk_state::record_chunked(&tx, &session_id)?;

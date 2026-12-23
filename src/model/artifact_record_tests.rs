@@ -1,17 +1,14 @@
 use super::*;
-use crate::commands::{index::index_embedder, open_or_create_db};
+use crate::commands::open_or_create_db;
 use crate::embedding::Embed;
-use crate::model::{
-    ModelHost, cache, sha256_hex,
-    tests::{FakeHost, no_recover},
-};
+use crate::model::{ModelHost, cache, sha256_hex, tests::FakeHost};
 use crate::test_support::{
     expected_s1, failing_model, files::write, permissions::temporary_mode, rewrite_with_mtime,
     seed_healthy_index,
 };
 use crate::{dispatch, parse_cli};
-use crossbeam_utils::atomic::AtomicCell;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::thread;
 use std::time::Duration;
 
@@ -20,7 +17,7 @@ struct SyntheticModel {
     root: PathBuf,
     spec: ModelSpec,
     records: PathBuf,
-    hashes: AtomicCell<usize>,
+    hashes: AtomicUsize,
 }
 
 impl SyntheticModel {
@@ -41,7 +38,7 @@ impl SyntheticModel {
             dir,
             root,
             spec,
-            hashes: AtomicCell::new(0),
+            hashes: AtomicUsize::new(0),
         }
     }
 
@@ -52,7 +49,7 @@ impl SyntheticModel {
             &self.spec,
             Some(&self.records),
             |root, spec| {
-                self.hashes.fetch_add(1);
+                self.hashes.fetch_add(1, Relaxed);
                 cache::cached_artifacts(spec, root)
             },
         )
@@ -60,6 +57,12 @@ impl SyntheticModel {
 
     fn serve<R>(&self, host: &FakeHost, f: impl FnOnce(&ModelHost<'_>) -> R) -> R {
         host.serve_resolving(&|check| self.resolve(check), f)
+    }
+
+    fn load_cached(&self, host: &FakeHost) {
+        self.serve(host, |model| {
+            model.load_cached().unwrap();
+        });
     }
 
     fn record_count(&self) -> usize {
@@ -84,8 +87,11 @@ fn search_rechecks_only_the_missing_record() {
         model.resolve(ArtifactCheck::TrustRecord).unwrap().root,
         model.root
     );
-    model.serve(&host, index_embedder).unwrap();
-    assert_eq!((model.hashes.load(), host.loads.load()), (1, 1));
+    model.load_cached(&host);
+    assert_eq!(
+        (model.hashes.load(Relaxed), host.loads.load(Relaxed)),
+        (1, 1)
+    );
 
     let reused = model.resolve(ArtifactCheck::TrustRecord).unwrap();
     assert_eq!(reused.root, model.root);
@@ -97,8 +103,11 @@ fn search_rechecks_only_the_missing_record() {
             expected.0 += 1;
         }
         expected.1 += 1;
-        model.serve(&host, index_embedder).unwrap();
-        assert_eq!((model.hashes.load(), host.loads.load()), expected);
+        model.load_cached(&host);
+        assert_eq!(
+            (model.hashes.load(Relaxed), host.loads.load(Relaxed)),
+            expected
+        );
     }
 }
 
@@ -120,9 +129,9 @@ fn changing_either_checksum_or_rewriting_its_file_forces_a_hash() {
             Some(DegradedReason::ProbeFailed)
         );
         model.spec = original;
-        assert_eq!((model.hashes.load(), model.record_count()), (2, 1));
+        assert_eq!((model.hashes.load(Relaxed), model.record_count()), (2, 1));
         assert!(model.resolve(check).unwrap().trusted_record.is_some());
-        assert_eq!(model.hashes.load(), 2);
+        assert_eq!(model.hashes.load(Relaxed), 2);
 
         let path = model.root.join(name);
         let original = fs::metadata(&path).unwrap();
@@ -141,7 +150,7 @@ fn changing_either_checksum_or_rewriting_its_file_forces_a_hash() {
             model.resolve(check).err(),
             Some(DegradedReason::ProbeFailed)
         );
-        assert_eq!((model.hashes.load(), model.record_count()), (3, 0));
+        assert_eq!((model.hashes.load(Relaxed), model.record_count()), (3, 0));
     }
 }
 
@@ -151,34 +160,38 @@ fn command_loads_recheck_or_reuse_artifacts() {
     let db_path = model.dir.path().join("recall.db");
     seed_healthy_index(&open_or_create_db(&db_path).unwrap());
     let host = FakeHost::healthy();
-    let counts = || (model.hashes.load(), model.record_count(), host.loads.load());
+    let counts = || {
+        (
+            model.hashes.load(Relaxed),
+            model.record_count(),
+            host.loads.load(Relaxed),
+        )
+    };
 
     let call = |args: &[&str]| {
         let mut cli = parse_cli(args.iter().map(Into::into).collect()).unwrap();
         cli.db_path = Some(db_path.clone());
-        model
-            .serve(&host, |h| dispatch(cli, h, no_recover))
-            .unwrap()
+        model.serve(&host, |h| dispatch(cli, h)).unwrap()
     };
     let status = || call(&["recall", "status"]);
-    assert_eq!(status().data["model_ready"], true);
+    assert_eq!(status().json()["model_ready"], true);
     assert_eq!(counts(), (1, 0, 0), "status before verification");
 
     for loads in 1..=2 {
-        model.serve(&host, index_embedder).unwrap();
+        model.load_cached(&host);
         assert_eq!(counts(), (2, 1, loads), "index {loads}");
     }
     let out = call(&["recall", "search", "healthy chunk"]);
-    let (data, text) = expected_s1("healthy chunk", Some(1));
-    out.assert_clean_output(&text, &data);
+    let data = expected_s1("healthy chunk", Some(1));
+    out.assert_clean_output(&data);
     assert_eq!(counts(), (2, 1, 3), "search after index");
 
     let doctor = call(&["recall", "doctor"]);
-    assert_eq!(doctor.data["healthy"], true);
+    assert_eq!(doctor.json()["healthy"], true);
     assert!(!doctor.degraded);
     assert_eq!(counts(), (3, 1, 4), "doctor");
 
-    assert_eq!(status().data["model_ready"], true);
+    assert_eq!(status().json()["model_ready"], true);
     assert_eq!(counts(), (4, 1, 4), "status after verification");
 }
 
@@ -205,10 +218,10 @@ fn search_hashes_and_loads_when_the_record_cannot_be_written_or_read() {
         };
         let host = FakeHost::healthy();
         for _ in 0..2 {
-            model.serve(&host, index_embedder).unwrap();
+            model.load_cached(&host);
         }
         assert_eq!(
-            model.hashes.load(),
+            model.hashes.load(Relaxed),
             if repairable { 1 } else { 2 },
             "{record_state}"
         );
@@ -228,22 +241,22 @@ fn failed_loads_invalidate_only_the_records_they_trusted() {
         ] {
             let model = SyntheticModel::new();
             let first = FakeHost::healthy();
-            model.serve(&first, index_embedder).unwrap();
+            model.load_cached(&first);
             let failing = FakeHost {
                 model: load,
                 ..FakeHost::healthy()
             };
             let result = model.serve(&failing, |h| h.load(check));
             assert_eq!(result.err(), expected, "{check:?}");
-            assert_eq!(failing.loads.load(), 1, "{check:?}");
+            assert_eq!(failing.loads.load(Relaxed), 1, "{check:?}");
             let new_hash = usize::from(forced);
             assert_eq!(
-                (model.hashes.load(), model.record_count()),
+                (model.hashes.load(Relaxed), model.record_count()),
                 (1 + new_hash, new_hash),
                 "{check:?}"
             );
-            model.serve(&first, index_embedder).unwrap();
-            assert_eq!(model.hashes.load(), 2, "{check:?}");
+            model.load_cached(&first);
+            assert_eq!(model.hashes.load(Relaxed), 2, "{check:?}");
             assert_eq!(model.record_count(), 1, "{check:?}");
         }
     }
@@ -275,7 +288,7 @@ fn replacing_either_artifact_during_hashing_withholds_the_record() {
             assert_eq!(model.record_count(), usize::from(existing));
             model.resolve(ArtifactCheck::TrustRecord).unwrap();
             assert_eq!(
-                (model.hashes.load(), model.record_count()),
+                (model.hashes.load(Relaxed), model.record_count()),
                 (1 + usize::from(existing), 1),
                 "{name}"
             );

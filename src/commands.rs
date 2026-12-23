@@ -7,10 +7,9 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 
 use crate::db;
-use crate::envelope::Note;
 use crate::error::RecallError;
-use crate::model::{self, DegradedReason, EmbedderLoad};
-use crate::runtime::{create_private_file, home_dir, info as cli_info};
+use crate::model;
+use crate::runtime::{create_private_file, home_dir};
 
 pub(crate) mod classify;
 pub(crate) mod doctor;
@@ -21,11 +20,6 @@ pub(crate) mod show;
 pub(crate) mod status;
 
 pub(crate) use read_index::ReadIndex;
-
-fn report_missing_index(path: &Path) {
-    cli_info(&format!("database not found at {}", path.display()));
-    cli_info("run `recall index` to create the index.");
-}
 
 pub(crate) fn open_or_create_db(path: &Path) -> Result<Connection> {
     if let Err(error) = create_dir_all(path.parent().unwrap_or(Path::new("")))
@@ -45,10 +39,8 @@ pub(crate) fn open_or_create_db(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-pub(crate) fn identity_mismatch_note(error: &model::IndexIdentityError) -> Note {
-    Note::new(format!(
-        "semantic search unavailable: {error}; results are text-only"
-    ))
+pub(crate) fn identity_mismatch_note(error: &model::IndexIdentityError) -> String {
+    format!("semantic search unavailable: {error}; results are text-only")
 }
 
 pub(crate) fn resolve_db_path(db_path: &Option<PathBuf>) -> Result<PathBuf> {
@@ -64,20 +56,6 @@ pub(crate) fn resolve_db_path(db_path: &Option<PathBuf>) -> Result<PathBuf> {
         .join("recall/indexes")
         .join(model::selected().identity())
         .join("recall.db"))
-}
-
-pub(crate) fn report_model_load(
-    loaded: EmbedderLoad,
-    report_info: impl FnOnce(&str),
-) -> EmbedderLoad {
-    loaded.inspect_err(|&reason| {
-        report_info(&search_degraded_note(reason));
-        reason.log_load_failure();
-    })
-}
-
-pub(crate) fn search_degraded_note(reason: DegradedReason) -> String {
-    format!("note: {}.", reason.user_note())
 }
 
 #[cfg(test)]

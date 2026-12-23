@@ -1,5 +1,7 @@
+use std::collections::HashMap;
+
 use super::*;
-use crate::db::setup_test_db;
+use crate::db::{open_db, setup_test_db};
 use crate::embedder::INT8_SCALE;
 use crate::search::CurrentSession;
 use crate::test_support::TestSql as _;
@@ -17,12 +19,20 @@ fn vector(seed: i64) -> Vec<f32> {
 }
 
 fn store_chunks(conn: &Connection, ids: impl IntoIterator<Item = i64>) {
+    let mut vectors = HashMap::new();
+    let mut chunk = conn.prepare(
+        "INSERT INTO qa_chunks (id, session_id, content, embedded) VALUES (?1, 's' || (?1 * 7 % 40), '', 1)",
+    ).unwrap();
+    let mut insert = conn
+        .prepare("INSERT INTO vec_chunks (rowid, embedding) VALUES (?1, vec_int8(?2))")
+        .unwrap();
     for id in ids {
-        conn.run(
-            "INSERT INTO qa_chunks (id, session_id, content) VALUES (?1, 's' || (?1 * 7 % 40), '')",
-            [id],
-        );
-        conn.seed_chunk_vector(id, &vector(id * id % DISTINCT_VECTORS));
+        let seed = id * id % DISTINCT_VECTORS;
+        let bytes = vectors
+            .entry(seed)
+            .or_insert_with(|| quantize_int8(vector(seed)));
+        chunk.execute([id]).unwrap();
+        insert.execute((id, bytes.as_slice())).unwrap();
     }
 }
 
@@ -41,7 +51,7 @@ fn squared_distances(hits: Vec<VecHit>) -> Vec<VecHit> {
 
 #[test]
 fn scanning_the_vector_blocks_returns_the_same_chunks_as_the_vec0_query() {
-    let (_dir, conn) = setup_test_db();
+    let conn = open_db(":memory:".as_ref()).unwrap();
     let tx = conn.unchecked_transaction().unwrap();
     for session in 0..40 {
         tx.seed_session(&format!("s{session}"));

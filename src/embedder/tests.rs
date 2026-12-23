@@ -125,18 +125,22 @@ impl MockEmbedder {
     }
 
     pub(crate) fn deterministic_vector(text: &str) -> Vec<f32> {
-        let dims = EMBEDDING_DIMS;
-        let mut v = vec![0.0f32; dims];
-        for (i, b) in text.bytes().enumerate() {
-            v[i % dims] += b as f32;
-        }
-        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if norm > 0.0 {
-            for x in &mut v {
-                *x /= norm;
+        use std::hash::{DefaultHasher, Hasher};
+
+        let mut hash = DefaultHasher::new();
+        hash.write(text.as_bytes());
+        let magnitude = 1.0 / (EMBEDDING_DIMS as f32).sqrt();
+        let mut vector = vec![magnitude; EMBEDDING_DIMS];
+        for (index, block) in vector.chunks_mut(64).enumerate() {
+            hash.write_usize(index);
+            let bits = hash.finish();
+            for (bit, value) in block.iter_mut().enumerate() {
+                if bits & (1 << bit) == 0 {
+                    *value = -magnitude;
+                }
             }
         }
-        v
+        vector
     }
 }
 
@@ -394,9 +398,12 @@ fn overlapping_index_processes_keep_vectors_for_the_replacement_text() {
             Observer::stderr(),
         )
         .unwrap();
-        assert_eq!(result.data["embedded"], expected_embedded);
-        assert_eq!(result.data["failed_count"], 0);
-        assert_eq!(result.data["observations"]["counts"]["inference_chunks"], 1);
+        assert_eq!(result.json()["embedded"], expected_embedded);
+        assert_eq!(result.json()["failed_count"], 0);
+        assert_eq!(
+            result.json()["observations"]["counts"]["inference_chunks"],
+            1
+        );
     }
 
     if let Some(root) = env::var_os("RECALL_EMBED_RACE_ROOT") {
@@ -569,7 +576,8 @@ const EIGHT_MIB: usize = 8 * 1024 * 1024;
 
 #[test]
 fn byte_bounded_pages_preserve_unicode_nuls_and_an_oversized_chunk() {
-    let (_dir, mut conn) = pending_index([
+    let mut conn = open_db(":memory:".as_ref()).unwrap();
+    conn.seed_pending_chunks([
         "c".repeat(EIGHT_MIB + 1),
         "b".repeat(EIGHT_MIB / 2),
         "a".repeat(EIGHT_MIB / 2 - 3),
@@ -631,17 +639,15 @@ fn resaving_a_chunk_replaces_its_one_vector_row_with_the_new_bytes() {
     assert_eq!(chunks[0].content, "changed");
     let (mut vector, mut expected): (Vec<_>, Vec<_>) = QUANTIZATION_CASES
         .into_iter()
-        .flat_map(|(inputs, levels)| inputs.into_iter().zip(levels))
+        .flat_map(|(inputs, levels)| inputs.into_iter().zip(levels.map(i8::cast_unsigned)))
         .unzip();
     vector.resize(EMBEDDING_DIMS, 0.0);
     expected.resize(EMBEDDING_DIMS, 0);
+    let expected = (1, expected);
     let other = saved_vector(&conn, 2);
     for _ in 0..2 {
         assert_eq!(save_embeddings(&mut conn, &chunks, [&vector]).unwrap(), 1);
-        assert_eq!(
-            saved_vector(&conn, 1),
-            (1, bytemuck::cast_slice::<i8, u8>(&expected).to_vec())
-        );
+        assert_eq!(saved_vector(&conn, 1), expected);
         assert_eq!(saved_vector(&conn, 2), other);
         conn.assert_count("vec_chunks", 2);
         conn.assert_count("qa_chunks WHERE embedded = 1", 2);
