@@ -53,7 +53,7 @@ Keep the inner double quotes for literal phrases. Phrases and uppercase `AND`, `
 
 - `--turn` requires 2–16 distinct terms. The preceding question and one reply must each match at least one term and together cover all terms. It cannot be combined with phrases, Boolean operators, `--question`, or `--partial`.
 - `--question` looks for the literal string in the last user message before each reply. Both `--question` and `--turn` skip the model.
-- `--partial` takes effect when no message matches every term after filtering. It accepts 3–16 distinct terms, at least two of them three or more characters long. Semantic search still uses the original query.
+- `--partial` takes effect when no message matches every term after filtering. It accepts 3–16 distinct terms, at least two of them three or more characters long. Phrases, Boolean operators, and `--question` disable `--partial`. Semantic search still uses the original query.
 
 By default, search excludes sessions classified as automated and the current session identified by `CLAUDE_CODE_SESSION_ID`. Use `--include-automated` and `--include-current` respectively to include them. See `recall search --help` for more filters.
 
@@ -62,7 +62,7 @@ By default, search excludes sessions classified as automated and the current ses
 ```sh
 recall model download
 recall index
-recall search "申し込みの期限"
+recall search "application deadline"
 ```
 
 The default model is about 410 MB. When the index has usable vectors, plain queries combine keyword and semantic search.
@@ -77,7 +77,7 @@ recall index
 recall search "申し込みの期限"
 ```
 
-These settings apply to the current shell. Each model has a separate index by default. Repeat the first two lines in a new shell to update or search the same index.
+These settings apply to the current shell. Each model has a separate index by default. In a new shell, repeat the first two lines from the repository root to update or search the same index.
 
 ## Manage the index
 
@@ -108,7 +108,7 @@ Most commands print JSON by default. When you pipe or redirect stdout, `index` a
 
 - On success, read `data` from the JSON object on stdout. Check `degraded` and `notes` even on exit code 0.
 - On failure, parse the last line of stderr as JSON. It contains `error.code`, `error.message`, and `error.retryable`. It may also include `error.next_step` and `notes`.
-- Help and version output are plain text. Save the output of `recall model manifest` directly as a JSON file for `--model-manifest`.
+- Help and version output are plain text. `recall model manifest` prints the manifest without a `data` wrapper. Save it directly as a JSON file for `--model-manifest`.
 
 ## Development
 

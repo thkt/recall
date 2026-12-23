@@ -45,7 +45,7 @@ recall "authentication"
 | 指定ファイルを扱った Claude Code の会話 | `recall search --file src/main.rs` |
 | フレーズそのもの | `recall search '"IS NOT NULL"'` |
 | 同じメッセージに両方の語がある箇所 | `recall search 'login AND payment'` |
-| 質問と返信のどちらに語があるか分からない場合 | `recall search "Orion production logs" --turn` |
+| 質問と返信に検索語が分かれている箇所 | `recall search "Orion production logs" --turn` |
 | 「Orion」を含む質問に対する「approved」を含む返信 | `recall search "approved" --question "Orion"` |
 | 全語がそろわなければ 1 語足りない箇所も探す | `recall search "Orion retention revision" --partial` |
 
@@ -53,7 +53,7 @@ recall "authentication"
 
 - `--turn` は直前の質問と返信 1 件にそれぞれ 1 語以上、合わせて全語がある組を探します。異なる 2〜16 語を指定します。フレーズ、論理演算子、`--question`、`--partial` とは併用できません。
 - `--question` は返信の直前にあるユーザーメッセージだけを質問として扱います。質問には指定した文字列が必要です。`--turn` と `--question` はモデルを使いません。
-- `--partial` は絞り込み後に全語を含むメッセージがないときに働きます。異なる 3〜16 語のうち 2 語以上が 3 文字以上の場合に使えます。意味検索には元のクエリを使います。
+- `--partial` は絞り込み後に全語を含むメッセージがないときに働きます。異なる 3〜16 語のうち 2 語以上が 3 文字以上の場合に使えます。フレーズ、論理演算子、`--question` を使うと `--partial` は効きません。意味検索には元のクエリを使います。
 
 既定では自動生成と分類された会話と、`CLAUDE_CODE_SESSION_ID` が示す実行中の会話を除きます。含めるにはそれぞれ `--include-automated`、`--include-current` を指定します。ほかの条件は `recall search --help` で確認できます。
 
@@ -62,7 +62,7 @@ recall "authentication"
 ```sh
 recall model download
 recall index
-recall search "申し込みの期限"
+recall search "application deadline"
 ```
 
 既定のモデルは約 410 MB です。索引に利用可能なベクトルがあると、通常の検索でキーワードと意味の両方を使います。
@@ -77,7 +77,7 @@ recall index
 recall search "申し込みの期限"
 ```
 
-この設定は現在のシェルに適用されます。既定ではモデルごとに索引が分かれます。別のシェルでも同じ索引を更新・検索するには、冒頭の 2 行を再実行してください。
+この設定は現在のシェルに適用されます。既定ではモデルごとに索引が分かれます。別のシェルでも同じ索引を更新・検索するには、リポジトリのルートで冒頭の 2 行を再実行してください。
 
 ## 索引の管理
 
@@ -108,7 +108,7 @@ recall doctor --db-path ./fresh.db
 
 - 成功時は標準出力の JSON から `data` を読みます。終了コードが 0 でも `degraded` と `notes` を確認してください。
 - 失敗時は標準エラーの最終行にある JSON の `error.code`、`error.message`、`error.retryable` を確認します。`error.next_step` や `notes` が付くこともあります。
-- ヘルプとバージョンはプレーンテキストです。`recall model manifest` の出力はそのまま `--model-manifest` 用の JSON ファイルに保存できます。
+- ヘルプとバージョンはプレーンテキストです。`recall model manifest` は `data` で包まずにマニフェストを出力します。そのまま `--model-manifest` 用の JSON ファイルに保存できます。
 
 ## 開発
 
