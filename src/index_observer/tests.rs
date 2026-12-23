@@ -201,7 +201,7 @@ fn index_announces_its_work_in_order_and_each_commit_is_visible_to_another_reade
         }
         assert_eq!(stable_lines(&lines), kind.expected());
         if let Ok(output) = &outcome {
-            let snapshot = &output.data["observations"];
+            let snapshot = &output.json()["observations"];
             assert_eq!(observed, snapshot.to_string());
             for key in ["model_load_probe", "model_load_probe_wait"] {
                 assert!(snapshot["seconds"][key].as_f64().unwrap() >= 0.020, "{key}");
@@ -237,7 +237,7 @@ fn index_announces_its_work_in_order_and_each_commit_is_visible_to_another_reade
         (Ok(failing_model()), false),
     ] {
         let output = run(Run::Unavailable, 2, loader).unwrap();
-        let note = &output.notes[0].text;
+        let note = &output.notes[0];
         assert_eq!(note.contains("recall model download"), missing);
         if !missing {
             assert!(
@@ -268,8 +268,8 @@ fn interactive_progress_tracks_each_stages_units_and_preserves_the_saved_counts(
     )
     .unwrap();
     let out = logs.run_observed(true, mock_loader, observer).unwrap();
-    assert_eq!(out.data["observations"]["counts"]["chunks_saved"], 1);
-    assert_eq!(out.data["embedded"], 1);
+    assert_eq!(out.json()["observations"]["counts"]["chunks_saved"], 1);
+    assert_eq!(out.json()["embedded"], 1);
 }
 
 #[test]
@@ -288,7 +288,7 @@ fn model_time_covers_the_whole_load_and_the_wait_covers_only_what_indexing_waite
         mock_loader()
     };
     let output = logs.run_observed(false, model, observer).unwrap();
-    let seconds = &output.data["observations"]["seconds"];
+    let seconds = &output.json()["observations"]["seconds"];
     let of = |key: &str| seconds[key].as_f64().unwrap_or_default();
     assert!(of("model_load_probe") >= 0.2, "{seconds}");
     assert!(of("total") - of("model_load_probe") > 0.25, "{seconds}");

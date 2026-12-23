@@ -9,7 +9,7 @@ pub(crate) mod permissions;
 
 use std::borrow::Borrow;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::Write;
 use std::panic::catch_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -24,7 +24,7 @@ use tracing::subscriber::with_default;
 
 use crate::commands::{open_or_create_db, search::SearchArgs};
 use crate::embedding::{Embed, EmbedError};
-use crate::envelope::CommandOutput;
+use crate::envelope::{CommandOutput, Data};
 use crate::indexer::{FileParseDiagnostics, IndexOptions};
 use crate::model::EmbedderLoad;
 use crate::output::write_success;
@@ -224,7 +224,7 @@ pub(crate) fn search_command(query: &str) -> SearchArgs {
 
 pub(crate) fn printed_envelope(out: &CommandOutput) -> serde_json::Value {
     let mut wire = Vec::new();
-    write_success(out, true, &mut wire, &mut io::sink()).unwrap();
+    write_success(out, &mut wire, false).unwrap();
     serde_json::from_slice(&wire).unwrap()
 }
 
@@ -268,7 +268,7 @@ pub(crate) fn single_file_embedding_report(
     counts::index_report(&counts, note.as_slice())
 }
 
-pub(crate) fn expected_s1(excerpt: &str, chunk: Option<i64>) -> (serde_json::Value, String) {
+pub(crate) fn expected_s1(excerpt: &str, chunk: Option<i64>) -> serde_json::Value {
     claude::search_results(
         "p",
         excerpt,
@@ -276,27 +276,26 @@ pub(crate) fn expected_s1(excerpt: &str, chunk: Option<i64>) -> (serde_json::Val
             id: "s1",
             slug: "slug",
             chunk,
-            date: "1970-01-01",
             timestamp: 0,
         }],
     )
 }
 
 impl CommandOutput {
-    #[track_caller]
-    pub(crate) fn assert_clean_output(&self, markdown: &str, data: &serde_json::Value) {
-        self.assert_output(markdown, data, false, &[]);
+    pub(crate) fn json(&self) -> &serde_json::Value {
+        let Data::Json(data) = &self.data else {
+            panic!("expected JSON data")
+        };
+        data
     }
 
     #[track_caller]
-    pub(crate) fn assert_output(
-        &self,
-        markdown: &str,
-        data: &serde_json::Value,
-        degraded: bool,
-        notes: &[&str],
-    ) {
-        assert_eq!(self.markdown, markdown);
+    pub(crate) fn assert_clean_output(&self, data: &serde_json::Value) {
+        self.assert_output(data, false, &[]);
+    }
+
+    #[track_caller]
+    pub(crate) fn assert_output(&self, data: &serde_json::Value, degraded: bool, notes: &[&str]) {
         assert_eq!(
             printed_envelope(self),
             serde_json::json!({"data":data, "degraded":degraded, "notes":notes})

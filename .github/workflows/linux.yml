@@ -17,6 +17,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: stable
+      - name: Cache Linux release dependencies
+        if: github.ref_type == 'branch'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: x86_64-unknown-linux-gnu
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: Build and package
         run: |
           cargo build --locked --release --target x86_64-unknown-linux-gnu
@@ -26,6 +32,17 @@ jobs:
           name: recall-x86_64-unknown-linux-gnu
           path: recall-x86_64-unknown-linux-gnu.tar.gz
           if-no-files-found: error
+
+  build-cli-tests:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: stable
       - name: Build CLI tests
         run: |
           tests=$(cargo test --locked --test model_cli --no-run --message-format=json |
@@ -38,7 +55,7 @@ jobs:
           if-no-files-found: error
 
   smoke:
-    needs: build
+    needs: [build, build-cli-tests]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:

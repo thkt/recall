@@ -3,27 +3,20 @@ use Identity::{MatchesOrUnbound, Mismatch, Unreadable};
 
 #[test]
 fn doctor_fix_repairs_exactly_the_rows_of_the_contract_table() {
-    let opened = |schema_current, identity| IndexAccess::Opened {
+    let opened = |schema_current, identity| IndexAccess {
         schema_current,
         identity,
     };
-    for (index, orphans, model) in [
-        (IndexAccess::Unopenable, false, true),
-        (opened(true, MatchesOrUnbound), true, true),
-        (opened(true, Unreadable), false, true),
-        (opened(false, MatchesOrUnbound), false, true),
-        (opened(false, Unreadable), false, true),
-        (opened(true, Mismatch), false, false),
-        (opened(false, Mismatch), false, false),
+    for (index, orphans) in [
+        (opened(true, MatchesOrUnbound), true),
+        (opened(true, Unreadable), false),
+        (opened(false, MatchesOrUnbound), false),
+        (opened(false, Unreadable), false),
+        (opened(true, Mismatch), false),
+        (opened(false, Mismatch), false),
     ] {
         for fix in [false, true] {
             assert_eq!(index.repair_orphans(fix), fix && orphans);
-            for model_passes in [false, true] {
-                assert_eq!(
-                    index.recovers_model(fix, model_passes),
-                    fix && model && !model_passes
-                );
-            }
         }
     }
 }

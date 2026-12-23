@@ -3,69 +3,31 @@ use super::*;
 #[test]
 fn check_queries() {
     let c = Cli::new();
-    let terms = ["認証", "決済", "auth", "fee", "beta", "x"];
-    let mut records = Vec::new();
-    for n in 0..64 {
-        let id = format!("case-{n:02}");
-        let mut words: Vec<_> = terms
-            .iter()
-            .rev()
-            .enumerate()
-            .filter(|(i, _)| n & (1 << i) != 0)
-            .map(|(_, term)| *term)
-            .collect();
-        words.sort_unstable();
-        let text = if words.is_empty() {
-            "unrelated".to_owned()
-        } else {
-            words.join(" ")
-        };
-        let mut message = turn("user", &text);
+    let records = query_cases::records();
+    for (n, (id, _, text)) in records.iter().enumerate() {
+        let mut message = turn("user", text);
         message["cwd"] = json!(if n % 2 == 1 { "/app" } else { "/lib" });
-        fs::write(c.log(&id), format!("{message}\n")).unwrap();
-        records.push((id, words, text));
+        fs::write(c.log(id), format!("{message}\n")).unwrap();
     }
     for (command, unchanged) in [("index", 0), ("index", 64), ("rebuild", 0)] {
         let counts = &c.run(&[command])["observations"]["counts"];
         assert_eq!(counts["sessions_stored"], 64);
         assert_eq!(counts["files_unchanged"], unchanged);
     }
-    assert_eq!(c.run(&["status"])["sessions"], 64);
-    assert_eq!(c.run(&["doctor"])["healthy"], true);
-    for (id, _, text) in &records {
-        assert_eq!(
-            c.run(&["show", id])["messages"],
-            json!([{"role":"user","text":text}])
-        );
+    let status = envelope(&mut c.command(&["status"]));
+    let doctor = envelope(&mut c.command(&["doctor"]));
+    assert_eq!(status["data"]["sessions"], 64);
+    assert_eq!(doctor["data"]["healthy"], true);
+    for report in [status, doctor] {
+        assert_eq!(report["degraded"], false);
+        let data = report["data"].to_string();
+        assert!(data.contains("recall model download") && data.contains("keyword search"));
     }
-    for a in terms {
-        for b in terms {
-            let check = |query: String, matches: fn(bool, bool, bool) -> bool| {
-                let expected: Vec<_> = records
-                    .iter()
-                    .filter(|(_, words, _)| {
-                        matches(
-                            words.contains(&a),
-                            words.contains(&b),
-                            words.contains(&"fee"),
-                        )
-                    })
-                    .map(|(id, _, _)| id.as_str())
-                    .collect();
-                assert_eq!(
-                    ids(&c.search(&[&query, "--limit", "100"])),
-                    expected,
-                    "{query}"
-                );
-            };
-            check(format!("{a} AND {b}"), |x, y, _| x && y);
-            check(format!("{a} OR {b}"), |x, y, _| x || y);
-            check(format!("{a} NOT {b}"), |x, y, _| x && !y);
-            check(format!("({a} OR {b}) NOT fee"), |x, y, fee| {
-                (x || y) && !fee
-            });
-        }
-    }
+    query_cases::check(
+        &records,
+        env::var_os("RECALL_TEST_BINARY").is_some(),
+        |args| c.run(args),
+    );
     for q in ["", " ", "absent"] {
         assert!(c.search(&[q]).is_empty());
     }
@@ -73,7 +35,6 @@ fn check_queries() {
         &["show", "case-"][..],
         &["show", "none"],
         &["search", "--limit", "0", "foo"],
-        &["search"],
     ] {
         c.error(args, 64);
     }
@@ -94,6 +55,8 @@ fn check_queries() {
     let shown = c.run(&args);
     assert_eq!(shown["session_id"], current);
     assert_eq!(shown["messages"][0]["in_chunk"], true);
+    args.insert(1, current);
+    assert_eq!(c.run(&args), shown);
     args[1] = if current == "case-00" {
         "case-01"
     } else {
@@ -114,7 +77,7 @@ fn check_queries() {
             .map(|r| r.0.as_str())
             .collect();
         let reply = envelope(
-            c.json(&["search", "auth", flag, "--limit", "100"])
+            c.command(&["search", "auth", flag, "--limit", "100"])
                 .env("CLAUDE_CODE_SESSION_ID", current),
         );
         assert_eq!(ids(reply["data"]["results"].as_array().unwrap()), expected);
@@ -167,10 +130,6 @@ fn query_edges() {
             &["認証", "--days", &i64::MAX.to_string()],
             &["exact", "suffix", "wildcard"],
         ),
-        (
-            &["認証", "--exclude-current"],
-            &["exact", "suffix", "wildcard"],
-        ),
     ] {
         assert_eq!(ids(&c.search(args)), expected, "{args:?}");
     }
@@ -184,20 +143,24 @@ fn query_edges() {
         c.error(&["search", q], 65);
     }
     c.error(&["search", "認証", "--only-current"], 64);
-    for args in [
-        &["search", "認証"][..],
-        &["search", "--file", "a_b.rs"],
-        &["show", "exact"],
-        &["doctor"],
-        &["status", "--verbose"],
-    ] {
-        assert!(!c.human(args, 0).0.trim().is_empty());
+    let missing = envelope(&mut c.command(&["search", "認証", "--exclude-current"]));
+    assert_eq!(
+        ids(missing["data"]["results"].as_array().unwrap()),
+        ["exact", "suffix", "wildcard"]
+    );
+    assert!(
+        missing["notes"]
+            .to_string()
+            .contains("--exclude-current has no effect")
+    );
+    for command in ["status", "doctor"] {
+        assert_eq!(c.run(&[command, "--verbose"])["db_path"], json!(c.db));
     }
     c.sql("UPDATE sessions SET source='unknown' WHERE session_id='suffix'");
     assert_eq!(c.run(&["show", "suffix"])["source"], "claude");
     assert_eq!(c.search(&["--file", "a_b.rs"]).len(), 1);
     let checked = |args: &[&str], incomplete: bool| {
-        let mut response = envelope(&mut c.json(args));
+        let mut response = envelope(&mut c.command(args));
         let notes = &response["notes"].to_string();
         assert_eq!(notes.contains("results may be incomplete"), incomplete);
         assert_eq!(response["degraded"], incomplete);
@@ -255,16 +218,17 @@ fn question_scope() {
     c.pairs("wild", &[("A% plan", "確定")]);
     c.pairs("near", &[("AB plan", "確定")]);
     c.run(&["index"]);
+    let hit = c.one(&["日で確定", "--question", "Orion"]);
+    assert_eq!(hit["session_id"], "target");
+    assert_eq!(texts(&c.run(&inspect(&hit))), ["Orion 設定", &answer]);
     for key in ["orion", "設定", "Orion 設定"] {
-        let hit = c.one(&["確定", "--question", key, "--limit", "1"]);
-        assert_eq!(hit["session_id"], "target");
-        assert_eq!(texts(&c.run(&inspect(&hit))), ["Orion 設定", &answer]);
+        let reply = c.one(&["確定", "--question", key, "--limit", "1"]);
+        assert_eq!(reply["session_id"], "target");
+        assert_eq!(reply["inspect"], hit["inspect"]);
     }
     for q in ["確定", "(missing AND no) OR 確定"] {
         assert_eq!(c.one(&[q, "--question", "A%"])["session_id"], "wild");
     }
-    let hit = c.one(&["日で確定", "--question", "Orion"]);
-    assert_eq!(hit["session_id"], "target");
     let query = |count| format!("{}(日で確定 AND 42)", "(missing AND 仮) OR ".repeat(count));
     for count in [1, 500, 1000] {
         let reply = c.one(&[&query(count), "--question", "Orion"]);
@@ -301,7 +265,7 @@ fn question_scope() {
     for (role, text) in turns {
         writeln!(log, "{}", turn(role, text)).unwrap();
     }
-    c.human(&["index"], 74);
+    c.error(&["index"], 74);
     let check = |len| {
         let hit = c.one(&["承認済", "--question", "Nova"]);
         assert_eq!(hit["session_id"], "pending");
@@ -339,13 +303,16 @@ fn turn_search_requires_both_sides_of_one_exchange_in_any_word_order() {
     c.pairs("self", &[("カシオ 本番 ログ", "保留")]);
     c.pairs("reply", &[("別件", "カシオ 本番 ログ")]);
     c.run(&["index"]);
-    for q in ["カシオ 本番 ログ", "ログ カシオ 本番", "本番 ログ"] {
-        let hit = c.one(&[q, "--turn"]);
-        assert_eq!(hit["session_id"], "target");
-        assert_eq!(
-            texts(&c.run(&inspect(&hit))),
-            ["カシオ 本番", "ログは19日で確定"]
-        );
+    let hit = c.one(&["カシオ 本番 ログ", "--turn"]);
+    assert_eq!(hit["session_id"], "target");
+    assert_eq!(
+        texts(&c.run(&inspect(&hit))),
+        ["カシオ 本番", "ログは19日で確定"]
+    );
+    for q in ["ログ カシオ 本番", "本番 ログ"] {
+        let other = c.one(&[q, "--turn"]);
+        assert_eq!(other["session_id"], "target");
+        assert_eq!(other["inspect"], hit["inspect"]);
     }
     assert!(
         c.search(&["カシオ 本番 ログ", "--turn", "--project", "/absent"])

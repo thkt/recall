@@ -10,9 +10,12 @@ use tempfile::TempDir;
 
 #[path = "support/permissions.rs"]
 mod permissions;
+#[path = "support/query_cases.rs"]
+mod query_cases;
 #[path = "support/static_model.rs"]
 mod static_model;
 use permissions::temporary_mode;
+use query_cases::ids;
 #[path = "model_cli/errors.rs"]
 mod errors;
 #[path = "model_cli/index.rs"]
@@ -45,11 +48,12 @@ impl Cli {
         }
     }
 
-    fn command(&self) -> Command {
+    fn command(&self, args: &[&str]) -> Command {
         let binary = env::var_os("RECALL_TEST_BINARY")
             .unwrap_or_else(|| env!("CARGO_BIN_EXE_recall").into());
         let mut cmd = Command::new(binary);
-        cmd.env_clear()
+        cmd.args(args)
+            .env_clear()
             .current_dir(self.root.path())
             .env("HOME", self.root.path())
             .env("RECALL_DB", &self.db)
@@ -62,46 +66,30 @@ impl Cli {
         cmd
     }
 
-    fn json(&self, args: &[&str]) -> Command {
-        let mut cmd = self.command();
-        cmd.arg("--json").args(args);
-        cmd
+    #[track_caller]
+    fn manifest(&self, args: &[&str]) -> Value {
+        let (out, _) = output(self.command(args).args(["model", "manifest"]), 0);
+        serde_json::from_str(&out).unwrap()
     }
 
     #[track_caller]
     fn run(&self, args: &[&str]) -> Value {
-        envelope(&mut self.json(args))["data"].take()
+        envelope(&mut self.command(args))["data"].take()
     }
 
     #[track_caller]
-    fn human(&self, args: &[&str], code: i32) -> (String, String) {
-        output(self.command().args(args), code)
+    fn raw(&self, args: &[&str]) -> (String, String) {
+        output(&mut self.command(args), 0)
     }
 
     #[track_caller]
     fn error(&self, args: &[&str], code: i32) -> String {
-        let (_, err) = output(&mut self.json(args), code);
-        if code != 64 || !err.starts_with("error:") {
-            let report: Value = serde_json::from_str(err.lines().last().unwrap()).unwrap();
-            let error = &report["error"];
-            assert_eq!(
-                error["code"],
-                match code {
-                    64 => "USAGE_ERROR",
-                    65 => "DATA_ERROR",
-                    75 => "TEMP_FAILURE",
-                    _ => panic!("{code}"),
-                }
-            );
-            assert_eq!(error["retryable"], code == 75);
-            assert!(!string(&error["message"]).is_empty());
-        }
-        err
+        string(&failure(&mut self.command(args), code)["error"]["message"]).to_owned()
     }
 
     #[track_caller]
     fn search(&self, args: &[&str]) -> Vec<Value> {
-        let mut response = envelope(self.json(&["search"]).args(args));
+        let mut response = envelope(self.command(&["search"]).args(args));
         let Value::Array(results) = response["data"]["results"].take() else {
             panic!("expected search results");
         };
@@ -156,6 +144,26 @@ fn output(cmd: &mut Command, code: i32) -> (String, String) {
 }
 
 #[track_caller]
+fn failure(cmd: &mut Command, code: i32) -> Value {
+    let (_, err) = output(cmd, code);
+    let report: Value = serde_json::from_str(err.lines().last().unwrap()).unwrap();
+    let error = &report["error"];
+    assert_eq!(
+        error["code"],
+        match code {
+            64 => "USAGE_ERROR",
+            65 => "DATA_ERROR",
+            74 => "IO_ERROR",
+            75 => "TEMP_FAILURE",
+            _ => panic!("{code}"),
+        }
+    );
+    assert_eq!(error["retryable"], code == 75);
+    assert!(!string(&error["message"]).is_empty());
+    report
+}
+
+#[track_caller]
 fn envelope(cmd: &mut Command) -> Value {
     let (out, _) = output(cmd, 0);
     let value: Value = serde_json::from_str(&out).unwrap();
@@ -179,7 +187,11 @@ fn turn(role: &str, text: &str) -> Value {
 }
 
 fn inspect(hit: &Value) -> Vec<&str> {
-    string(&hit["inspect"]).split_whitespace().skip(1).collect()
+    string(&hit["inspect"])
+        .strip_prefix("recall ")
+        .unwrap()
+        .split_whitespace()
+        .collect()
 }
 
 fn texts(data: &Value) -> Vec<&str> {
@@ -191,18 +203,12 @@ fn texts(data: &Value) -> Vec<&str> {
         .collect()
 }
 
-fn ids(hits: &[Value]) -> Vec<&str> {
-    let mut ids: Vec<_> = hits.iter().map(|r| string(&r["session_id"])).collect();
-    ids.sort_unstable();
-    ids
-}
-
 fn stage_model(c: &Cli) -> PathBuf {
     use itertools::Itertools;
     use sha2::{Digest, Sha256};
 
     let root = c.root.path();
-    let mut spec = c.run(&["model", "manifest"]);
+    let mut spec = c.manifest(&[]);
     let width = usize::try_from(spec["dimensions"].as_u64().unwrap()).unwrap();
     let mut data = vec![0_u8; 4 * width * 2];
     for (row, column) in [0, 1, 1, 2].into_iter().enumerate() {
@@ -231,7 +237,7 @@ fn packaged_cli_contract() {
     let manifest = stage_model(&c);
     let run = |args: &[&str], model_dir: &Path| {
         envelope(
-            c.json(args)
+            c.command(args)
                 .env("RECALL_MODEL_MANIFEST", &manifest)
                 .env("RECALL_MODEL_DIR", model_dir),
         )
@@ -263,7 +269,7 @@ fn public_model_cli_contract() {
     let c = Cli::new();
     let model = env::var_os("RECALL_TEST_MODEL_DIR").unwrap();
     let run = |args: &[&str]| {
-        let mut response = envelope(c.json(args).env("RECALL_MODEL_DIR", &model));
+        let mut response = envelope(c.command(args).env("RECALL_MODEL_DIR", &model));
         assert_eq!(response["degraded"], false, "{response}");
         response["data"].take()
     };
@@ -283,8 +289,7 @@ fn public_model_cli_contract() {
     );
     let query = "locked out after losing credentials";
     output(
-        c.command()
-            .args(["model", "download"])
+        c.command(&["model", "download"])
             .env("RECALL_MODEL_DIR", &model),
         0,
     );
@@ -293,7 +298,7 @@ fn public_model_cli_contract() {
     let hits = run(&["search", query]);
     assert_eq!(hits["results"][0]["session_id"], "password");
     let spec = c.root.path().join("archived.json");
-    fs::write(&spec, c.run(&["model", "manifest"]).to_string()).unwrap();
+    fs::write(&spec, c.manifest(&[]).to_string()).unwrap();
     assert_eq!(
         run(&["--model-manifest", spec.to_str().unwrap(), "search", query]),
         hits

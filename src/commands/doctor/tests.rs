@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::tests::{FakeHost, no_recover};
+use crate::model::tests::FakeHost;
 use crate::test_support::printed_envelope;
 use serde_json::{Value, json};
 use std::fs;
@@ -34,8 +34,7 @@ fn earlier_vector_layouts_are_untouched_by_all_commands_including_repair() {
             let mut cli =
                 Cli::try_parse_from(["recall"].into_iter().chain(args.iter().copied())).unwrap();
             cli.db_path = Some(path.clone());
-            let result =
-                FakeHost::healthy().serve(dir.path(), |host| dispatch(cli, host, no_recover));
+            let result = FakeHost::healthy().serve(dir.path(), |host| dispatch(cli, host));
             assert!(fs::read(&path).unwrap() == original, "{form:?} {args:?}");
             result
         };
@@ -72,38 +71,38 @@ fn earlier_vector_layouts_are_untouched_by_all_commands_including_repair() {
 }
 
 #[test]
-fn a_repair_rechecks_the_model_even_if_the_database_is_read_only() {
+fn orphan_repair_leaves_a_missing_model_optional_even_on_a_read_only_database() {
     use crate::test_support::{command_index, permissions::temporary_mode, seed_healthy_index};
-    let (dir, path) = command_index(seed_healthy_index);
-    let (reader, _) = db::open_db_readonly(&path).unwrap();
-    let original = db::embeddings(&reader);
     for writable in [false, true] {
+        let (dir, path) = command_index(seed_healthy_index);
+        let original = db::embeddings(&db::open_db_readonly(&path).unwrap().0);
         let _guard = (!writable).then(|| temporary_mode(&path, 0o444));
-        for installed in [true, false] {
-            let host = FakeHost::not_installed();
-            let result = host
-                .serve(dir.path(), |model| {
-                    run_doctor(false, true, &path, model, || {
-                        if installed {
-                            host.install_if(true)?;
-                        }
-                        Ok(())
-                    })
-                })
-                .unwrap();
-            assert_eq!(result.data["model_recovered"], installed);
-            assert_eq!(
-                result.data["healthy"],
-                installed && writable,
-                "{}",
-                result.data
-            );
-            assert_eq!(db::embeddings(&reader), original);
-            assert_eq!(
-                result.data["repaired"]["orphan_embeddings"].is_number(),
-                writable
-            );
-        }
+        let host = FakeHost::not_installed();
+        let result = host.serve(dir.path(), |model| {
+            run_doctor(false, true, &path, model).unwrap()
+        });
+        let data = result.json();
+        let model = data["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "model")
+            .unwrap();
+        assert_eq!(
+            db::embeddings(&db::open_db_readonly(&path).unwrap().0),
+            original
+        );
+        assert_eq!(model["ok"], true);
+        assert!(
+            model["detail"]
+                .as_str()
+                .unwrap()
+                .contains(model::DOWNLOAD_COMMAND)
+        );
+        assert_eq!(data["healthy"], writable, "{data}");
+        assert_eq!(data["repaired"]["orphan_embeddings"].is_number(), writable);
+        assert!(data.get("model_recovered").is_none());
+        assert!(data.get("model_recovery_retryable").is_none());
     }
 }
 
@@ -148,15 +147,15 @@ fn a_broken_model_does_not_hide_text_or_prevent_repairs() {
                 model.load_cached()
             })
             .unwrap();
-            assert_eq!(out.data["results"][0]["session_id"], "s1");
+            assert_eq!(out.json()["results"][0]["session_id"], "s1");
             assert!(out.degraded);
-            let repair = run_doctor(true, true, &path, model, || {
-                Err(RecallError::TempFailure("offline".into()))
-            })
-            .unwrap();
-            assert_eq!(repair.data["checks"][2]["ok"], false);
-            assert_eq!(repair.data["model_recovery_retryable"], true);
-            assert_eq!(repair.data["repaired"]["orphan_embeddings"], 2);
+            let repair = run_doctor(true, true, &path, model).unwrap();
+            assert_eq!(repair.json()["checks"][2]["ok"], false);
+            let checks = repair.json()["checks"].as_array().unwrap();
+            let failed = checks.iter().find(|c| c["name"] == "model").unwrap();
+            assert_eq!(failed["ok"], false);
+            assert_eq!(failed["remedy"], model::DOWNLOAD_COMMAND);
+            assert_eq!(repair.json()["repaired"]["orphan_embeddings"], 2);
             assert_eq!(db::embeddings(&db), original);
         });
     }
@@ -164,7 +163,7 @@ fn a_broken_model_does_not_hide_text_or_prevent_repairs() {
         Ok(Arc::new(QueryEmbedder(|_: &str| Err(EmbedError::NoTokens))))
     })
     .unwrap();
-    assert_eq!(out.data["results"][0]["session_id"], "s1");
+    assert_eq!(out.json()["results"][0]["session_id"], "s1");
     assert!(!out.degraded);
 }
 

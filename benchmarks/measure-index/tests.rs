@@ -19,6 +19,10 @@ fn measures_completed_interrupted_and_legacy_runs() -> Result<()> {
         r#"#!/bin/sh
 set -eu
 root=$(dirname "$0")
+case "$RECALL_DB" in
+    */old/*|*/legacy/*) test "${2:-}" = "--json" || exit 9 ;;
+    *) test "${2:-}" = "--verbose" || exit 9 ;;
+esac
 if [ ! -e "$RECALL_DB" ]; then
     cp "$root/template.db" "$RECALL_DB"
     case "$RECALL_DB" in

@@ -1,7 +1,6 @@
-use crate::envelope::{CommandOutput, Note};
-use crate::error::RecallError;
+use crate::envelope::CommandOutput;
 use anyhow::Result;
-use std::{fmt::Write, path::Path};
+use std::path::Path;
 
 pub(super) enum CheckStatus {
     Pass,
@@ -16,25 +15,16 @@ pub(super) fn render_doctor_report(
     path: &Path,
     checks: &[DoctorCheck],
     orphan_repair: Option<&Result<usize>>,
-    recovery: Option<&Result<(), RecallError>>,
-    stale_note: Option<Note>,
-) -> Result<CommandOutput> {
+    stale_note: Option<String>,
+) -> CommandOutput {
     let mut notes = Vec::new();
-    let mut check_lines = String::new();
     let mut checks_json = Vec::with_capacity(checks.len());
     for (name, status) in checks {
         let (detail, remedy) = match status {
-            CheckStatus::Pass => {
-                writeln!(check_lines, "  {name} [ok]")?;
-                (None, None)
-            }
-            CheckStatus::Info(detail) => {
-                writeln!(check_lines, "  {name} [ok] {detail}")?;
-                (Some(detail), None)
-            }
+            CheckStatus::Pass => (None, None),
+            CheckStatus::Info(detail) => (Some(detail), None),
             CheckStatus::Fail(detail, remedy) => {
-                writeln!(check_lines, "  {name} [FAIL] {detail} -> {remedy}")?;
-                notes.push(Note::shown(format!("{name}: {remedy}")));
+                notes.push(format!("{name}: {remedy}"));
                 (Some(detail), Some(remedy))
             }
         };
@@ -42,48 +32,20 @@ pub(super) fn render_doctor_report(
             "name": name, "ok": remedy.is_none(), "detail": detail, "remedy": remedy,
         }));
     }
-    let mut repair_lines = String::new();
-    match orphan_repair {
-        Some(Ok(n)) => writeln!(repair_lines, "Repaired orphan_embeddings: {n} row(s)")?,
-        Some(Err(e)) => {
-            writeln!(repair_lines, "Repair failed orphan_embeddings: {e}")?;
-            notes.push(Note::shown(format!(
-                "fix: orphan_embeddings: repair failed: {e}"
-            )));
-        }
-        None => {}
-    }
-    match recovery {
-        Some(Ok(())) => writeln!(repair_lines, "Recovered model")?,
-        Some(Err(e)) => {
-            writeln!(repair_lines, "Model recovery failed: {e}")?;
-            notes.push(Note::shown(format!("fix: model: recovery failed: {e}")));
-        }
-        None => {}
+    if let Some(Err(e)) = orphan_repair {
+        notes.push(format!("fix: orphan_embeddings: repair failed: {e}"));
     }
     notes.extend(stale_note);
-    let healthy = !checks.is_empty() && notes.is_empty();
-    let mut buf = String::new();
     if checks.is_empty() {
-        notes.push(Note::shown("no index: run `recall index`"));
-    } else {
-        writeln!(
-            buf,
-            "Health: {}",
-            if healthy { "healthy" } else { "degraded" }
-        )?;
-        buf.push_str(&repair_lines);
-        buf.push_str(&check_lines);
-        if verbose {
-            writeln!(buf, "DB: {}", path.display())?;
-        }
+        notes.push("no index: run `recall index`".into());
     }
-    let data = serde_json::json!({
-        "healthy": healthy,
+    let mut data = serde_json::json!({
+        "healthy": notes.is_empty(),
         "checks": checks_json,
         "repaired": orphan_repair.map(|r| serde_json::json!({"orphan_embeddings": r.as_ref().ok()})),
-        "model_recovered": recovery.map(Result::is_ok),
-        "model_recovery_retryable": recovery.and_then(|r| r.as_ref().err()).map(RecallError::retryable),
     });
-    Ok(CommandOutput::with_warnings(buf, data, notes))
+    if verbose {
+        data["db_path"] = path.to_string_lossy().into_owned().into();
+    }
+    CommandOutput::with_warnings(data, notes)
 }

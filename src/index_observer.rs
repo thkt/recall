@@ -80,14 +80,6 @@ impl Observer {
         }
     }
 
-    pub(crate) fn warn(&self, message: &str) {
-        if self.detailed() {
-            self.emit(|| format!("warning: {message}"));
-        } else {
-            runtime::warning(message);
-        }
-    }
-
     pub(crate) fn set_counts(&self, counts: impl IntoIterator<Item = (&'static str, usize)>) {
         self.counts.borrow_mut().extend(counts);
     }

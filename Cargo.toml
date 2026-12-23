@@ -1,6 +1,6 @@
 [package]
 name = "recall"
-version = "0.28.0"
+version = "0.29.0"
 edition = "2024"
 rust-version = "1.100.1"
 description = "Full-text search CLI for past Claude Code and Codex sessions"
@@ -33,7 +33,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = { version = "0.11.1", default-features = false }
 tokenizers = { version = "=1.0.0", default-features = false, features = ["convert", "normalizers", "bpe", "unigram", "wordpiece", "wordlevel", "unicode-scripts", "regex"] }
-tracing = "0.1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Artifact bytes need TLS, HTTP/2 and proxy support, without charset decoding.
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "http2", "system-proxy"] }
@@ -43,8 +43,6 @@ zstd = { version = "0.14.3", default-features = false }
 indicatif = { version = "0.18.6", default-features = false }
 
 [dev-dependencies]
-bytemuck = "1"
-crossbeam-utils = "0.8"
 libc = "0.2.191"
 stateright = "=0.31.0"
 tempfile = "3"

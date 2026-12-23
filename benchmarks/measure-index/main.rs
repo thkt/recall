@@ -80,7 +80,12 @@ impl Args {
         } else {
             "index"
         };
-        cmd.args([action, "--json"])
+        let diagnostics = if self.baseline || self.all_body_baseline {
+            "--json"
+        } else {
+            "--verbose"
+        };
+        cmd.args([action, diagnostics])
             .env("RECALL_DB", db)
             .env("RECALL_CLAUDE_DIR", self.output.join("synthetic-claude"))
             .env("RECALL_CODEX_DIR", self.output.join("absent-codex"))

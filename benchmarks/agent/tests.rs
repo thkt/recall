@@ -174,13 +174,12 @@ fn fresh_index_keeps_the_corpus_and_records_only_executed_commands() {
         &binary,
         r#"#!/bin/sh
 set -eu
-test "$1" = "--json"
 test "$HOME" = "$PWD" || test "$HOME" -ef "$PWD"
 test "$RECALL_DB" = "$HOME/index.db"
 test "$RECALL_CLAUDE_DIR" = "$HOME/input"
 test "$RECALL_CODEX_DIR" = "$HOME/codex"
 test "$RECALL_MODEL_DIR" = "$HOME/empty"
-case "$2" in
+case "$1" in
 index) echo '{"data":{"observations":{"counts":{"sessions_stored":21}}}}' ;;
 search) echo '{"data":{"results":[]}}' ;;
 show) echo 'missing' >&2; exit 64 ;;

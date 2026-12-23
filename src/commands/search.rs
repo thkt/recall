@@ -1,6 +1,4 @@
-use std::borrow::Cow;
-use std::fmt::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::thread;
 use std::{env, panic};
 
@@ -8,11 +6,9 @@ use anyhow::Result;
 use clap::Parser;
 
 use crate::commands::{ReadIndex, identity_mismatch_note, resolve_db_path};
-use crate::date::format_timestamp;
-use crate::envelope::{CommandOutput, Note};
-use crate::error::RecallError;
+use crate::envelope::CommandOutput;
+use crate::error::{RecallError, collect_warnings};
 use crate::model::{self, EmbedderLoad};
-use crate::runtime::{info, warning};
 use crate::{ansi, db, search};
 
 #[derive(Debug, Parser)]
@@ -43,15 +39,16 @@ pub(crate) struct SearchArgs {
     pub(crate) only_current: bool,
 }
 
-fn search_idle_output() -> CommandOutput {
-    info("No sessions indexed. Run `recall index` first.");
-    CommandOutput::ok(String::new(), serde_json::json!({ "results": [] }))
+fn search_idle_output(notes: &mut Vec<String>) -> CommandOutput {
+    notes.push("No sessions indexed. Run `recall index` first.".into());
+    CommandOutput::ok(serde_json::json!({ "results": [] }))
 }
 
 impl SearchArgs {
-    pub(crate) fn into_query(
+    fn into_query(
         mut self,
         current_id: Option<String>,
+        notes: &mut Vec<String>,
     ) -> Result<(Option<String>, search::SearchOptions), RecallError> {
         use search::CurrentSession;
         let id = current_id.filter(|s| !s.trim().is_empty());
@@ -63,7 +60,9 @@ impl SearchArgs {
             CurrentSession::Ignore
         } else {
             if self.exclude_current && id.is_none() {
-                warning("--exclude-current has no effect: CLAUDE_CODE_SESSION_ID is not set");
+                notes.push(
+                    "--exclude-current has no effect: CLAUDE_CODE_SESSION_ID is not set".into(),
+                );
             }
             id.map_or(CurrentSession::Ignore, CurrentSession::Exclude)
         };
@@ -88,130 +87,94 @@ pub(crate) fn run_search_with(
         .turn
         .then(|| search::Query::turn(args.query.as_deref().unwrap_or_default()))
         .transpose()?;
-    let (query, options) = args.into_query(env::var("CLAUDE_CODE_SESSION_ID").ok())?;
-    let path = resolve_db_path(db_path)?;
+    collect_warnings(|notes| {
+        let (query, options) = args.into_query(env::var("CLAUDE_CODE_SESSION_ID").ok(), notes)?;
+        let path = resolve_db_path(db_path)?;
 
-    if !path.exists() {
-        return Ok(search_idle_output());
-    }
+        if !path.exists() {
+            return Ok(search_idle_output(notes));
+        }
 
-    let index = ReadIndex::open(&path)?;
-    let conn = &index.conn;
-    if index.is_never_indexed()?
-        || db::read_scalar(conn, "SELECT NOT EXISTS(SELECT 1 FROM sessions)", [])?
-    {
-        return Ok(search_idle_output().with_degraded_note(index.stale_note));
-    }
+        let index = ReadIndex::open(&path)?;
+        let conn = &index.conn;
+        if index.is_never_indexed()?
+            || db::read_scalar(conn, "SELECT NOT EXISTS(SELECT 1 FROM sessions)", [])?
+        {
+            return Ok(search_idle_output(notes).with_degraded_note(index.stale_note));
+        }
 
-    let query = match turn {
-        Some(turn) => turn,
-        None => search::Query::parse(query.as_deref())?,
-    };
-    let mut notes = Vec::new();
-    let outcome = thread::scope(|scope| {
-        search::search_with_loader(conn, &query, &options, || {
-            let loading = model::check_selected_index(conn)
-                .map(|_| scope.spawn(load_embedder))
-                .map_err(|error| identity_mismatch_note(&error));
-            || {
-                let result = loading.and_then(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|payload| panic::resume_unwind(payload))
-                        .map_err(|reason| {
-                            Note::shown(format!(
-                                "semantic search unavailable: {}",
-                                reason.user_note()
-                            ))
-                        })
-                });
-                result.map_err(|note| notes.push(note)).ok()
-            }
-        })
-    })?;
-    let results = outcome.results;
+        let query = match turn {
+            Some(turn) => turn,
+            None => search::Query::parse(query.as_deref())?,
+        };
+        let outcome = thread::scope(|scope| {
+            search::search_with_loader(conn, &query, &options, || {
+                let loading = model::check_selected_index(conn)
+                    .map(|_| scope.spawn(load_embedder))
+                    .map_err(|error| identity_mismatch_note(&error));
+                || {
+                    let result = loading.and_then(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|payload| panic::resume_unwind(payload))
+                            .map_err(|reason| {
+                                format!("semantic search unavailable: {}", reason.user_note())
+                            })
+                    });
+                    result.map_err(|note| notes.push(note)).ok()
+                }
+            })
+        })?;
+        let results = outcome.results;
 
-    if outcome.vec_degraded {
-        notes.push(Note::new(
-            "semantic search unavailable: vector query failed at runtime; results are text-only",
-        ));
-    }
+        if outcome.vec_degraded {
+            notes.push("semantic search unavailable: vector query failed at runtime; results are text-only".into());
+        }
 
-    if outcome.results_incomplete {
-        notes.push(Note::new(
-            "results may be incomplete: some matched sessions that could have ranked in these results were excluded because their index rows were unreadable or carry an unrecognized source. Run `recall doctor` to check the index before reindexing",
-        ));
-    }
+        if outcome.results_incomplete {
+            notes.push("results may be incomplete: some matched sessions that could have ranked in these results were excluded because their index rows were unreadable or carry an unrecognized source. Run `recall doctor` to check the index before reindexing".into());
+        }
 
-    let automated = outcome.excluded_automated;
-    let (markdown, data) = render_results(results)?;
-    let mut output = CommandOutput::with_warnings(markdown, data, notes);
-    if automated > 0 {
-        output.notes.push(Note::new(format!(
-            "{automated} automated session(s) matching this search were excluded by default; use --include-automated to include them"
-        )));
-    }
+        let automated = outcome.excluded_automated;
+        let mut output = CommandOutput::ok(render_results(results));
+        if automated > 0 {
+            output.notes.push(format!(
+                "{automated} automated session(s) matching this search were excluded by default; use --include-automated to include them"
+            ));
+        }
 
-    Ok(output.with_degraded_note(index.stale_note))
+        Ok(output.with_degraded_note(index.stale_note))
+    })
 }
 
-fn render_results(results: Vec<search::SearchResult>) -> Result<(String, serde_json::Value)> {
+fn render_results(results: Vec<search::SearchResult>) -> serde_json::Value {
     let mut rows = Vec::with_capacity(results.len());
-    let mut markdown = if results.is_empty() {
-        "No matching sessions found.".to_owned()
-    } else {
-        format!("Found {} sessions:\n\n", results.len())
-    };
-    for (i, r) in results.into_iter().enumerate() {
+    for r in results {
         let s = &r.session;
-        let date = format_timestamp(s.timestamp);
-        let slug = ansi::strip_control_chars(&s.slug);
-        let project = ansi::strip_control_chars(&s.project);
-        let proj_name = Path::new(project.as_ref())
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown");
-        writeln!(
-            markdown,
-            "[{}] {date} | {slug} | {proj_name} [{}]",
-            i + 1,
-            s.source
-        )?;
-        if !project.is_empty() {
-            writeln!(markdown, "    {project}")?;
-        }
+        let mut row = serde_json::json!(s);
         let session_id = ansi::strip_control_chars(&s.session_id);
-        writeln!(markdown, "    ID: {session_id}")?;
+        if session_id.starts_with(ansi::strip_control_chars(&s.slug).as_ref()) {
+            row.as_object_mut().unwrap().remove("slug");
+        }
         let file_path = ansi::strip_control_chars(&s.file_path);
         if let Some((prefix, _)) = file_path.split_once("/subagents/")
             && let Some(parent) = prefix.rsplit('/').next()
             && !parent.is_empty()
         {
-            writeln!(markdown, "    Parent: {parent}")?;
+            row["parent_session_id"] = parent.into();
         }
-        let excerpt = ansi::strip_control_chars(&r.excerpt);
-        for line in excerpt.trim().lines() {
-            writeln!(markdown, "    > {line}")?;
-        }
-        let hint = inspect_hint(&session_id, r.turn.as_ref());
-        writeln!(markdown, "    inspect: {hint}\n")?;
-        let mut row = serde_json::json!(s);
-        row["inspect"] = match session_id {
-            Cow::Borrowed(_) => hint,
-            Cow::Owned(_) => inspect_hint(&s.session_id, r.turn.as_ref()),
-        }
-        .into();
+        row["inspect"] = inspect_hint(&session_id, r.turn.as_ref()).into();
         row["excerpt"] = r.excerpt.into();
         row["chunk"] = r.chunk_id.into();
         rows.push(row);
     }
-    Ok((markdown, serde_json::Value::from_iter([("results", rows)])))
+    serde_json::Value::from_iter([("results", rows)])
 }
 
 pub(crate) fn inspect_hint(session_id: &str, turn: Option<&(i64, String)>) -> String {
     match turn {
         Some((id, digest)) => {
-            format!("recall show {session_id} --chunk {id} --window 0 --verify {digest}")
+            format!("recall show --chunk {id} --window 0 --verify {digest}")
         }
         None => format!("recall show {session_id}"),
     }

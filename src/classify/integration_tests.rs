@@ -61,19 +61,19 @@ fn classify_preview_preserves_the_schema_and_mtime_before_explicit_apply() {
             .run("UPDATE sessions SET session_type = ?1", [label]);
         for all in [false, true] {
             let out = preview_preserving_files(&path, all).unwrap();
+            let sessions = if count == 1 {
+                json!([{"session_id":"synthetic","label":"automated","excerpt":"<command-message>run</command-message>"}])
+            } else {
+                json!([])
+            };
             assert_eq!(
-                out.data,
-                json!({"classified":count,"automated":count,"interactive":0,"dry_run":true})
-            );
-            assert_eq!(
-                out.markdown
-                    .contains("synthetic [automated] <command-message>"),
-                count == 1
+                *out.json(),
+                json!({"classified":count,"automated":count,"interactive":0,"dry_run":true,"sessions":sessions})
             );
         }
     }
     let applied = run_classify(false, false, &path).unwrap();
-    assert_eq!(applied.data["automated"], 1);
+    assert_eq!(applied.json()["automated"], 1);
     let conn = Connection::open(&path).unwrap();
     conn.assert_strings(
         "SELECT json_array(mtime, session_type) FROM sessions",
@@ -105,10 +105,8 @@ fn preview_flattens_and_limits_the_opener_to_eighty_unicode_characters() {
     drop(conn);
     let preview = run_classify(true, true, &path).unwrap();
     assert_eq!(
-        preview.markdown,
-        format!(
-            "two\nlines [interactive] 前 {suffix}\ndry-run: 1 session(s) would be classified (0 automated, 1 interactive)"
-        )
+        preview.json()["sessions"],
+        json!([{"session_id":"two\nlines","label":"interactive","excerpt":format!("前 {suffix}")}])
     );
 }
 
@@ -235,19 +233,20 @@ fn provenance_classification_removes_synthetic_contamination_without_human_omiss
     );
     for (all, count) in [(false, 0), (true, 7)] {
         let planned = preview_preserving_files(&path, all).unwrap();
-        assert_eq!(planned.data["classified"], count);
-        assert_eq!(planned.data["automated"], if all { 4 } else { 0 });
-        assert!(!planned.degraded);
+        assert_eq!(planned.json()["classified"], count);
+        assert_eq!(planned.json()["automated"], if all { 4 } else { 0 });
+        assert_eq!(planned.degraded, all);
     }
     assert!(
         reclassify_sessions(&mut conn, false, false)
             .unwrap()
+            .0
             .is_empty()
     );
     for repeat in [false, true] {
         let changes = conn.total_changes();
         assert_eq!(
-            reclassify_sessions(&mut conn, true, false).unwrap().len(),
+            reclassify_sessions(&mut conn, true, false).unwrap().0.len(),
             7,
         );
         assert_eq!(labels(&conn), expected);
@@ -325,7 +324,7 @@ fn reclassification_retains_unverifiable_labels_and_falls_back_only_for_null_row
         conn.seed_message("null", "user", turn);
     }
     for expected_count in [1, 0] {
-        let outcomes = reclassify_sessions(&mut conn, true, false).unwrap();
+        let (outcomes, _) = reclassify_sessions(&mut conn, true, false).unwrap();
         assert_eq!(outcomes.len(), expected_count);
         conn.assert_strings("SELECT DISTINCT session_type FROM sessions", &["automated"]);
     }

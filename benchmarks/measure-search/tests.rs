@@ -78,7 +78,7 @@ if [ "$1" = "status" ]; then
     echo '{"data":{"sessions":3,"qa_chunks":5,"embedded":5,"model_ready":true,"private":"secret"}}'
     exit 0
 fi
-test "$1" = "search" && test "$3" = "--json" || exit 9
+test "$1" = "search" || exit 9
 case "$2" in
   bad) echo 'private failure' >&2; exit 65 ;;
 esac

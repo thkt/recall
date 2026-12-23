@@ -1,7 +1,7 @@
-use std::{fs, sync::Arc};
+use std::fs;
 
 use super::*;
-use crate::test_support::{TestSql as _, counts::MISSING_MODEL_NOTE, mock_loader};
+use crate::test_support::TestSql as _;
 
 #[test]
 fn new_indexes_are_owner_only_and_reopening_keeps_their_permissions() {
@@ -48,32 +48,6 @@ fn opening_an_index_for_another_model_for_writing_fails_before_changing_its_sche
     assert_eq!(
         (tables, journal_mode),
         (vec!["embedding_identity".to_owned()], "delete".to_owned())
-    );
-}
-
-#[test]
-fn model_load_reports_reason_aware_notes_once() {
-    for reason in [DegradedReason::NotInstalled, DegradedReason::ProbeFailed] {
-        let expected = if reason == DegradedReason::NotInstalled {
-            MISSING_MODEL_NOTE
-        } else {
-            "note: embedding model unavailable; results from text search only."
-        };
-        let mut notes = Vec::new();
-        let result = report_model_load(Err(reason), |msg| notes.push(msg.to_owned()));
-        assert_eq!(result.err(), Some(reason));
-        assert_eq!(notes, [expected], "reason: {reason:?}");
-    }
-}
-
-#[test]
-fn successful_load_returns_the_same_embedder_without_a_note() {
-    let loaded = mock_loader().unwrap();
-    let returned = report_model_load(Ok(Arc::clone(&loaded)), |_| panic!("unexpected note"))
-        .expect("a loaded embedder must be returned");
-    assert!(
-        Arc::ptr_eq(&returned, &loaded),
-        "the returned embedder must be the one the loader opened"
     );
 }
 

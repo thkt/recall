@@ -4,12 +4,11 @@ use anyhow::Result;
 use rusqlite::Connection;
 
 use crate::db::{self, SchemaState};
-use crate::envelope::Note;
 use crate::error::RecallError;
 
 pub(crate) struct ReadIndex {
     pub(crate) conn: Connection,
-    pub(crate) stale_note: Option<Note>,
+    pub(crate) stale_note: Option<String>,
 }
 
 impl ReadIndex {
@@ -17,7 +16,7 @@ impl ReadIndex {
         let (conn, tier) = db::open_db_readonly(path)?;
         Ok(Self {
             conn,
-            stale_note: tier.stale_wal_note(path).map(Note::new),
+            stale_note: tier.stale_wal_note(path),
         })
     }
 
@@ -31,7 +30,7 @@ impl ReadIndex {
     #[must_use]
     pub(crate) fn fail(&self, error: anyhow::Error) -> anyhow::Error {
         match &self.stale_note {
-            Some(note) => RecallError::DataError(format!("{error}; {}", note.text)).into(),
+            Some(note) => RecallError::DataError(format!("{error}; {note}")).into(),
             None => error,
         }
     }

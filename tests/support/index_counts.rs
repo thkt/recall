@@ -1,7 +1,4 @@
-pub const MISSING_MODEL_STDERR: &str =
-    "note: embedding model not installed; run `recall model download` to enable semantic search.\n";
-pub const MISSING_MODEL_NOTE: &str = MISSING_MODEL_STDERR.trim_ascii_end();
-pub const MODEL_NOT_INSTALLED_NOTE: &str = "semantic search unavailable: embedding model not installed; run `recall model download` to enable semantic search";
+pub const MODEL_NOT_INSTALLED_NOTE: &str = "semantic search unavailable: embedding model not installed; keyword search is available; run `recall model download` to enable semantic search";
 pub const FILE_OUTCOMES: [&str; 5] = [
     "files_updated",
     "files_unchanged",
@@ -63,28 +60,6 @@ pub fn completed_counts(overrides: &[(&str, u64)], include_embedding: bool) -> s
     counts["files_updated_committed"] = counts["files_updated"].clone();
     counts["sessions_chunked_committed"] = counts["sessions_chunk_pending"].clone();
     counts
-}
-
-pub fn status_report(
-    [sessions, chunks, embedded]: [i64; 3],
-    ready: bool,
-    coverage: &str,
-) -> (serde_json::Value, String) {
-    let data = serde_json::json!({"embedded":embedded,"model_ready":ready,"qa_chunks":chunks,"sessions":sessions});
-    let model = if ready {
-        "ready"
-    } else {
-        "not installed (run `recall model download`)"
-    };
-    let text = format!(
-        "Sessions: {sessions}  (Claude Code: {sessions} · Codex: 0)\nQA chunks: {chunks}\nEmbedded: {coverage}\nModel: {model}\n{}",
-        if sessions > 0 && !ready {
-            "Keyword search is available without a model.\n"
-        } else {
-            ""
-        }
-    );
-    (data, text)
 }
 
 pub fn index_report(overrides: &[(&str, u64)], notes: &[&str]) -> serde_json::Value {

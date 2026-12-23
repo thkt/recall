@@ -1,6 +1,6 @@
 use super::*;
-use crate::static_embedding::{MAX_NARROWED_QUERY_BYTES, Tokenizers, token_ids};
-use std::env;
+use crate::static_embedding::{Tokenizers, token_ids};
+use std::{env, fs, path::Path};
 use tempfile::NamedTempFile;
 use tokenizers::from_file;
 
@@ -65,16 +65,22 @@ fn assert_queries_match_the_complete_vocabulary(path: &Path, mixed: usize) {
         .into_iter()
         .chain([String::new(), "tokenizers".repeat(11)])
         .chain(mixed_texts(mixed));
+    let mut scratch = TokenScratch::default();
     for text in texts {
-        let ids = tokenizers.query_ids(&text).unwrap();
+        let ids = tokenizers.ids(&text, &mut scratch).unwrap();
         assert_eq!(ids, token_ids(&complete, &text).unwrap(), "{text:?}");
     }
-    assert!(tokenizers.complete.get().is_none());
-
-    let long = "認証 unaffable ".repeat(MAX_NARROWED_QUERY_BYTES / 16);
-    let ids = tokenizers.query_ids(&long).unwrap();
-    assert_eq!(ids, token_ids(&complete, &long).unwrap());
-    assert!(tokenizers.complete.get().is_some());
+    assert!(matches!(tokenizers, Tokenizers::WordPiece(_)));
+    for text in [
+        "認証 unaffable ".repeat(12000),
+        "Cafés main.rs ".repeat(1200),
+        "a".repeat(16385),
+    ] {
+        assert_eq!(
+            tokenizers.ids(&text, &mut scratch).unwrap(),
+            token_ids(&complete, &text).unwrap()
+        );
+    }
 }
 
 fn word_piece_json() -> Value {
@@ -178,18 +184,123 @@ fn written(json: &Value) -> NamedTempFile {
 }
 
 #[test]
-fn a_query_has_the_same_tokens_under_the_narrowed_and_the_complete_vocabulary() {
+fn a_query_has_the_same_tokens_under_the_direct_and_the_complete_vocabulary() {
     let file = written(&word_piece_json());
     assert_queries_match_the_complete_vocabulary(file.path(), 200);
-    let narrowed = QueryTokenizers::open(file.path()).unwrap();
-    let mut vocab: Vec<_> = narrowed
-        .for_text("Hello Cafés")
-        .unwrap()
-        .get_vocab(true)
-        .map(|(token, _)| token)
-        .collect();
-    vocab.sort();
-    assert_eq!(vocab, ["##e", "##s", "[UNK]", "caf", "cafe"]);
+}
+
+#[test]
+fn empty_input_skips_normalizers_that_insert_text() {
+    let mut json = word_piece_json();
+    json["normalizer"] = json!({"type":"Replace","pattern":{"Regex":"^$"},"content":"cafe"});
+    let file = written(&json);
+    let direct = Tokenizers::open(file.path()).unwrap();
+    assert!(matches!(direct, Tokenizers::WordPiece(_)));
+    assert_eq!(
+        direct.ids("", &mut TokenScratch::default()).unwrap(),
+        token_ids(&from_file(file.path()).unwrap(), "").unwrap()
+    );
+}
+
+#[test]
+fn literal_prefixes_and_continuations_keep_distinct_ids() {
+    let mut json = word_piece_json();
+    json["normalizer"]["strip_accents"] = json!(false);
+    json["model"]["continuing_subword_prefix"] = json!("pré");
+    json["model"]["vocab"] = json!({
+        "[UNK]": 0, "a": 1, "b": 2, "préb": 3, "prépréb": 4, "pré": 5, "\\": 6
+    });
+    let file = written(&json);
+    let escaped = json.to_string().replace("préb", r"pré\u0062");
+    let direct = WordPieceLookup::parse(&escaped).unwrap();
+    let standard = from_file(file.path()).unwrap();
+    for text in ["b", "préb", "ab", "apréb", "pré", "apré", "prépréb", "a\\b"] {
+        assert_eq!(direct.token_to_id(text), standard.token_to_id(text));
+        assert_eq!(
+            direct.ids(text, &mut TokenScratch::default()).unwrap(),
+            token_ids(&standard, text).unwrap(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn continuation_failure_and_truncation_match_the_standard_tokenizer() {
+    let mut json = word_piece_json();
+    json["model"]["continuing_subword_prefix"] = json!("続");
+    json["model"]["vocab"]["続s"] = json!(120);
+    json["model"]["vocab"]["続ésuffix"] = json!(121);
+    json["normalizer"]["strip_accents"] = json!(false);
+    json["truncation"] =
+        json!({"direction":"Right","max_length":3,"stride":0,"strategy":"LongestFirst"});
+    let file = written(&json);
+    let direct = Tokenizers::open(file.path()).unwrap();
+    assert!(matches!(direct, Tokenizers::WordPiece(_)));
+    let complete = from_file(file.path()).unwrap();
+    for text in ["cafes", "cafesx", "cafes cafes", "認証 cafes", "cafésuffix"] {
+        assert_eq!(
+            direct.ids(text, &mut TokenScratch::default()).unwrap(),
+            token_ids(&complete, text).unwrap()
+        );
+    }
+}
+
+#[test]
+fn unrestricted_words_and_custom_truncation_match_the_standard_tokenizer() {
+    let mut json = word_piece_json();
+    json["model"]["continuing_subword_prefix"] = json!("");
+    json["model"]["max_input_chars_per_word"] = Value::Null;
+    let text = "cafe".repeat(32);
+    for (strategy, length, stride, direct) in [
+        ("LongestFirst", 64, 0, true),
+        ("LongestFirst", 0, 0, true),
+        ("LongestFirst", 4, 1, false),
+        ("OnlyFirst", 4, 0, false),
+        ("OnlySecond", 4, 0, false),
+    ] {
+        json["truncation"] = json!({
+            "direction": "Right", "max_length": length, "stride": stride, "strategy": strategy
+        });
+        let file = written(&json);
+        let tokenizer = Tokenizers::open(file.path()).unwrap();
+        assert_eq!(matches!(tokenizer, Tokenizers::WordPiece(_)), direct);
+        let standard = from_file(file.path()).unwrap();
+        match token_ids(&standard, &text) {
+            Ok(ids) => assert_eq!(
+                tokenizer.ids(&text, &mut TokenScratch::default()).unwrap(),
+                ids
+            ),
+            Err(_) => assert!(tokenizer.ids(&text, &mut TokenScratch::default()).is_err()),
+        }
+    }
+}
+
+#[test]
+fn an_unused_id_outside_the_wordpiece_trie_range_cannot_bypass_validation() {
+    let mut json = word_piece_json();
+    json["model"]["vocab"]["unused"] = json!(1_u32 << 31);
+    let file = written(&json);
+    assert!(Tokenizers::open(file.path()).is_err());
+}
+
+#[test]
+fn an_array_cannot_be_used_as_a_wordpiece_vocabulary() {
+    let mut json = word_piece_json();
+    json["model"]["vocab"] = json!([["[UNK]", 0]]);
+    assert!(WordPieceLookup::parse(&json.to_string()).is_err());
+}
+
+#[test]
+fn the_longest_multibyte_word_keeps_its_id_in_a_direct_tokenizer() {
+    let mut json = word_piece_json();
+    let word = "éééééééééé";
+    json["normalizer"]["strip_accents"] = json!(false);
+    json["model"]["vocab"][word] = json!(100);
+    let tokenizer = WordPieceLookup::parse(&json.to_string()).unwrap();
+    assert_eq!(
+        tokenizer.ids(word, &mut TokenScratch::default()).unwrap(),
+        [100]
+    );
 }
 
 #[test]
@@ -202,6 +313,10 @@ fn a_tokenizer_whose_words_may_differ_from_the_query_text_always_uses_the_comple
         json!({"type": "WordLevel", "unk_token": "[UNK]", "vocab": {"[UNK]": 0, "cafe": 1}});
     for (key, value) in [
         ("added_tokens", added),
+        (
+            "truncation",
+            json!({"direction":"Left","max_length":1,"stride":0,"strategy":"LongestFirst"}),
+        ),
         ("pre_tokenizer", json!({"type": "Whitespace"})),
         ("piece_normalizer", json!({"type": "PrefixSpace"})),
         ("model", words),
@@ -211,10 +326,10 @@ fn a_tokenizer_whose_words_may_differ_from_the_query_text_always_uses_the_comple
         json[key] = value;
         let file = written(&json);
         let tokenizers = Tokenizers::open(file.path()).unwrap();
-        assert!(tokenizers.for_queries.is_none(), "{key}");
+        assert!(matches!(tokenizers, Tokenizers::Standard(_)), "{key}");
         let complete = from_file(file.path()).unwrap();
         for text in ["Café [UNK]", "main.rs"] {
-            let ids = tokenizers.query_ids(text).unwrap();
+            let ids = tokenizers.ids(text, &mut TokenScratch::default()).unwrap();
             assert_eq!(ids, token_ids(&complete, text).unwrap(), "{key}: {text}");
         }
     }
@@ -222,7 +337,7 @@ fn a_tokenizer_whose_words_may_differ_from_the_query_text_always_uses_the_comple
 
 #[test]
 #[ignore = "requires explicitly staged public model artifacts"]
-fn public_model_contract_gives_narrowed_queries_the_same_tokens() {
+fn public_model_contract_gives_direct_queries_the_same_tokens() {
     let root = env::var_os("RECALL_MODEL_DIR").expect("explicit public model directory");
     assert_queries_match_the_complete_vocabulary(&Path::new(&root).join("tokenizer.json"), 100);
 }

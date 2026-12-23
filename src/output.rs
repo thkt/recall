@@ -2,73 +2,71 @@ use std::io::{self, ErrorKind, Write};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
+use serde::Serialize;
 
-use crate::ansi;
-use crate::envelope::CommandOutput;
-use crate::error::error_envelope;
+use crate::envelope::{CommandOutput, Data};
+use crate::error::{ErrorEnvelope, error_envelope};
+use crate::runtime::ACTIVE_PROGRESS;
 
-pub(crate) fn finish(result: Result<CommandOutput>, json_mode: bool) -> ExitCode {
-    let result = result.and_then(|out| {
-        write_success(
-            &out,
-            json_mode,
-            &mut io::stdout().lock(),
-            &mut io::stderr().lock(),
-        )
-        .context("failed to write output")
-    });
-    match result {
+fn write_escaped_json(mut writer: impl Write, value: &impl Serialize) -> io::Result<()> {
+    let json = serde_json::to_string(value)?;
+    let mut start = 0;
+    for (offset, c) in json.char_indices().filter(|(_, c)| c.is_control()) {
+        writer.write_all(&json.as_bytes()[start..offset])?;
+        write!(writer, "\\u{:04x}", u32::from(c))?;
+        start = offset + c.len_utf8();
+    }
+    writer.write_all(&json.as_bytes()[start..])
+}
+
+fn write_failure(
+    mut stderr: impl Write,
+    report: &ErrorEnvelope,
+    had_progress: bool,
+) -> io::Result<()> {
+    if had_progress {
+        writeln!(stderr)?;
+    }
+    write_escaped_json(&mut stderr, report)?;
+    writeln!(stderr)
+}
+
+pub(crate) fn fail(error: anyhow::Error) -> ExitCode {
+    let report = error
+        .downcast::<ErrorEnvelope>()
+        .unwrap_or_else(|err| error_envelope(&err));
+    let had_progress = ACTIVE_PROGRESS.lock().unwrap().take().is_some();
+    let _ = write_failure(io::stderr().lock(), &report, had_progress);
+    report.exit_code()
+}
+
+pub(crate) fn finish(result: Result<CommandOutput>, manifest: bool) -> ExitCode {
+    match result.and_then(|out| {
+        write_success(&out, io::stdout().lock(), manifest).context("failed to write output")
+    }) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            let report = error_envelope(&err);
-            if json_mode {
-                eprintln!("{}", report.json());
-            } else {
-                eprintln!("error: {err:#}");
-            }
-            report.exit_code()
-        }
+        Err(err) => fail(err),
     }
 }
 
 pub(crate) fn write_success(
     out: &CommandOutput,
-    json_mode: bool,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
+    stdout: impl Write,
+    manifest: bool,
 ) -> io::Result<()> {
-    let written = if json_mode {
-        serde_json::to_writer(&mut *stdout, out)
-            .map_err(io::Error::from)
-            .and_then(|()| stdout.write_all(b"\n"))
+    let mut writer = io::BufWriter::new(stdout);
+    let written = if manifest && let Data::Json(data) = &out.data {
+        write_escaped_json(&mut writer, data)
     } else {
-        match out.markdown.as_str() {
-            "" => Ok(()),
-            text if text.ends_with('\n') => stdout.write_all(text.as_bytes()),
-            text => writeln!(stdout, "{text}"),
-        }
+        serde_json::to_writer(&mut writer, out).map_err(io::Error::from)
     };
-    if let Err(e) = written
-        && e.kind() != ErrorKind::BrokenPipe
+    match written
+        .and_then(|()| writer.write_all(b"\n"))
+        .and_then(|()| writer.flush())
     {
-        return Err(e);
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
+        result => result,
     }
-    if !json_mode {
-        let _ = stderr.write_all(render_text_notes(out).as_bytes());
-    }
-    Ok(())
-}
-
-pub(crate) fn render_text_notes(out: &CommandOutput) -> String {
-    let mut result = String::new();
-    for note in out.notes.iter().filter(|note| !note.shown) {
-        let mut clean = ansi::strip_control_chars(&note.text);
-        if clean.contains('\n') {
-            clean = clean.replace('\n', " ").into();
-        }
-        result.extend(["note: ", &clean, "\n"]);
-    }
-    result
 }
 
 #[cfg(test)]

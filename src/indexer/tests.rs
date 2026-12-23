@@ -395,7 +395,7 @@ fn assert_chunk_pass(
     chunks: usize,
 ) -> chunks::ChunkStats {
     if sessions == 0 {
-        conn.batch("CREATE TEMP VIEW messages AS SELECT * FROM unexpected_message_read");
+        conn.batch("CREATE TEMP VIEW messages_content AS SELECT * FROM unexpected_message_read");
     }
     let (observer, lines) = recording();
     let stats = index_chunks_observed(conn, &observer).unwrap();
@@ -410,7 +410,7 @@ fn assert_chunk_pass(
     );
     let mut expected = vec!["index: chunking: started (not yet complete)".to_owned()];
     if sessions == 0 {
-        conn.batch("DROP VIEW temp.messages");
+        conn.batch("DROP VIEW temp.messages_content");
         assert_eq!(stats.messages_read, 0);
         expected.push("index: chunking: no pending sessions".to_owned());
     } else {
@@ -523,26 +523,12 @@ fn interleaved_sessions_preserve_message_order_and_search_ranges() {
         assert_eq!(actual, expected, "{sql}");
     }
     assert_eq!(stats.messages_read, 260);
-    let plan = conn.query_plan(PENDING_ROWS, [1, 260]);
-    assert_eq!(
+    let plan = conn.query_plan(chunks::SESSION_MESSAGES, ("s000", 1, 260));
+    assert!(
         plan.iter()
-            .filter(|step| step.starts_with("SCAN m VIRTUAL TABLE ") && step.contains("><"))
-            .count(),
-        1,
+            .any(|step| step.contains("idx_messages_session"))
+            && !plan.iter().any(|step| step.contains("TEMP B-TREE")),
         "{plan:?}"
-    );
-    assert!(
-        plan.iter().any(|step| step.starts_with("SEARCH s ")
-            && step.ends_with("(session_id=?)")
-            && !step.contains("AUTOMATIC")),
-        "{plan:?}"
-    );
-    let lookup = conn.query_plan(READ_MESSAGE, [1]);
-    assert!(
-        lookup
-            .iter()
-            .any(|step| step.contains("VIRTUAL TABLE") && step.contains('=')),
-        "{lookup:?}"
     );
 }
 
@@ -560,7 +546,7 @@ fn assert_reported_diagnostics(
     assert_eq!(
         load_parse_diagnostics(conn).unwrap(),
         expected,
-        "the table read after the chunk pass, which --json and the notes report"
+        "the table read after the chunk pass, which JSON and the notes report"
     );
 }
 
@@ -919,6 +905,8 @@ fn pending_sessions_with_gaps_skip_completed_messages_and_keep_empty_sessions() 
     db.seed_message("d", "assistant", "reply");
     db.batch(
         "UPDATE sessions SET chunks_indexed=2 WHERE session_id='c';
+              UPDATE sessions SET message_rowid_lo=2, message_rowid_hi=2 WHERE session_id='b';
+              INSERT INTO messages VALUES ('b','user',x'ff');
               UPDATE sessions SET message_rowid_lo='invalid', message_rowid_hi=2.5 WHERE session_id='d';
               INSERT INTO messages VALUES ('c','user',x'ff'),('unknown','user',x'ff')",
     );

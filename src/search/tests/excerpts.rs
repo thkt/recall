@@ -195,6 +195,11 @@ fn filtered_excerpts_follow_a_satisfied_branch_and_include_long_phrases() {
             "ПРИВЕТ",
         ),
         (
+            format!("設定 設定 {} RuSt {}", "あ".repeat(2000), "い".repeat(2000)),
+            "設定 AND ru".to_owned(),
+            "RuSt",
+        ),
+        (
             format!("alpha {} 結論", "あ".repeat(2000)),
             "(alpha AND 不在) OR 結論".to_owned(),
             "結論",

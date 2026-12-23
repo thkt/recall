@@ -1,5 +1,5 @@
 use super::*;
-use crate::db::setup_test_db;
+use crate::db::{execute_rows, setup_test_db};
 use crate::fts_query::Query;
 use crate::search::message_sessions::TextHits;
 use crate::test_support::TestSql as _;
@@ -21,14 +21,14 @@ fn every_text_up_to_four_characters() -> Vec<String> {
 }
 
 fn store_alternating_turns(conn: &Connection, texts: &[String]) {
-    for (i, text) in texts.iter().enumerate() {
+    let tx = conn.unchecked_transaction().unwrap();
+    let rows = texts.iter().enumerate().map(|(i, text)| {
         let role = ["user", "assistant"][i % 2];
-        conn.execute(
-            "INSERT INTO messages(session_id, role, text) VALUES (?1, ?2, ?3)",
-            (format!("s{}", i / 6), role, text),
-        )
-        .unwrap();
-    }
+        (format!("s{}", i / 6), role, text)
+    });
+    let sql = "INSERT INTO messages(session_id, role, text) VALUES (?1, ?2, ?3)";
+    execute_rows(&mut tx.prepare(sql).unwrap(), rows).unwrap();
+    tx.commit().unwrap();
 }
 
 fn hits(conn: &Connection, query: &Query, question: Option<&str>) -> Vec<(String, i64, usize)> {
@@ -208,4 +208,33 @@ fn sparse_message_ids_do_not_disable_short_term_lookups() {
     assert!(is_narrowed(&conn, "認証"));
     let query = Query::parse(Some("認証")).unwrap();
     assert_eq!(hits(&conn, &query, None), [("d".to_owned(), i64::MAX, 0)]);
+}
+
+#[test]
+fn two_character_endings_use_index_lookups_for_every_ascii_case() {
+    let (_dir, conn) = setup_test_db();
+    let samples = ["ab", "aB", "Ab", "AB", "認a", "認A", "認証", "認証\0末尾"];
+    store_alternating_turns(&conn, &samples.map(str::to_owned));
+    store_alternating_turns(&conn, &vec!["filler".to_owned(); 64]);
+    for (term, expected) in [
+        ("Ab", &[1, 2, 3, 4, 8][..]),
+        ("認a", &[5, 6, 8]),
+        ("認証", &[7, 8]),
+    ] {
+        let clauses = [vec![term.to_owned()]];
+        let mut ids = rare_candidates(&conn, &clauses).unwrap().unwrap();
+        ids.sort_unstable();
+        assert_eq!(ids, expected);
+        let lookup = clause_lookup(&conn, &clauses[0], 72, 18).unwrap().unwrap();
+        let plan = conn.query_plan(
+            &lookup.selects.join(" UNION ALL "),
+            params_from_iter(lookup.params),
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|step| step.contains("SCAN messages_content")),
+            "{plan:?}"
+        );
+    }
 }

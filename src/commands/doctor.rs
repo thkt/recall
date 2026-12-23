@@ -4,13 +4,11 @@ use std::path::Path;
 use anyhow::Result;
 use rusqlite::Connection;
 
-use crate::commands::{ReadIndex, report_missing_index, report_model_load};
+use crate::commands::ReadIndex;
 use crate::db::{self, fix_orphan_embeddings};
 use crate::embedding::EMBEDDING_DIMS;
 use crate::envelope::CommandOutput;
-use crate::error::RecallError;
 use crate::model::{self, DegradedReason, IndexIdentityError};
-use crate::runtime::info;
 
 mod gate;
 mod report;
@@ -105,9 +103,9 @@ fn open_failure_checks(e: impl Display) -> Vec<DoctorCheck> {
 }
 
 fn check_model(host: &model::ModelHost<'_>) -> CheckStatus {
-    let failure = match report_model_load(host.load_rehashing(), info) {
+    let failure = match host.load_rehashing() {
         Err(reason @ DegradedReason::NotInstalled) => {
-            return CheckStatus::Info(format!("{reason}; search runs FTS-only"));
+            return CheckStatus::Info(reason.user_note());
         }
         Err(reason) => format!("model not loadable: {reason}"),
         Ok(embedder) => match embedder.embed_query("recall doctor probe") {
@@ -124,15 +122,13 @@ pub(crate) fn run_doctor(
     fix: bool,
     path: &Path,
     host: &model::ModelHost<'_>,
-    recover_model: impl FnOnce() -> Result<(), RecallError>,
 ) -> Result<CommandOutput> {
     if !path.exists() {
-        report_missing_index(path);
-        return render_doctor_report(verbose, path, &[], None, None, None);
+        return Ok(render_doctor_report(verbose, path, &[], None, None));
     }
 
     let mut orphan_repair = None;
-    let (mut checks, stale_note, index_access) = match ReadIndex::open(path) {
+    let (mut checks, stale_note) = match ReadIndex::open(path) {
         Ok(index) => {
             let conn = &index.conn;
             let (identity, status) = match model::check_selected_index(conn) {
@@ -147,7 +143,7 @@ pub(crate) fn run_doctor(
                 ),
             };
             let schema = db::schema_state(conn);
-            let access = IndexAccess::Opened {
+            let access = IndexAccess {
                 schema_current: matches!(schema, Ok(db::SchemaState::Current)),
                 identity,
             };
@@ -175,33 +171,18 @@ pub(crate) fn run_doctor(
                 Err(e) => open_failure_checks(e),
             };
             checks.push(("model_identity", status));
-            (checks, index.stale_note, access)
+            (checks, index.stale_note)
         }
-        Err(e) => (open_failure_checks(e), None, IndexAccess::Unopenable),
+        Err(e) => (open_failure_checks(e), None),
     };
-    let mut model_check = check_model(host);
-    let model_recovery = index_access
-        .recovers_model(fix, matches!(model_check, CheckStatus::Pass))
-        .then(|| {
-            recover_model()?;
-            model_check = check_model(host);
-            match model_check {
-                CheckStatus::Pass => Ok(()),
-                _ => Err(RecallError::Internal(
-                    "re-fetched model still fails its probe".to_owned(),
-                )),
-            }
-        });
-    checks.push(("model", model_check));
-
-    render_doctor_report(
+    checks.push(("model", check_model(host)));
+    Ok(render_doctor_report(
         verbose,
         path,
         &checks,
         orphan_repair.as_ref(),
-        model_recovery.as_ref(),
         stale_note,
-    )
+    ))
 }
 
 #[cfg(test)]

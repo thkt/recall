@@ -31,6 +31,9 @@ jobs:
   test:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
+    env:
+      AST_GREP_VERSION: 0.51.3
+      AST_GREP_SHA256: 22803eb0c5bf83164fb7fd76d4721d355ecf0c8466ef47342c1ec7d80897ca47
     permissions:
       contents: read
 
@@ -48,15 +51,22 @@ jobs:
       - name: Format check
         run: cargo fmt -- --check
 
+      - name: Cache ast-grep archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/ast-grep/ast-grep.zip
+          key: ast-grep-linux-x64-${{ env.AST_GREP_VERSION }}-${{ env.AST_GREP_SHA256 }}
+
       - name: Install ast-grep
-        env:
-          AST_GREP_VERSION: 0.51.3
-          AST_GREP_SHA256: 22803eb0c5bf83164fb7fd76d4721d355ecf0c8466ef47342c1ec7d80897ca47
         run: |
           dir="$RUNNER_TEMP/ast-grep"
           mkdir -p "$dir"
-          curl -fsSL -o "$dir/ast-grep.zip" "https://github.com/ast-grep/ast-grep/releases/download/${AST_GREP_VERSION}/app-x86_64-unknown-linux-gnu.zip"
-          echo "${AST_GREP_SHA256}  $dir/ast-grep.zip" | shasum -a 256 -c -
+          checksum="${AST_GREP_SHA256}  $dir/ast-grep.zip"
+          if [ ! -f "$dir/ast-grep.zip" ] || ! shasum -a 256 -c --status <<< "$checksum"; then
+            curl -fsSL --retry 2 --retry-connrefused --connect-timeout 5 --max-time 20 --retry-max-time 45 \
+              -o "$dir/ast-grep.zip" "https://github.com/ast-grep/ast-grep/releases/download/${AST_GREP_VERSION}/app-x86_64-unknown-linux-gnu.zip"
+            shasum -a 256 -c - <<< "$checksum"
+          fi
           unzip -q "$dir/ast-grep.zip" ast-grep -d "$dir/bin"
           test "$("$dir/bin/ast-grep" --version)" = "ast-grep ${AST_GREP_VERSION}"
           echo "$dir/bin" >> "$GITHUB_PATH"
@@ -72,6 +82,12 @@ jobs:
         with:
           tool: cargo-nextest
 
+      - name: Cache test and Clippy dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: ubuntu-26.04
+          save-if: ${{ github.event_name != 'pull_request' }}
+
       - name: Test
         run: make -f verification/Makefile test
 
@@ -83,6 +99,7 @@ jobs:
     runs-on: [self-hosted, macOS, ARM64]
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/../target
+      PUBLIC_MODEL_DIR: ${{ github.workspace }}/../bekko-public-model
     timeout-minutes: 30
     permissions:
       contents: read
@@ -108,6 +125,7 @@ jobs:
           tool: cargo-llvm-cov,cargo-nextest
 
       - name: Install the Python tools
+        if: github.event_name == 'pull_request'
         run: |
           python3 -m venv "$RUNNER_TEMP/ci-venv"
           "$RUNNER_TEMP/ci-venv"/bin/pip install --quiet diff-cover
@@ -144,26 +162,20 @@ jobs:
       - name: Stage checksum-pinned public model artifacts
         if: steps.model.outputs.needed == 'true'
         env:
-          RECALL_MODEL_DIR: ${{ runner.temp }}/bekko-public-model
+          RECALL_MODEL_DIR: ${{ env.PUBLIC_MODEL_DIR }}
         run: |
           cargo llvm-cov --locked --no-report --bin recall -- \
             --ignored --exact model::cache::tests::stage_public_model_artifacts
 
-      - name: Measure public model inference contracts
+      - name: Measure public model inference and CLI contracts
         if: steps.model.outputs.needed == 'true'
         env:
-          RECALL_MODEL_DIR: ${{ runner.temp }}/bekko-public-model
+          RECALL_MODEL_DIR: ${{ env.PUBLIC_MODEL_DIR }}
+          RECALL_TEST_MODEL_DIR: ${{ env.PUBLIC_MODEL_DIR }}
         run: |
-          cargo llvm-cov --locked --no-report --bin recall -- \
-            --ignored public_model_contract --test-threads=1
-
-      - name: Measure public model CLI contracts
-        if: steps.model.outputs.needed == 'true'
-        env:
-          RECALL_TEST_MODEL_DIR: ${{ runner.temp }}/bekko-public-model
-        run: |
-          cargo llvm-cov --locked --no-report --test model_cli -- \
-            --ignored public_model_cli_contract --test-threads=1 --nocapture
+          cargo llvm-cov nextest --locked --no-report --profile ci \
+            --run-ignored only --test-threads 4 \
+            -E 'test(public_model_contract) | test(public_model_cli_contract)'
 
       - name: Generate combined lcov coverage
         run: cargo llvm-cov report --lcov --output-path lcov.info

@@ -1,11 +1,10 @@
-#![cfg(test)]
 use super::*;
 use crate::db::setup_test_db;
 use crate::embedder::MockEmbedder;
-use crate::error::{RecallError, error_envelope};
+use crate::error::error_envelope;
 use crate::test_support::{TestSql as _, seed_healthy_index};
-use crossbeam_utils::atomic::AtomicCell;
 use std::os::unix::fs::MetadataExt;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 #[test]
 fn checksum_format_and_the_persisted_identity_of_the_spec_fields_in_their_order_survive_digest_updates()
  {
@@ -171,36 +170,30 @@ fn changing_an_encoder_field_preserves_the_previous_index_and_binds_a_new_one() 
 }
 
 pub(crate) struct FakeHost {
-    pub(crate) artifacts: AtomicCell<Result<(), DegradedReason>>,
+    pub(crate) artifacts: Result<(), DegradedReason>,
     pub(crate) model: fn() -> Result<Arc<dyn Embed>>,
-    pub(crate) loads: AtomicCell<usize>,
+    pub(crate) loads: AtomicUsize,
 }
 
 impl FakeHost {
     pub(crate) fn healthy() -> Self {
         Self {
-            artifacts: AtomicCell::new(Ok(())),
+            artifacts: Ok(()),
             model: || Ok(Arc::new(MockEmbedder::new())),
-            loads: AtomicCell::new(0),
+            loads: AtomicUsize::new(0),
         }
     }
 
     pub(crate) fn not_installed() -> Self {
         Self {
-            artifacts: AtomicCell::new(Err(DegradedReason::NotInstalled)),
+            artifacts: Err(DegradedReason::NotInstalled),
             ..Self::healthy()
         }
     }
 
-    pub(crate) fn install_if(&self, expected: bool) -> Result<(), RecallError> {
-        assert!(expected, "unexpected model recovery");
-        self.artifacts.store(Ok(()));
-        Ok(())
-    }
-
     pub(crate) fn serve<R>(&self, root: &Path, f: impl FnOnce(&ModelHost<'_>) -> R) -> R {
         let resolve = |_: ArtifactCheck| {
-            self.artifacts.load().map(|()| ResolvedArtifacts {
+            self.artifacts.map(|()| ResolvedArtifacts {
                 root: root.to_owned(),
                 trusted_record: None,
             })
@@ -216,15 +209,11 @@ impl FakeHost {
         f(&ModelHost {
             resolve_when_needed: resolve,
             open_model: &|_| {
-                self.loads.fetch_add(1);
+                self.loads.fetch_add(1, Relaxed);
                 (self.model)()
             },
         })
     }
-}
-
-pub(crate) fn no_recover() -> Result<(), RecallError> {
-    panic!("model recovery must not run")
 }
 
 #[test]

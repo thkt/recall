@@ -65,6 +65,8 @@ Partial matching uses the same word boundaries as plain text search. It allows o
 
 Search returns up to 10 sessions by default. Start with `--limit 5` for a shorter list. Lists use short excerpts (normally up to 512 UTF-8 bytes). A single text result with a unique matching chunk includes that chunk, up to 4,096 bytes. Long literal matches can also exceed 512 bytes.
 
+Each result keeps the full `session_id`. Search omits `slug` when it is empty or repeats the start of that ID. A verified `inspect` command gets the session ID from the chunk and checks it along with the message contents. Run the command as returned. You can still supply a session ID or prefix to `show --chunk` to check ownership explicitly.
+
 Text search uses the same message for ranking a session, selecting the excerpt and locating the original exchange. Ties favor the earlier message. Splitting a reply across chunks does not change which message wins.
 
 For multiple whitespace-separated words with both text and semantic hits, the text rank contribution is scaled by the square root of its strength relative to the best text match. A quarter of the best match strength gives half the rank contribution. Semantic rank contributions stay unchanged.
@@ -87,7 +89,7 @@ Existing compatible indexes need no rebuild. If recall reports an unsupported sc
 
 `show --chunk` requires `--verify`, which checks only the matching exchange in the index. If the same sequence of roles and messages appears more than once in a session, `--verify` alone cannot tell which occurrence you opened. Search again if the content has changed. The check excludes neighboring messages (limited to 4,000 characters each) and the log on disk. When the range is known, you get the full exchange even if it spans several chunks and the result’s `chunk` field is null. When the range is unknown, `inspect` opens the full session.
 
-For filters, run `recall search --help`. In scripts, use `--json` and check `degraded` and `notes` even on exit code 0.
+For filters, run `recall search --help`. Commands write one JSON object to stdout with `data`, `degraded`, and `notes`. Check both `degraded` and `notes` even on exit code 0. On failure, the last line of stderr is a JSON object with `error.code`, `error.message`, `error.retryable`, and an optional `error.next_step`. If warnings preceded the failure, the same JSON object includes `notes`. Help and version output are plain text. Save `recall model manifest` directly as a JSON file for `--model-manifest`.
 
 ## Index
 
@@ -101,9 +103,13 @@ When a Codex rollout filename ends in `-<session UUID>_<extra UUID>.jsonl` or it
 
 Use absolute paths. If you override the Codex sessions directory, set the archive directory explicitly to include archived logs. If one Codex root is missing, recall preserves its indexed sessions and reconciles the other root after a complete scan.
 
-In a terminal, `recall index` and `recall rebuild` show live progress followed by a summary. Embedding progress counts saves among the chunks pending for this run. Use `--verbose` for stage diagnostics. With `--json`, results go to stdout and diagnostics go to stderr.
+In a terminal, `recall index` and `recall rebuild` show live progress on stderr. Embedding progress counts saves among the chunks pending for this run. Use `--verbose` for stage diagnostics. The final JSON includes counts and timings in `data.observations`.
 
-In text mode, `recall status` shows stored sessions by source and the fraction of all QA chunks with embeddings. Use `recall status --verbose` to see the database path, `recall doctor` to diagnose problems, and `recall rebuild` to reprocess all available logs.
+`recall status` reports sessions by source in `data.sources` and embedding coverage in `data.embedded_percent` (null for zero chunks). Keyword search works without a model. Use `recall status --verbose` or `recall doctor --verbose` for the database path, `recall show <session-id> --verbose` for the log path, and `recall classify --dry-run` for individual labels and excerpts. Search results include `parent_session_id` when the parent can be identified from the subagent log path.
+
+`recall doctor --fix` deletes only vectors that have no matching chunk marked as embedded. It skips repairs if the schema is incompatible or the index model identity is unreadable or mismatched. To install or restore the model, run `recall model download`.
+
+If you parse `doctor` JSON, read the `model` entry in `data.checks` for the diagnosis. The response no longer includes `data.model_recovered` or `data.model_recovery_retryable`.
 
 If `recall doctor` reports a `message_coverage` failure, some messages have no matching session or fall outside a valid stored range. Keep the original database. Running `rebuild` on it can leave old messages in search results. Run `recall index --db-path ./fresh.db` with an unused path, then check `recall doctor --db-path ./fresh.db` and compare the conversations. To use the new index, pass the same `--db-path` to subsequent commands or set `RECALL_DB` to its absolute path. Only available logs can be reindexed. `doctor --fix` does not repair message coverage.
 

@@ -10,7 +10,7 @@ fn free_pages(conn: &Connection) -> i64 {
 fn compaction_lines(lines: &[String]) -> Vec<String> {
     index_observer::stable_lines(lines)
         .into_iter()
-        .filter(|line| line.starts_with("index: compaction:") || line.starts_with("warning: "))
+        .filter(|line| line.starts_with("index: compaction:"))
         .map(str::to_owned)
         .collect()
 }
@@ -27,8 +27,7 @@ impl SessionLogs {
         let conn = index.db();
         conn.batch(
             "CREATE TABLE junk (body BLOB);
-             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 64)
-             INSERT INTO junk SELECT randomblob(65536) FROM n;
+             INSERT INTO junk VALUES (zeroblob(1024 * 1024));
              DROP TABLE junk;",
         );
         assert!(free_pages(&conn) > 0, "the fixture must leave free pages");
@@ -60,7 +59,8 @@ fn incremental_compaction_requires_500_committed_files() {
             fs::write(index.claude.join("empty.jsonl"), "").unwrap();
         }
         let (outcome, lines) = index.recorded(false, missing_model);
-        let observations = &outcome.unwrap().data["observations"];
+        let outcome = outcome.unwrap();
+        let observations = &outcome.json()["observations"];
         assert_eq!(observations["counts"]["files_discovered"], 500);
         assert_eq!(observations["counts"]["files_updated_committed"], files);
         if files == 500 {
@@ -107,16 +107,15 @@ fn rebuild_preserves_the_same_index_and_output_when_vacuum_fails() {
                  PRAGMA writable_schema = OFF;");
         }
         let (outcome, lines) = index.recorded(true, mock_loader);
-        let out = outcome.expect("a failed compaction must not fail the run");
-        assert_eq!(out.data["embedded"], 1);
-        assert_eq!(out.data["observations"]["counts"]["files_updated_committed"], 1);
-        assert!(out.data["observations"]["seconds"]["compaction"].is_number());
+        let mut out = outcome.expect("a failed compaction must not fail the run");
+        assert_eq!(out.json()["embedded"], 1);
+        assert_eq!(out.json()["observations"]["counts"]["files_updated_committed"], 1);
+        assert!(out.json()["observations"]["seconds"]["compaction"].is_number());
         if poisoned {
             assert!(free_pages(&conn) > 0);
-            assert_eq!(lines, [
-                STARTED, "index: compaction: failed; indexed data kept uncompacted",
-                "warning: could not compact the index (no such function: no_such_fn: Error code 1: SQL logic error); indexed sessions and embeddings are kept, and the next `recall rebuild` or `recall index` that ingests 500 or more files compacts it again",
-            ]);
+            assert_eq!(lines, [STARTED, "index: compaction: failed; indexed data kept uncompacted"]);
+            assert!(!out.degraded);
+            assert!(out.notes.pop().unwrap().contains("could not compact the index"));
         } else {
             assert_eq!(free_pages(&conn), 0);
             assert_eq!(index.wal_bytes(), 0);
@@ -142,7 +141,8 @@ fn a_reader_keeps_its_vector_and_wal_after_vacuum_frees_pages() {
     conn.busy_timeout(Duration::from_millis(50)).unwrap();
     let (observer, lines) = index_observer::recording();
 
-    compact_index(&conn, &observer);
+    let note = compact_index(&conn, &observer).unwrap();
+    assert!(note.contains("another connection is still reading"));
 
     assert_eq!(free_pages(&conn), 0);
     assert!(index.wal_bytes() > 0);
@@ -153,7 +153,6 @@ fn a_reader_keeps_its_vector_and_wal_after_vacuum_frees_pages() {
         [
             STARTED,
             "index: compaction: compacted; write-ahead log not emptied",
-            "warning: compacted the index, but could not empty its write-ahead log because another connection is still reading it; searches may stay slower until the next `recall index` writes to the index",
         ]
     );
     snapshot.commit().unwrap();

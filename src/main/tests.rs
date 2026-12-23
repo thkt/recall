@@ -27,7 +27,6 @@ fn explicit_commands_and_search_shorthand_reach_the_cli_parser() {
     assert_matches!(parse(&["recall", "embed"]).command, Some(Command::Search(args)) if args.query.as_deref() == Some("embed"));
     let cli = parse(&[
         "recall",
-        "--json",
         "--db-path",
         "doctor",
         "--model-manifest=x",
@@ -35,7 +34,6 @@ fn explicit_commands_and_search_shorthand_reach_the_cli_parser() {
         "--limit",
         "2",
     ]);
-    assert!(cli.json);
     assert_eq!(cli.db_path.as_deref(), Some(Path::new("doctor")));
     assert_eq!(cli.model_manifest.as_deref(), Some(Path::new("x")));
     assert_matches!(cli.command, Some(Command::Search(args)) if args.query.as_deref() == Some("embed") && args.options.limit == 2);
@@ -116,4 +114,30 @@ fn check_source_diagnostics(dir: &Path, production: bool) {
             }
         }
     }
+}
+
+#[path = "../../tests/support/query_cases.rs"]
+mod query_cases;
+
+#[test]
+fn every_boolean_query_and_session_round_trips_in_process() {
+    use crate::test_support::{TestSql as _, command_index};
+
+    let records = query_cases::records();
+    let (_dir, path) = command_index(|conn| {
+        for (id, _, text) in &records {
+            conn.seed_session(id);
+            conn.seed_message(id.as_str(), "user", text);
+        }
+    });
+    query_cases::check(&records, true, |args| {
+        let mut cli =
+            Cli::try_parse_from(["recall"].into_iter().chain(args.iter().copied())).unwrap();
+        cli.db_path = Some(path.clone());
+        if let Some(Command::Search(search)) = &mut cli.command {
+            search.include_current = true;
+        }
+        let out = dispatch(cli, &model::HOST).unwrap();
+        serde_json::to_value(out).unwrap()["data"].take()
+    });
 }

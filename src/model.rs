@@ -135,7 +135,7 @@ impl DegradedReason {
     pub fn user_note(self) -> String {
         match self {
             DegradedReason::NotInstalled => format!(
-                "embedding model not installed; run `{DOWNLOAD_COMMAND}` to enable semantic search"
+                "embedding model not installed; keyword search is available; run `{DOWNLOAD_COMMAND}` to enable semantic search"
             ),
             DegradedReason::ProbeFailed => {
                 "embedding model unavailable; results from text search only".into()
@@ -143,7 +143,7 @@ impl DegradedReason {
         }
     }
 
-    pub fn log_load_failure(&self) {
+    fn log_load_failure(&self) {
         if *self != Self::NotInstalled {
             tracing::warn!(reason = %self, stage="embedder load", "semantic search unavailable");
         }
@@ -194,10 +194,12 @@ pub(crate) struct ModelHost<'a> {
 impl ModelHost<'_> {
     pub(crate) fn load_rehashing(&self) -> EmbedderLoad {
         self.load(ArtifactCheck::HashAndRecord)
+            .inspect_err(DegradedReason::log_load_failure)
     }
 
     pub(crate) fn load_cached(&self) -> EmbedderLoad {
         self.load(ArtifactCheck::TrustRecord)
+            .inspect_err(DegradedReason::log_load_failure)
     }
 
     fn load(&self, check: ArtifactCheck) -> EmbedderLoad {
