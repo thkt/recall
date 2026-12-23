@@ -144,9 +144,14 @@ fn index_announces_its_work_in_order_and_each_commit_is_visible_to_another_reade
         let path = logs.db_path();
         let writer_path = path.clone();
         let (model_awaited, awaiting) = mpsc::channel();
+        let (loaded, completion) = mpsc::channel();
         let (observer, lines) = recording_with(move |_, line| {
             if line.starts_with("index: model_load_probe_wait: started") {
                 model_awaited.send(()).unwrap();
+            } else if line.starts_with("index: model_load_probe_wait: complete") {
+                completion
+                    .try_recv()
+                    .expect("model loading finished before the wait completed");
             }
             let Some((stage, _)) = line
                 .strip_prefix("index: ")
@@ -181,7 +186,7 @@ fn index_announces_its_work_in_order_and_each_commit_is_visible_to_another_reade
                 writer
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .expect("another connection can write while the model loads");
-                thread::sleep(Duration::from_millis(20));
+                loaded.send(()).unwrap();
                 model
             },
             observer,
@@ -203,8 +208,13 @@ fn index_announces_its_work_in_order_and_each_commit_is_visible_to_another_reade
         if let Ok(output) = &outcome {
             let snapshot = &output.json()["observations"];
             assert_eq!(observed, snapshot.to_string());
+            let total = snapshot["seconds"]["total"].as_f64().unwrap();
             for key in ["model_load_probe", "model_load_probe_wait"] {
-                assert!(snapshot["seconds"][key].as_f64().unwrap() >= 0.020, "{key}");
+                let seconds = snapshot["seconds"][key].as_f64().unwrap();
+                assert!(
+                    seconds > 0.0 && seconds <= total,
+                    "{key}={seconds}, total={total}"
+                );
             }
             if kind != Run::Unavailable {
                 let appended = u64::from(kind == Run::Appended);
