@@ -59,13 +59,17 @@ recall "authentication"
 
 ## 意味で探す
 
+会話で使った言葉を正確に覚えていなくても、意味の近い表現で探せます。たとえば「返金」で「払い戻しには5営業日かかります」という返信が見つかることがあります。
+
 ```sh
 recall model download
 recall index
-recall search "application deadline"
+recall search "返金"
 ```
 
 既定のモデルは約 410 MB です。索引に利用可能なベクトルがあると、通常の検索でキーワードと意味の両方を使います。
+
+まずは覚えている言葉で通常検索し、関連する会話の原文を確認します。答えがはっきりしなければ、「払い戻し」のような別の表現や、会話に出てきた固有名を単独で検索します。改名が分かったら、新しい名前だけで検索して、その後の決定も確認してください。
 
 日本語の言い換えには [static-embedding-japanese](https://huggingface.co/hotchpotch/static-embedding-japanese)（約 136 MB）も使えます。リポジトリのルートで次を実行します。
 
