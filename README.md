@@ -59,13 +59,17 @@ By default, search excludes sessions classified as automated and the current ses
 
 ## Search by meaning
 
+You can search even if you forget the exact wording. For example, a search for “refund” can find a reply that says “Reimbursement takes five business days.”
+
 ```sh
 recall model download
 recall index
-recall search "application deadline"
+recall search "refund"
 ```
 
 The default model is about 410 MB. When the index has usable vectors, plain queries combine keyword and semantic search.
+
+Start with a plain search using the words you remember and read the relevant conversations. If the answer is still unclear, search for a synonym like “reimbursement” or a distinctive name on its own. If you discover a name change, search for the new name alone to check for later decisions.
 
 For Japanese paraphrases, you can also use [static-embedding-japanese](https://huggingface.co/hotchpotch/static-embedding-japanese) (about 136 MB). Run these commands from the repository root.
 
