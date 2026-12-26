@@ -383,3 +383,59 @@ fn transfer_rolls_back_malformed_input_and_protects_imports_from_local_conflicts
     assert_eq!(texts(&b.run(&["show", "shared"])), ["remote", "kept"]);
     assert_eq!(texts(&b.run(&["show", "other"])), ["local", "intact"]);
 }
+
+#[test]
+fn transfer_keeps_local_continuations_when_the_log_disappears_or_forks() {
+    let a = Cli::new();
+    let b = Cli::new();
+    let first = ("question", "original");
+    a.pairs("shared", &[first]);
+    a.run(&["index"]);
+    fs::write(b.root.path().join("archive"), a.raw(&["export"]).0).unwrap();
+    b.run(&["import", "archive"]);
+    b.pairs("shared", &[first, ("next", "continued")]);
+    b.run(&["index"]);
+    let expected = ["question", "original", "next", "continued"];
+    assert_eq!(texts(&b.run(&["show", "shared"])), expected);
+    fs::remove_file(b.log("shared")).unwrap();
+    b.run(&["index"]);
+    assert_eq!(texts(&b.run(&["show", "shared"])), expected);
+    b.pairs("shared", &[("fork", "different")]);
+    b.run(&["index"]);
+    assert_eq!(texts(&b.run(&["show", "shared"])), expected);
+    assert_eq!(b.raw(&["export"]).0, "");
+}
+
+#[test]
+fn transfer_retains_subagent_parent() {
+    let a = Cli::new();
+    let b = Cli::new();
+    let parent = "11111111-1111-4111-8111-111111111111";
+    let dir = a.claude.join(parent).join("subagents");
+    fs::create_dir_all(&dir).unwrap();
+    let question = json!({"type":"user","sessionId":parent,"agentId":"example","isSidechain":true,"message":{"content":"nebulaexample"}});
+    fs::write(dir.join("agent-example.jsonl"), format!("{question}\n")).unwrap();
+    a.run(&["index"]);
+    let query = ["nebulaexample", "--include-automated"];
+    assert_eq!(a.one(&query)["parent_session_id"], parent);
+    fs::write(b.root.path().join("archive"), a.raw(&["export"]).0).unwrap();
+    b.run(&["import", "archive"]);
+    assert_eq!(b.one(&query)["parent_session_id"], parent);
+}
+
+#[test]
+fn export_accepts_a_closed_pipe() {
+    use std::io::pipe;
+    let a = Cli::new();
+    a.pairs("small", &[("question", "answer")]);
+    a.run(&["index"]);
+    let (reader, writer) = pipe().unwrap();
+    drop(reader);
+    assert!(
+        a.command(&["export"])
+            .stdout(writer)
+            .status()
+            .unwrap()
+            .success()
+    );
+}

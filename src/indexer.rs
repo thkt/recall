@@ -398,7 +398,7 @@ fn index_log(
         parsed.metadata.session_id.clone_from(&entry.session_id);
     }
 
-    if transfer::protect_import(ctx.tx, &parsed)? {
+    if transfer::protect_import(ctx.tx, &mut parsed)? {
         return Ok(IndexOutcome::Unchanged);
     }
     if ctx.preserves(&parsed.metadata.session_id)? {

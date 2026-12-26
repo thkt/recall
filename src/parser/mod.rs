@@ -73,6 +73,11 @@ impl SessionOrigin {
     }
 }
 
+pub(crate) fn parent_session_id(path: &str) -> Option<&str> {
+    let (prefix, _) = path.split_once("/subagents/")?;
+    prefix.rsplit('/').next().filter(|id| !id.is_empty())
+}
+
 fn is_uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| match i {

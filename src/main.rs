@@ -267,6 +267,14 @@ fn main() -> ExitCode {
     let export = matches!(cli.command, Some(Command::Export));
     match run(cli) {
         Ok(_) if export => ExitCode::SUCCESS,
+        Err(err)
+            if export
+                && err
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) =>
+        {
+            ExitCode::SUCCESS
+        }
         result => output::finish(result, format),
     }
 }

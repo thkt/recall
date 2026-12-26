@@ -10,6 +10,7 @@ use serde_json::json;
 use super::{ReuseStats, store_session};
 use crate::commands::{ReadIndex, open_or_create_db};
 use crate::envelope::CommandOutput;
+use crate::parser::parent_session_id;
 use crate::parser::{Message, ParseResult, Role, SessionData, SessionOrigin, Source};
 
 #[derive(Serialize, Deserialize)]
@@ -18,6 +19,7 @@ struct Record {
     #[serde(flatten)]
     metadata: SessionData,
     automated: bool,
+    parent_session_id: Option<String>,
     messages: Vec<Message>,
     scanned_files: Vec<String>,
 }
@@ -46,7 +48,7 @@ pub(crate) fn export(path: &Path) -> Result<CommandOutput> {
         anyhow::bail!("{note}");
     }
     let conn = index.conn;
-    let mut stmt = conn.prepare("SELECT session_id,source,project,slug,timestamp,session_type FROM sessions WHERE file_path NOT GLOB 'import:*' ORDER BY session_id")?;
+    let mut stmt = conn.prepare("SELECT session_id,source,project,slug,timestamp,session_type,file_path FROM sessions WHERE file_path NOT GLOB 'import:*' ORDER BY session_id")?;
     let mut files =
         conn.prepare("SELECT path FROM session_files WHERE session_id=? ORDER BY path")?;
     let mut rows = stmt.query([])?;
@@ -55,6 +57,7 @@ pub(crate) fn export(path: &Path) -> Result<CommandOutput> {
         let session_id: String = row.get(0)?;
         let record = Record {
             version: 1,
+            parent_session_id: parent_session_id(row.get_ref(6)?.as_str()?).map(String::from),
             messages: messages(&conn, &session_id)?,
             scanned_files: files
                 .query_map([&session_id], |r| r.get(0))?
@@ -69,36 +72,34 @@ pub(crate) fn export(path: &Path) -> Result<CommandOutput> {
                 timestamp: row.get(4)?,
             },
         };
-        serde_json::to_writer(&mut out, &record)?;
+        serde_json::to_writer(&mut out, &record).map_err(io::Error::from)?;
         writeln!(out)?;
     }
     out.flush()?;
     Ok(CommandOutput::ok(json!(null)))
 }
 
-pub(super) fn protect_import(conn: &Connection, parsed: &ParseResult) -> Result<bool> {
+pub(super) fn protect_import(conn: &Connection, parsed: &mut ParseResult) -> Result<bool> {
     let id = &parsed.metadata.session_id;
-    let Some(source) = conn
-        .prepare_cached(
-            "SELECT source FROM sessions WHERE session_id=? AND file_path GLOB 'import:*'",
-        )?
-        .query_row([id], |r| r.get::<_, String>(0))
+    let Some((source, path)): Option<(String, String)> = conn
+        .prepare_cached("SELECT source, file_path FROM sessions WHERE session_id=? AND file_path GLOB 'import:*'")?
+        .query_row([id], |r| r.try_into())
         .optional()?
     else {
         return Ok(false);
     };
     let prior = messages(conn, id)?;
-    if source == parsed.metadata.source.as_str() && prior == parsed.messages {
-        return Ok(true);
+    if source == parsed.metadata.source.as_str() {
+        if prior.starts_with(&parsed.messages) {
+            return Ok(true);
+        }
+        if parsed.messages.starts_with(&prior) {
+            parsed.metadata.file_path = path;
+            return Ok(false);
+        }
     }
-    let keep = source != parsed.metadata.source.as_str() || !parsed.messages.starts_with(&prior);
-    if keep {
-        tracing::warn!(
-            ?id,
-            "keeping imported history because local log differs or is older"
-        );
-    }
-    Ok(keep)
+    tracing::warn!(?id, "keeping imported history because local log differs");
+    Ok(true)
 }
 
 pub(crate) fn import(path: &Path, file: &Path) -> Result<CommandOutput> {
@@ -132,7 +133,19 @@ pub(crate) fn import(path: &Path, file: &Path) -> Result<CommandOutput> {
                 continue;
             }
         }
-        record.metadata.file_path = format!("import:{id}");
+        record.metadata.file_path = match record.parent_session_id {
+            Some(parent) => {
+                ensure!(
+                    !parent.is_empty()
+                        && !parent.contains('/')
+                        && !parent.contains(char::is_control),
+                    "invalid parent ID at line {}",
+                    i + 1
+                );
+                format!("import:/{parent}/subagents/{id}")
+            }
+            None => format!("import:{id}"),
+        };
         let parsed = ParseResult {
             metadata: record.metadata,
             messages: record.messages,

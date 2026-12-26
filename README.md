@@ -61,7 +61,7 @@ By default, search excludes sessions classified as automated and the current ses
 
 Run `recall index` on the source machine, then `recall export > conversations.jsonl` to export indexed local conversations. The file contains plaintext messages and project paths. Transfer it securely and run `recall import conversations.jsonl` on the destination. You can use `recall search` and `recall show` immediately. For semantic search, install the model and run `recall index` to generate embeddings.
 
-For matching IDs, import accepts continuations, skips identical or older histories, and warns on divergent histories while keeping the existing conversation. Imported conversations survive indexing and are excluded from subsequent exports. There is no automatic sync.
+For matching IDs, import accepts continuations, skips identical or older histories, and warns on divergent histories while keeping the existing conversation. Imported conversations survive indexing and are excluded from subsequent exports. This also applies to the entire conversation when you import a continuation of a local session. There is no automatic sync.
 
 ## Search by meaning
 
