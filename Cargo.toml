@@ -2,7 +2,7 @@
 name = "recall"
 version = "0.30.0"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 description = "Full-text search CLI for past Claude Code and Codex sessions"
 license = "MIT"
 repository = "https://github.com/thkt/recall"

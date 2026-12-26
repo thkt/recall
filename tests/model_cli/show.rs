@@ -80,9 +80,9 @@ fn inspect_references() {
     assert_eq!(saved[1], "--chunk");
     c.error(&["show"], 64);
     c.error(&["show", "--verify", "wrong"], 64);
-    let verify = saved.iter().position(|s| *s == "--verify").unwrap();
-    c.error(&saved[..verify], 64);
-    c.error(&["show", "alpha", "--verify", saved[verify + 1]], 64);
+    let (without_verify, verification) = saved.split_once(|s| *s == "--verify").unwrap();
+    c.error(without_verify, 64);
+    c.error(&["show", "alpha", "--verify", verification[0]], 64);
     c.error(&["show", "alpha", "--window", "0"], 64);
     c.pairs("alpha", &[("intro", "start"), lunar, solar]);
     c.run(&["index"]);
@@ -103,9 +103,8 @@ fn inspect_references() {
     let saved = inspect(&hit);
     assert_eq!(c.one(&["\"最終決定\""])["inspect"], hit["inspect"]);
     assert_eq!(texts(&c.run(&saved)), ["solar", answer.as_str()]);
-    let anchor = saved[saved.iter().position(|s| *s == "--chunk").unwrap() + 1]
-        .parse::<i64>()
-        .unwrap();
+    let (_, chunk) = saved.split_once(|s| *s == "--chunk").unwrap();
+    let anchor = chunk[0].parse::<i64>().unwrap();
     let adjust = |delta: i64| {
         c.connect()
             .execute(
