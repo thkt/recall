@@ -31,6 +31,8 @@ recall "authentication"
 
 `recall index` で会話ログから索引を作ります。新しい会話を検索するには、同じコマンドで索引を更新してください。`recall "authentication"` は `recall search "authentication"` の短縮形です。
 
+コマンド名そのものを検索するときは `recall search export` や `recall search import` と入力します。
+
 検索結果は既定で最大 10 件です。`excerpt` を見て、読みたい会話を選びます。
 
 - **該当箇所を読む**には、結果の `inspect` コマンドを引数ごと実行します。該当範囲を特定できない場合は会話全体が開きます。

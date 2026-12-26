@@ -439,3 +439,53 @@ fn export_accepts_a_closed_pipe() {
             .success()
     );
 }
+
+#[test]
+fn transfer_export_requires_an_index() {
+    let cli = Cli::new();
+    for _ in 0..2 {
+        assert!(cli.error(&["export"], 64).contains("recall index"));
+        fs::write(&cli.db, []).unwrap();
+    }
+}
+
+#[test]
+fn transfer_invalid_records_are_data_errors() {
+    let cli = Cli::new();
+    cli.pairs("example", &[("hello", "world")]);
+    cli.run(&["index"]);
+    let valid: Value = serde_json::from_str(&cli.raw(&["export"]).0).unwrap();
+    for invalid in [b"\xff".as_slice(), b"\n"] {
+        fs::write(cli.root.path().join("input"), invalid).unwrap();
+        assert!(cli.error(&["import", "input"], 65).contains("line 1"));
+    }
+    for (key, value) in [
+        ("version", json!(2)),
+        ("session_id", json!("")),
+        ("session_id", json!("bad\nid")),
+        ("parent_session_id", json!("bad/path")),
+    ] {
+        let mut row = valid.clone();
+        row[key] = value;
+        fs::write(cli.root.path().join("input"), format!("{valid}\n{row}")).unwrap();
+        assert!(cli.error(&["import", "input"], 65).contains("line 2"));
+    }
+}
+
+#[test]
+fn transfer_deduplicates_file_paths_and_rejects_source_conflicts() {
+    let a = Cli::new();
+    let b = Cli::new();
+    a.pairs("example", &[("hello", "world")]);
+    a.run(&["index"]);
+    let mut row: Value = serde_json::from_str(&a.raw(&["export"]).0).unwrap();
+    row["scanned_files"] = json!(["x.rs", "y.rs", "x.rs"]);
+    let path = b.root.path().join("input");
+    fs::write(&path, row.to_string()).unwrap();
+    assert_eq!(b.run(&["import", "input"])["imported"], 1);
+    assert_eq!(b.one(&["hello", "--file", "x.rs"])["session_id"], "example");
+    row["source"] = json!("codex");
+    fs::write(path, row.to_string()).unwrap();
+    assert_eq!(b.run(&["import", "input"])["conflicts"], 1);
+    assert_eq!(b.one(&["hello"])["source"], "claude");
+}

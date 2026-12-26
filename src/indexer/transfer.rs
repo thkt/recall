@@ -10,6 +10,7 @@ use serde_json::json;
 use super::{ReuseStats, store_session};
 use crate::commands::{ReadIndex, open_or_create_db};
 use crate::envelope::CommandOutput;
+use crate::error::RecallError;
 use crate::parser::parent_session_id;
 use crate::parser::{Message, ParseResult, Role, SessionData, SessionOrigin, Source};
 
@@ -39,13 +40,12 @@ fn messages(conn: &Connection, id: &str) -> Result<Vec<Message>> {
 }
 
 pub(crate) fn export(path: &Path) -> Result<CommandOutput> {
+    let missing = || RecallError::Usage("Database not found. Run `recall index` first.".to_owned());
+    ensure!(path.try_exists()?, missing());
     let index = ReadIndex::open(path)?;
-    ensure!(
-        !index.is_never_indexed()?,
-        "run recall index before exporting"
-    );
+    ensure!(!index.is_never_indexed()?, missing());
     if let Some(note) = index.stale_note {
-        anyhow::bail!("{note}");
+        return Err(RecallError::TempFailure(note).into());
     }
     let conn = index.conn;
     let mut stmt = conn.prepare("SELECT session_id,source,project,slug,timestamp,session_type,file_path FROM sessions WHERE file_path NOT GLOB 'import:*' ORDER BY session_id")?;
@@ -107,15 +107,27 @@ pub(crate) fn import(path: &Path, file: &Path) -> Result<CommandOutput> {
     let mut conn = open_or_create_db(path)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (mut imported, mut skipped, mut conflicts) = (0_u64, 0_u64, 0_u64);
-    for (i, line) in input.lines().enumerate() {
-        let mut record: Record = serde_json::from_str(&line?)
-            .with_context(|| format!("invalid archive line {}", i + 1))?;
+    for (i, line) in input.split(b'\n').enumerate() {
+        let invalid =
+            || RecallError::DataError(format!("invalid archive record at line {}", i + 1));
+        let mut record: Record = serde_json::from_slice(&line?).map_err(|_| invalid())?;
         let id = &record.metadata.session_id;
         ensure!(
             record.version == 1 && !id.is_empty() && !id.contains(char::is_control),
-            "unsupported archive or invalid ID at line {}",
-            i + 1
+            invalid()
         );
+        record.metadata.file_path = match record.parent_session_id {
+            Some(parent) => {
+                ensure!(
+                    !parent.is_empty()
+                        && !parent.contains('/')
+                        && !parent.contains(char::is_control),
+                    invalid()
+                );
+                format!("import:/{parent}/subagents/{id}")
+            }
+            None => format!("import:{id}"),
+        };
         let existing: Option<String> = tx
             .prepare_cached("SELECT source FROM sessions WHERE session_id=?")?
             .query_row([id], |r| r.get(0))
@@ -133,19 +145,8 @@ pub(crate) fn import(path: &Path, file: &Path) -> Result<CommandOutput> {
                 continue;
             }
         }
-        record.metadata.file_path = match record.parent_session_id {
-            Some(parent) => {
-                ensure!(
-                    !parent.is_empty()
-                        && !parent.contains('/')
-                        && !parent.contains(char::is_control),
-                    "invalid parent ID at line {}",
-                    i + 1
-                );
-                format!("import:/{parent}/subagents/{id}")
-            }
-            None => format!("import:{id}"),
-        };
+        record.scanned_files.sort_unstable();
+        record.scanned_files.dedup();
         let parsed = ParseResult {
             metadata: record.metadata,
             messages: record.messages,

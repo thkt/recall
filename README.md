@@ -31,6 +31,8 @@ recall "authentication"
 
 Run `recall index` to build the index from your logs. Run it again to pick up new conversations. `recall "authentication"` is shorthand for `recall search "authentication"`.
 
+To search for the command names themselves, use `recall search export` or `recall search import`.
+
 Search returns up to 10 sessions by default. Use the `excerpt` to choose what to read.
 
 - **For the matching exchange**, run the result’s `inspect` command with all its arguments. It opens the full session if the range is unknown.
