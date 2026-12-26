@@ -14,7 +14,7 @@ use crate::date;
 
 macro_rules! stored_enum {
     ($(#[$attr:meta])* $name:ident { $($variant:ident => $label:literal),+ $(,)? }) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
         $(#[$attr])*
         pub enum $name { $(#[serde(rename = $label)] $variant),+ }
 
@@ -42,11 +42,11 @@ impl fmt::Display for Source {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct SessionData {
     pub session_id: String,
-    #[serde(skip_serializing)]
+    #[serde(skip)]
     pub file_path: String,
     pub project: String,
     pub slug: String,
@@ -54,6 +54,7 @@ pub struct SessionData {
     pub timestamp: Option<i64>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct Message {
     pub role: Role,
     pub text: String,
@@ -61,7 +62,7 @@ pub struct Message {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SessionOrigin {
-    automation_observed: bool,
+    pub(crate) automation_observed: bool,
     pub identity_conflict: bool,
     pub has_records: bool,
 }

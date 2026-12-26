@@ -314,3 +314,72 @@ fn public_model_cli_contract() {
     assert_eq!(run(&["index"])["embedded"], 1);
     assert_eq!(c.run(&["status"])["embedded"], 3);
 }
+
+#[test]
+fn transfer_across_independent_indexes() {
+    let a = Cli::new();
+    let b = Cli::new();
+    let import = || b.run(&["import", "archive"]);
+    let archive = b.root.path().join("archive");
+    let export = || {
+        a.run(&["index"]);
+        let data = a.raw(&["export"]).0;
+        fs::write(&archive, &data).unwrap();
+        data
+    };
+    let first = ("where", "orionnebula");
+    a.pairs("remote", &[first]);
+    let old = export();
+    assert_eq!(import()["imported"], 1);
+    assert_eq!(import()["skipped"], 1);
+    assert_eq!(b.one(&["orionnebula"])["session_id"], "remote");
+    a.pairs("remote", &[first, ("next", "saturnrings")]);
+    export();
+    assert_eq!(import()["imported"], 1);
+    fs::write(&archive, old).unwrap();
+    assert_eq!(import()["skipped"], 1);
+    a.pairs("remote", &[("different", "history")]);
+    export();
+    assert_eq!(import()["conflicts"], 1);
+    b.pairs("local", &[("local", "answer")]);
+    b.run(&["index"]);
+    assert_eq!(
+        texts(&b.run(&["show", "remote"])),
+        ["where", "orionnebula", "next", "saturnrings"]
+    );
+    let local = b.raw(&["export"]).0;
+    assert_eq!(
+        serde_json::from_str::<Value>(&local).unwrap()["session_id"],
+        "local"
+    );
+}
+
+#[test]
+fn transfer_rolls_back_malformed_input_and_protects_imports_from_local_conflicts() {
+    let a = Cli::new();
+    let b = Cli::new();
+    a.pairs("shared", &[("remote", "kept")]);
+    a.run(&["index"]);
+    let data = a.raw(&["export"]).0;
+    let archive = b.root.path().join("archive");
+    b.pairs("other", &[("local", "intact")]);
+    b.run(&["index"]);
+    fs::write(&archive, format!("{data}{{")).unwrap();
+    assert!(
+        !b.command(&["import", "archive"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(b.search(&["remote"]).is_empty());
+    fs::write(&archive, data).unwrap();
+    assert_eq!(b.run(&["import", "archive"])["imported"], 1);
+    b.pairs("shared", &[("remote", "kept")]);
+    b.run(&["index"]);
+    assert!(!b.raw(&["export"]).0.contains("shared"));
+    b.pairs("shared", &[("local", "fork")]);
+    assert_eq!(b.run(&["index"])["preserved_embedded"], 0);
+    assert_eq!(texts(&b.run(&["show", "shared"])), ["remote", "kept"]);
+    assert_eq!(texts(&b.run(&["show", "other"])), ["local", "intact"]);
+}

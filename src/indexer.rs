@@ -4,6 +4,7 @@ mod chunks;
 mod diagnostics;
 mod read_ahead;
 mod scan;
+pub(crate) mod transfer;
 
 #[cfg(test)]
 pub(crate) use chunks::index_chunks;
@@ -240,8 +241,20 @@ fn upsert_session(
     {
         SessionChange::RemoveOwnedBy(fpath_str).prepare(ctx.tx, &entry.session_id)?;
     }
+    store_session(ctx.tx, stamp, parsed, reuse, stats)
+}
+
+fn store_session(
+    tx: &Transaction,
+    stamp: Option<FileStamp>,
+    parsed: ParseResult,
+    reuse: bool,
+    stats: &mut ReuseStats,
+) -> Result<()> {
+    let meta = &parsed.metadata;
+    let session_id = &meta.session_id;
     let mut retained = SessionChange::Replace(reuse.then_some(&parsed.messages))
-        .prepare(ctx.tx, session_id)?
+        .prepare(tx, session_id)?
         .into_iter();
 
     let session_type = session_label(is_automated(
@@ -254,9 +267,8 @@ fn upsert_session(
         parsed.origin.automated(),
     ));
 
-    let mut msg_stmt = ctx
-        .tx
-        .prepare_cached("INSERT INTO messages (session_id, role, text) VALUES (?1, ?2, ?3)")?;
+    let mut msg_stmt =
+        tx.prepare_cached("INSERT INTO messages (session_id, role, text) VALUES (?1, ?2, ?3)")?;
     let mut messages = Vec::with_capacity(if reuse { parsed.messages.len() } else { 0 });
     let mut rowids: Option<(i64, i64)> = None;
     for msg in parsed.messages {
@@ -264,7 +276,7 @@ fn upsert_session(
             id
         } else {
             msg_stmt.execute(rusqlite::params![session_id, msg.role.as_str(), msg.text])?;
-            ctx.tx.last_insert_rowid()
+            tx.last_insert_rowid()
         };
         rowids = Some(rowids.map_or((rowid, rowid), |(lo, hi)| (lo.min(rowid), hi.max(rowid))));
         if reuse {
@@ -272,31 +284,30 @@ fn upsert_session(
         }
     }
     let (lo, hi) = rowids.unwrap_or(EMPTY_MESSAGE_RANGE);
-    ctx.tx
-        .prepare_cached(
-            "INSERT OR REPLACE INTO sessions (
+    tx.prepare_cached(
+        "INSERT OR REPLACE INTO sessions (
                 session_id, source, file_path, project, slug, timestamp, mtime, session_type,
                 file_size, chunks_indexed, message_rowid_lo, message_rowid_hi
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-        )?
-        .execute(rusqlite::params![
-            session_id,
-            meta.source.as_str(),
-            meta.file_path,
-            meta.project,
-            meta.slug,
-            meta.timestamp,
-            stamp.and_then(FileStamp::mtime_secs),
-            session_type,
-            stamp.and_then(|s| i64::try_from(s.size).ok()),
-            chunk_state::PARSED_WITH_CHUNKS_PENDING,
-            lo,
-            hi,
-        ])?;
+    )?
+    .execute(rusqlite::params![
+        session_id,
+        meta.source.as_str(),
+        meta.file_path,
+        meta.project,
+        meta.slug,
+        meta.timestamp,
+        stamp.and_then(FileStamp::mtime_secs),
+        session_type,
+        stamp.and_then(|s| i64::try_from(s.size).ok()),
+        chunk_state::PARSED_WITH_CHUNKS_PENDING,
+        lo,
+        hi,
+    ])?;
     if reuse {
-        reconcile_chunks(ctx.tx, session_id, &messages, meta.timestamp, stats)?;
+        reconcile_chunks(tx, session_id, &messages, meta.timestamp, stats)?;
     }
-    insert_session_files(ctx.tx, session_id, &parsed.scanned_files)
+    insert_session_files(tx, session_id, &parsed.scanned_files)
 }
 
 enum LogRead {
@@ -387,6 +398,9 @@ fn index_log(
         parsed.metadata.session_id.clone_from(&entry.session_id);
     }
 
+    if transfer::protect_import(ctx.tx, &parsed)? {
+        return Ok(IndexOutcome::Unchanged);
+    }
     if ctx.preserves(&parsed.metadata.session_id)? {
         return Ok(IndexOutcome::Preserved(parsed.metadata.session_id));
     }
@@ -591,7 +605,7 @@ fn load_existing_sessions(conn: &Connection) -> Result<HashMap<String, SessionEn
         conn,
         "SELECT s.file_path, s.session_id, s.source, s.mtime, s.file_size, s.chunks_indexed,
                 d.read_error IS 1
-         FROM sessions s LEFT JOIN parse_diagnostics d ON d.file_path = s.file_path",
+         FROM sessions s LEFT JOIN parse_diagnostics d ON d.file_path = s.file_path WHERE s.file_path NOT GLOB 'import:*'",
         [],
         |row| {
             let source: String = row.get(2)?;

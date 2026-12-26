@@ -138,7 +138,7 @@ fn read_classify_rows(conn: &Connection, all: bool, dry_run: bool) -> Result<Vec
         "WITH first_turn AS (SELECT session_id, text, MIN(rowid) FROM messages WHERE role = 'user' GROUP BY session_id) \
          SELECT s.session_id, s.source, s.file_path, s.session_type, m.text \
          FROM sessions s LEFT JOIN first_turn m ON m.session_id = s.session_id \
-         WHERE ?1 OR s.session_type IS NULL ORDER BY s.session_id",
+         WHERE (?1 OR s.session_type IS NULL) AND s.file_path NOT GLOB 'import:*' ORDER BY s.session_id",
     ).map_err(|error| {
         if dry_run {
             anyhow::Error::from(RecallError::DataError(format!(
