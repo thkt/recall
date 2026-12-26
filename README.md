@@ -31,6 +31,8 @@ recall "authentication"
 
 Run `recall index` to build the index from your logs. Run it again to pick up new conversations. `recall "authentication"` is shorthand for `recall search "authentication"`.
 
+To search for the command names themselves, use `recall search export` or `recall search import`.
+
 Search returns up to 10 sessions by default. Use the `excerpt` to choose what to read.
 
 - **For the matching exchange**, run the result’s `inspect` command with all its arguments. It opens the full session if the range is unknown.
@@ -56,6 +58,12 @@ Keep the inner double quotes for literal phrases. Phrases and uppercase `AND`, `
 - `--partial` takes effect when no message matches every term after filtering. It accepts 3–16 distinct terms, at least two of them three or more characters long. Phrases, Boolean operators, and `--question` disable `--partial`. Semantic search still uses the original query.
 
 By default, search excludes sessions classified as automated and the current session identified by `CLAUDE_CODE_SESSION_ID`. Use `--include-automated` and `--include-current` respectively to include them. See `recall search --help` for more filters.
+
+## Search conversations from another machine
+
+Run `recall index` on the source machine, then `recall export > conversations.jsonl` to export indexed local conversations. The file contains plaintext messages and project paths. Transfer it securely and run `recall import conversations.jsonl` on the destination. You can use `recall search` and `recall show` immediately. For semantic search, install the model and run `recall index` to generate embeddings.
+
+For matching IDs, import accepts continuations, skips identical or older histories, and warns on divergent histories while keeping the existing conversation. Imported conversations survive indexing and are excluded from subsequent exports. This also applies to the entire conversation when you import a continuation of a local session. There is no automatic sync.
 
 ## Search by meaning
 

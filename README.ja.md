@@ -31,6 +31,8 @@ recall "authentication"
 
 `recall index` で会話ログから索引を作ります。新しい会話を検索するには、同じコマンドで索引を更新してください。`recall "authentication"` は `recall search "authentication"` の短縮形です。
 
+コマンド名そのものを検索するときは `recall search export` や `recall search import` と入力します。
+
 検索結果は既定で最大 10 件です。`excerpt` を見て、読みたい会話を選びます。
 
 - **該当箇所を読む**には、結果の `inspect` コマンドを引数ごと実行します。該当範囲を特定できない場合は会話全体が開きます。
@@ -56,6 +58,12 @@ recall "authentication"
 - `--partial` は絞り込み後に全語を含むメッセージがないときに働きます。異なる 3〜16 語のうち 2 語以上が 3 文字以上の場合に使えます。フレーズ、論理演算子、`--question` を使うと `--partial` は効きません。意味検索には元のクエリを使います。
 
 既定では自動生成と分類された会話と、`CLAUDE_CODE_SESSION_ID` が示す実行中の会話を除きます。含めるにはそれぞれ `--include-automated`、`--include-current` を指定します。ほかの条件は `recall search --help` で確認できます。
+
+## 別の端末の会話を検索する
+
+元の端末で `recall index` を実行し、`recall export > conversations.jsonl` で索引にあるローカルの会話を書き出します。ファイルには会話本文やプロジェクトのパスが平文で含まれます。信頼できる方法で転送し、受け取った端末で `recall import conversations.jsonl` を実行します。すぐに `recall search` と `recall show` が使えます。意味検索用の埋め込みはモデルを用意して `recall index` で作成します。
+
+同じ ID の会話は、続きがあれば更新し、同一または古い履歴ならスキップします。履歴が分岐していれば警告して既存の会話を残します。取り込んだ会話は索引の更新後も残り、再度の書き出しには含めません。ローカルで始めた会話に別の端末から続きを取り込んだ場合も、会話全体が書き出しの対象外になります。自動同期は行いません。
 
 ## 意味で探す
 

@@ -314,3 +314,178 @@ fn public_model_cli_contract() {
     assert_eq!(run(&["index"])["embedded"], 1);
     assert_eq!(c.run(&["status"])["embedded"], 3);
 }
+
+#[test]
+fn transfer_across_independent_indexes() {
+    let a = Cli::new();
+    let b = Cli::new();
+    let import = || b.run(&["import", "archive"]);
+    let archive = b.root.path().join("archive");
+    let export = || {
+        a.run(&["index"]);
+        let data = a.raw(&["export"]).0;
+        fs::write(&archive, &data).unwrap();
+        data
+    };
+    let first = ("where", "orionnebula");
+    a.pairs("remote", &[first]);
+    let old = export();
+    assert_eq!(import()["imported"], 1);
+    assert_eq!(import()["skipped"], 1);
+    assert_eq!(b.one(&["orionnebula"])["session_id"], "remote");
+    a.pairs("remote", &[first, ("next", "saturnrings")]);
+    export();
+    assert_eq!(import()["imported"], 1);
+    fs::write(&archive, old).unwrap();
+    assert_eq!(import()["skipped"], 1);
+    a.pairs("remote", &[("different", "history")]);
+    export();
+    assert_eq!(import()["conflicts"], 1);
+    b.pairs("local", &[("local", "answer")]);
+    b.run(&["index"]);
+    assert_eq!(
+        texts(&b.run(&["show", "remote"])),
+        ["where", "orionnebula", "next", "saturnrings"]
+    );
+    let local = b.raw(&["export"]).0;
+    assert_eq!(
+        serde_json::from_str::<Value>(&local).unwrap()["session_id"],
+        "local"
+    );
+}
+
+#[test]
+fn transfer_rolls_back_malformed_input_and_protects_imports_from_local_conflicts() {
+    let a = Cli::new();
+    let b = Cli::new();
+    a.pairs("shared", &[("remote", "kept")]);
+    a.run(&["index"]);
+    let data = a.raw(&["export"]).0;
+    let archive = b.root.path().join("archive");
+    b.pairs("other", &[("local", "intact")]);
+    b.run(&["index"]);
+    fs::write(&archive, format!("{data}{{")).unwrap();
+    assert!(
+        !b.command(&["import", "archive"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(b.search(&["remote"]).is_empty());
+    fs::write(&archive, data).unwrap();
+    assert_eq!(b.run(&["import", "archive"])["imported"], 1);
+    b.pairs("shared", &[("remote", "kept")]);
+    b.run(&["index"]);
+    assert!(!b.raw(&["export"]).0.contains("shared"));
+    b.pairs("shared", &[("local", "fork")]);
+    assert_eq!(b.run(&["index"])["preserved_embedded"], 0);
+    assert_eq!(texts(&b.run(&["show", "shared"])), ["remote", "kept"]);
+    assert_eq!(texts(&b.run(&["show", "other"])), ["local", "intact"]);
+}
+
+#[test]
+fn transfer_keeps_local_continuations_when_the_log_disappears_or_forks() {
+    let a = Cli::new();
+    let b = Cli::new();
+    let first = ("question", "original");
+    a.pairs("shared", &[first]);
+    a.run(&["index"]);
+    fs::write(b.root.path().join("archive"), a.raw(&["export"]).0).unwrap();
+    b.run(&["import", "archive"]);
+    b.pairs("shared", &[first, ("next", "continued")]);
+    b.run(&["index"]);
+    let expected = ["question", "original", "next", "continued"];
+    assert_eq!(texts(&b.run(&["show", "shared"])), expected);
+    fs::remove_file(b.log("shared")).unwrap();
+    b.run(&["index"]);
+    assert_eq!(texts(&b.run(&["show", "shared"])), expected);
+    b.pairs("shared", &[("fork", "different")]);
+    b.run(&["index"]);
+    assert_eq!(texts(&b.run(&["show", "shared"])), expected);
+    assert_eq!(b.raw(&["export"]).0, "");
+}
+
+#[test]
+fn transfer_retains_subagent_parent() {
+    let a = Cli::new();
+    let b = Cli::new();
+    let parent = "11111111-1111-4111-8111-111111111111";
+    let dir = a.claude.join(parent).join("subagents");
+    fs::create_dir_all(&dir).unwrap();
+    let question = json!({"type":"user","sessionId":parent,"agentId":"example","isSidechain":true,"message":{"content":"nebulaexample"}});
+    fs::write(dir.join("agent-example.jsonl"), format!("{question}\n")).unwrap();
+    a.run(&["index"]);
+    let query = ["nebulaexample", "--include-automated"];
+    assert_eq!(a.one(&query)["parent_session_id"], parent);
+    fs::write(b.root.path().join("archive"), a.raw(&["export"]).0).unwrap();
+    b.run(&["import", "archive"]);
+    assert_eq!(b.one(&query)["parent_session_id"], parent);
+}
+
+#[test]
+fn export_accepts_a_closed_pipe() {
+    use std::io::pipe;
+    let a = Cli::new();
+    a.pairs("small", &[("question", "answer")]);
+    a.run(&["index"]);
+    let (reader, writer) = pipe().unwrap();
+    drop(reader);
+    assert!(
+        a.command(&["export"])
+            .stdout(writer)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn transfer_export_requires_an_index() {
+    let cli = Cli::new();
+    for _ in 0..2 {
+        assert!(cli.error(&["export"], 64).contains("recall index"));
+        fs::write(&cli.db, []).unwrap();
+    }
+}
+
+#[test]
+fn transfer_invalid_records_are_data_errors() {
+    let cli = Cli::new();
+    cli.pairs("example", &[("hello", "world")]);
+    cli.run(&["index"]);
+    let valid: Value = serde_json::from_str(&cli.raw(&["export"]).0).unwrap();
+    for invalid in [b"\xff".as_slice(), b"\n"] {
+        fs::write(cli.root.path().join("input"), invalid).unwrap();
+        assert!(cli.error(&["import", "input"], 65).contains("line 1"));
+    }
+    for (key, value) in [
+        ("version", json!(2)),
+        ("session_id", json!("")),
+        ("session_id", json!("bad\nid")),
+        ("parent_session_id", json!("bad/path")),
+    ] {
+        let mut row = valid.clone();
+        row[key] = value;
+        fs::write(cli.root.path().join("input"), format!("{valid}\n{row}")).unwrap();
+        assert!(cli.error(&["import", "input"], 65).contains("line 2"));
+    }
+}
+
+#[test]
+fn transfer_deduplicates_file_paths_and_rejects_source_conflicts() {
+    let a = Cli::new();
+    let b = Cli::new();
+    a.pairs("example", &[("hello", "world")]);
+    a.run(&["index"]);
+    let mut row: Value = serde_json::from_str(&a.raw(&["export"]).0).unwrap();
+    row["scanned_files"] = json!(["x.rs", "y.rs", "x.rs"]);
+    let path = b.root.path().join("input");
+    fs::write(&path, row.to_string()).unwrap();
+    assert_eq!(b.run(&["import", "input"])["imported"], 1);
+    assert_eq!(b.one(&["hello", "--file", "x.rs"])["session_id"], "example");
+    row["source"] = json!("codex");
+    fs::write(path, row.to_string()).unwrap();
+    assert_eq!(b.run(&["import", "input"])["conflicts"], 1);
+    assert_eq!(b.one(&["hello"])["source"], "claude");
+}

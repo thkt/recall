@@ -9,6 +9,7 @@ use crate::commands::{ReadIndex, identity_mismatch_note, resolve_db_path};
 use crate::envelope::CommandOutput;
 use crate::error::{RecallError, collect_warnings};
 use crate::model::{self, EmbedderLoad};
+use crate::parser::parent_session_id;
 use crate::{ansi, db, search};
 
 #[derive(Debug, Parser)]
@@ -157,10 +158,7 @@ fn render_results(results: Vec<search::SearchResult>) -> serde_json::Value {
             row.as_object_mut().unwrap().remove("slug");
         }
         let file_path = ansi::strip_control_chars(&s.file_path);
-        if let Some((prefix, _)) = file_path.split_once("/subagents/")
-            && let Some(parent) = prefix.rsplit('/').next()
-            && !parent.is_empty()
-        {
+        if let Some(parent) = parent_session_id(&file_path) {
             row["parent_session_id"] = parent.into();
         }
         row["inspect"] = inspect_hint(&session_id, r.turn.as_ref()).into();

@@ -98,6 +98,10 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    #[command(about = "Write local indexed conversations as JSONL")]
+    Export,
+    #[command(about = "Import conversations from a recall JSONL export")]
+    Import { file: PathBuf },
     /// Parse, chunk, and embed new session logs (incremental).
     Index(IndexArgs),
     /// Re-parse and re-embed every present session; a missing or unreadable
@@ -208,6 +212,8 @@ fn run(cli: Cli) -> Result<CommandOutput> {
 fn dispatch(cli: Cli, host: &ModelHost<'_>) -> Result<CommandOutput> {
     let db_path = || commands::resolve_db_path(&cli.db_path);
     match cli.command {
+        Some(Command::Export) => indexer::transfer::export(&db_path()?),
+        Some(Command::Import { file }) => indexer::transfer::import(&db_path()?, &file),
         Some(Command::Index(_) | Command::Rebuild(_)) => {
             let force = matches!(cli.command, Some(Command::Rebuild(_)));
             let observer =
@@ -258,7 +264,19 @@ fn main() -> ExitCode {
         Err(code) => return code,
     };
     let format = cli.format(io::stdout().is_terminal());
-    output::finish(run(cli), format)
+    let export = matches!(cli.command, Some(Command::Export));
+    match run(cli) {
+        Ok(_) if export => ExitCode::SUCCESS,
+        Err(err)
+            if export
+                && err
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) =>
+        {
+            ExitCode::SUCCESS
+        }
+        result => output::finish(result, format),
+    }
 }
 
 #[cfg(test)]
