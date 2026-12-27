@@ -7,7 +7,7 @@ use std::path::Path;
 use std::{fmt, mem};
 
 use anyhow::{Context, Result};
-use itertools::{Either, Itertools as _};
+use itertools::Either;
 use serde_json::Value;
 
 use crate::date;
@@ -232,6 +232,9 @@ fn strip_noise_tags(mut result: String) -> String {
         ("<system-reminder>", "</system-reminder>"),
     ];
 
+    if !result.contains('<') {
+        return result;
+    }
     for (open, close) in NOISE_TAGS {
         while let Some(start) = result.find(open) {
             let Some(end_offset) = result[start..].find(close) else {
@@ -255,9 +258,12 @@ impl ParseResult {
         let raw = match entry.get_mut(key).and_then(|m| m.get_mut("content")) {
             Some(Value::String(s)) => mem::take(s),
             Some(Value::Array(blocks)) => blocks
-                .iter()
+                .iter_mut()
                 .filter_map(|block| match block["type"].as_str() {
-                    Some("text" | "input_text" | "output_text") => block["text"].as_str(),
+                    Some("text" | "input_text" | "output_text") => match block.get_mut("text") {
+                        Some(Value::String(text)) => Some(mem::take(text)),
+                        _ => None,
+                    },
                     Some("tool_use") if !codex => {
                         if let Some(path) = tool_path(block)
                             && !self.scanned_files.iter().any(|p| p == path)
@@ -268,8 +274,13 @@ impl ParseResult {
                     }
                     _ => None,
                 })
-                .skip_while(|part| part.is_empty())
-                .join("\n"),
+                .skip_while(String::is_empty)
+                .reduce(|mut text, part| {
+                    text.push('\n');
+                    text.push_str(&part);
+                    text
+                })
+                .unwrap_or_default(),
             _ => return,
         };
         let text = strip_noise_tags(raw);

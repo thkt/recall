@@ -176,3 +176,25 @@ fn whitespace_only_chunks_are_never_created() {
     assert_chunks(&[(1, User, text.as_str())], [("a".repeat(4096), 1, 1)]);
     assert_chunks(&[(1, User, " \u{200d} ")], [(" \u{200d} ", 1, 1)]);
 }
+
+#[test]
+fn shorter_turns_after_multiple_answers_keep_only_their_own_text_and_rows() {
+    assert_chunks(
+        &[
+            (1, User, "long question"),
+            (2, Assistant, "first"),
+            (3, Assistant, "second"),
+            (4, User, "次"),
+            (5, Assistant, "x"),
+            (6, User, "q"),
+            (7, Assistant, "a"),
+            (8, Assistant, ""),
+            (9, Assistant, "b"),
+        ],
+        [
+            ("long question\nfirst\nsecond", 1, 3),
+            ("次\nx", 4, 5),
+            ("q\na\nb", 6, 9),
+        ],
+    );
+}
