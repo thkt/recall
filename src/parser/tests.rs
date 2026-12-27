@@ -257,3 +257,19 @@ fn a_bad_line_counts_once_and_leaves_prior_evidence_intact_for_both_readers() {
         assert!(parse_log(&path, source, None).is_err());
     }
 }
+
+#[test]
+fn empty_blocks_preserve_newlines_only_after_the_first_text() {
+    let blocks = json!([
+        {"type":"text","text":""},
+        {"type":"text","text":42},
+        {"type":"input_text","text":"最初"},
+        {"type":"text","text":""},
+        {"type":"output_text","text":"last"},
+        {"type":"text","text":""}
+    ]);
+    for source in [Source::Claude, Source::Codex] {
+        let parsed = parse_lines(source, &[turn(source, "user", &blocks).to_string()]);
+        assert_eq!(turns(&parsed), [(Role::User, "最初\n\nlast\n")]);
+    }
+}

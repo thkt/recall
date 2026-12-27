@@ -1,5 +1,5 @@
 use itertools::Itertools;
-use std::{borrow::Cow, iter, mem};
+use std::{iter, mem};
 
 use crate::parser::{Message, Role};
 
@@ -62,6 +62,8 @@ fn visit_qa_bodies(
     messages: &[(i64, Message)],
     mut emit: impl FnMut(&str, i64, i64) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    let mut joined = String::new();
+    let mut body = String::new();
     for turn in messages.chunk_by(|_, next| next.1.role == Role::Assistant) {
         let (lo, question) = &turn[0];
         if question.role != Role::User || question.text.is_empty() {
@@ -72,18 +74,32 @@ fn visit_qa_bodies(
             .map(|(_, m)| m.text.as_str())
             .filter(|s| !s.is_empty());
         let answer = match answers.at_most_one() {
-            Ok(single) => Cow::Borrowed(single.unwrap_or_default()),
-            Err(mut multiple) => Cow::Owned(multiple.join("\n")),
+            Ok(single) => single.unwrap_or_default(),
+            Err(multiple) => {
+                joined.clear();
+                for part in multiple {
+                    if !joined.is_empty() {
+                        joined.push('\n');
+                    }
+                    joined.push_str(part);
+                }
+                joined.as_str()
+            }
         };
         let question = question.text.as_str();
         let available = MAX_QA_BYTES.saturating_sub(question.len() + 1);
         let hi = turn[turn.len() - 1].0;
         if !answer.is_empty() && available >= answer.len().min(4) {
-            for part in ChunkFormat::Original.pieces(&answer, available) {
-                emit(&format!("{question}\n{part}"), *lo, hi)?;
+            body.clear();
+            body.push_str(question);
+            body.push('\n');
+            for part in ChunkFormat::Original.pieces(answer, available) {
+                body.truncate(question.len() + 1);
+                body.push_str(part);
+                emit(&body, *lo, hi)?;
             }
         } else {
-            for text in [question, answer.as_ref()] {
+            for text in [question, answer] {
                 for part in ChunkFormat::Original.pieces(text, MAX_QA_BYTES) {
                     emit(part, *lo, hi)?;
                 }
