@@ -210,17 +210,31 @@ fn benchmark(mut args: Args) -> Result<()> {
         );
         results.push(mtime);
     }
+    let first_session_chunks = || -> Result<i64> {
+        let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(conn.query_row(
+            "SELECT count(*) FROM qa_chunks WHERE session_id = 'session-000000'",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    let prefix = args.verify_reuse.then(first_session_chunks).transpose()?;
     turn(
         &mut OpenOptions::new().append(true).open(first)?,
         u64::from(args.sessions) + u64::from(args.long_session_turns) - 1,
         args.body_profile,
     )?;
     let appended = args.run("append-one", &db)?;
-    if args.verify_reuse {
+    if let Some(prefix) = prefix {
+        let total = first_session_chunks()?;
+        ensure!(
+            prefix >= i64::from(args.long_session_turns) && total > prefix,
+            "expected existing and appended chunks in the first session"
+        );
         let counts = &appended["data"]["observations"]["counts"];
         ensure!(
-            counts["inference_chunks"] == 1
-                && counts["embeddings_reused_committed"] == args.long_session_turns,
+            counts["inference_chunks"] == total - prefix
+                && counts["embeddings_reused_committed"] == prefix,
             "append inference or prefix reuse count mismatch"
         );
         for result in &results[1..] {
