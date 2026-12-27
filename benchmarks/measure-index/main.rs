@@ -33,21 +33,16 @@ struct Args {
     long_session_turns: u32,
     #[arg(long, default_value = "short", value_enum)]
     body_profile: Profile,
-    #[arg(long, conflicts_with = "baseline")]
+    #[arg(long)]
     verify_reuse: bool,
-    #[arg(long,conflicts_with_all=["baseline","all_body_baseline"])]
+    #[arg(long)]
     verify_bounded_pending: bool,
-    #[arg(long, conflicts_with = "baseline")]
-    all_body_baseline: bool,
     /// Model ID, revision and artifact identity.
     #[arg(long)]
     model: String,
     /// Hardware, OS, toolchain, cache state, settings and commit.
     #[arg(long)]
     conditions: String,
-    /// Skip interruption/resume for binaries without commit notifications.
-    #[arg(long)]
-    baseline: bool,
 }
 
 fn turn(out: &mut File, number: u64, profile: Profile) -> Result<()> {
@@ -80,19 +75,11 @@ impl Args {
         } else {
             "index"
         };
-        let diagnostics = if self.baseline || self.all_body_baseline {
-            "--json"
-        } else {
-            "--verbose"
-        };
-        cmd.args([action, diagnostics])
+        cmd.args([action, "--verbose"])
             .env("RECALL_DB", db)
             .env("RECALL_CLAUDE_DIR", self.output.join("synthetic-claude"))
             .env("RECALL_CODEX_DIR", self.output.join("absent-codex"))
-            .env("RECALL_CODEX_ARCHIVED_DIR", "")
-            .env_remove("RECALL_TOKEN_BUDGET")
-            .env_remove("RECALL_FORWARD_PAUSE_MS")
-            .env_remove("CLAUDE_CODE_SESSION_ID");
+            .env("RECALL_CODEX_ARCHIVED_DIR", "");
         let mut report = process::observe(&mut cmd, &self.output, name, interrupt)?;
         if report["exit_code"] == 0 {
             let mut envelope: Value =
@@ -107,8 +94,7 @@ impl Args {
                 .into();
             let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             report["stored"] = stored::snapshot(&conn)?;
-            if matches!(name, "initial" | "rebuild-final" | "resume")
-                && (self.verify_bounded_pending || self.all_body_baseline)
+            if matches!(name, "initial" | "rebuild-final" | "resume") && self.verify_bounded_pending
             {
                 let counts = &data["observations"]["counts"];
                 let count = |key: &str| {
@@ -123,38 +109,24 @@ impl Args {
                         && count("chunks_saved")? == pending,
                     "measurement requires a nonempty, completely embedded snapshot"
                 );
-                let mut stmt = conn.prepare(
-                    "SELECT length(CAST(content AS BLOB)) FROM qa_chunks ORDER BY 1 DESC",
-                )?;
-                let lengths = stmt
-                    .query_map([], |r| r.get::<_, i64>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                let largest = *lengths.first().context("empty corpus")?;
-                report["corpus_body_bytes"] = json!(lengths.iter().sum::<i64>());
+                let (total, largest): (i64, i64) = conn.query_row(
+                    "SELECT sum(bytes), max(bytes) FROM (SELECT length(CAST(content AS BLOB)) AS bytes FROM qa_chunks) HAVING count(*) > 0",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                ).context("empty corpus or unreadable chunk lengths")?;
+                report["corpus_body_bytes"] = json!(total);
                 report["largest_chunk_bytes"] = json!(largest);
-                if self.verify_bounded_pending {
-                    let peak = count("pending_body_bytes_peak")?;
-                    ensure!(
-                        (1..=u64::try_from(largest)?.max(8 * 1024 * 1024)).contains(&peak)
-                            && (1..=1024).contains(&count("pending_page_chunks_peak")?),
-                        "pending body/page bounds violated"
-                    );
-                    ensure!(
-                        pending <= 1024 || count("pending_pages")? >= 2,
-                        "multiple pages were not exercised"
-                    );
-                    report["pending_body_bytes_peak"] = json!(peak);
-                } else {
-                    ensure!(
-                        counts.get("pending_body_bytes_peak").is_none(),
-                        "all-body-baseline must use the unmodified pre-#326 binary"
-                    );
-                    report["baseline_pending_body_bytes_derived"] =
-                        json!(lengths.iter().take(usize::try_from(pending)?).sum::<i64>());
-                    report["baseline_body_derivation"] = json!(
-                        "all-body baseline only; snapshot count and longest remaining suffix after interruption"
-                    );
-                }
+                let peak = count("pending_body_bytes_peak")?;
+                ensure!(
+                    (1..=u64::try_from(largest)?.max(8 * 1024 * 1024)).contains(&peak)
+                        && (1..=1024).contains(&count("pending_page_chunks_peak")?),
+                    "pending body/page bounds violated"
+                );
+                ensure!(
+                    pending <= 1024 || count("pending_pages")? >= 2,
+                    "multiple pages were not exercised"
+                );
+                report["pending_body_bytes_peak"] = json!(peak);
             }
             report["data"] = data;
         }
@@ -222,9 +194,8 @@ fn benchmark(mut args: Args) -> Result<()> {
         "platform":uname("-srm")?,"machine":uname("-m")?,"model":args.model,"conditions":args.conditions,
         "sessions":args.sessions,"data":"synthetic Q&A pairs; one pair appended to the first file",
         "long_session_turns":args.long_session_turns,"body_profile":args.body_profile.to_possible_value().unwrap().get_name(),
-        "pending_mode":if args.verify_bounded_pending {Some("bounded")}else if args.all_body_baseline{Some("all-body")}else{None},
-        "append_pairs":1,"cache":"each invocation is a new process; filesystem/model-cache state is operator-supplied",
-        "options":"default token budget and forward pause; inherited overrides removed"}),
+        "pending_mode":args.verify_bounded_pending.then_some("bounded"),
+        "append_pairs":1,"cache":"each invocation is a new process; filesystem/model-cache state is operator-supplied"}),
     )?;
     let db = args.output.join("index.db");
     let mut results = vec![args.run("initial", &db)?, args.run("unchanged", &db)?];
@@ -261,7 +232,7 @@ fn benchmark(mut args: Args) -> Result<()> {
     }
     let final_hash = appended["stored"]["body_sha256"].clone();
     results.push(appended);
-    if args.long_session_turns > 1 || args.verify_bounded_pending || args.all_body_baseline {
+    if args.long_session_turns > 1 || args.verify_bounded_pending {
         let rebuilt = args.run("rebuild-final", &db)?;
         ensure!(
             rebuilt["stored"]["body_sha256"] == final_hash,
@@ -269,26 +240,24 @@ fn benchmark(mut args: Args) -> Result<()> {
         );
         results.push(rebuilt);
     }
-    if !args.baseline {
-        let db = args.output.join("resume.db");
-        let interrupted = args.run("interrupted", &db)?;
-        let resumed = args.run("resume", &db)?;
-        ensure!(
-            resumed["stored"]["body_sha256"] == final_hash,
-            "resumed bodies or source links differ from uninterrupted indexing"
-        );
-        let embedded = resumed["data"]["embedded"]
-            .as_u64()
-            .context("missing resumed embedded count")?;
-        let remaining = interrupted["last_reported_counts"]["chunks_remaining_snapshot"]
-            .as_u64()
-            .context("missing interrupted remaining count")?;
-        ensure!(
-            embedded > 0 && embedded <= remaining,
-            "resume did not demonstrate a preserved partial save; repeat with a larger corpus"
-        );
-        results.extend([interrupted, resumed]);
-    }
+    let db = args.output.join("resume.db");
+    let interrupted = args.run("interrupted", &db)?;
+    let resumed = args.run("resume", &db)?;
+    ensure!(
+        resumed["stored"]["body_sha256"] == final_hash,
+        "resumed bodies or source links differ from uninterrupted indexing"
+    );
+    let embedded = resumed["data"]["embedded"]
+        .as_u64()
+        .context("missing resumed embedded count")?;
+    let remaining = interrupted["last_reported_counts"]["chunks_remaining_snapshot"]
+        .as_u64()
+        .context("missing interrupted remaining count")?;
+    ensure!(
+        embedded > 0 && embedded <= remaining,
+        "resume did not demonstrate a preserved partial save; repeat with a larger corpus"
+    );
+    results.extend([interrupted, resumed]);
     record(&args.output.join("comparison.json"), &results)
 }
 

@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
 
 #[test]
-fn measures_completed_interrupted_and_legacy_runs() -> Result<()> {
+fn measures_completed_interrupted_and_resumed_runs() -> Result<()> {
     let root = tempdir()?;
     let template = root.path().join("template.db");
     let conn = Connection::open(&template)?;
@@ -19,10 +19,7 @@ fn measures_completed_interrupted_and_legacy_runs() -> Result<()> {
         r#"#!/bin/sh
 set -eu
 root=$(dirname "$0")
-case "$RECALL_DB" in
-    */old/*|*/legacy/*) test "${2:-}" = "--json" || exit 9 ;;
-    *) test "${2:-}" = "--verbose" || exit 9 ;;
-esac
+test "${2:-}" = "--verbose" || exit 9
 if [ ! -e "$RECALL_DB" ]; then
     cp "$root/template.db" "$RECALL_DB"
     case "$RECALL_DB" in
@@ -33,17 +30,10 @@ if [ ! -e "$RECALL_DB" ]; then
     esac
 fi
 n=0
-case "$RECALL_DB" in
-    */bounded/*|*/legacy/*)
-        if [ "$(wc -l < "$RECALL_CLAUDE_DIR/session-000000.jsonl")" -eq 6 ]; then n=1; fi ;;
-esac
-extra=''
-case "$RECALL_DB" in
-    */bounded/*) extra=',"pending_page_chunks_peak":1,"pending_body_bytes_peak":7,"pending_pages":1' ;;
-esac
+if [ "$(wc -l < "$RECALL_CLAUDE_DIR/session-000000.jsonl")" -eq 6 ]; then n=1; fi
 embedded=1
 if [ -f "$root/fault" ]; then . "$root/fault"; fi
-printf '{"degraded":false,"data":{"embedded":%s,"observations":{"counts":{"inference_chunks":%s,"embeddings_reused_committed":2,"chunks_pending_snapshot":1,"chunks_remaining_snapshot":0,"chunks_saved":1%s}}}}\n' "$embedded" "$n" "$extra"
+printf '{"degraded":false,"data":{"embedded":%s,"observations":{"counts":{"inference_chunks":%s,"embeddings_reused_committed":2,"chunks_pending_snapshot":1,"chunks_remaining_snapshot":0,"chunks_saved":1,"pending_page_chunks_peak":1,"pending_body_bytes_peak":7,"pending_pages":1}}}}\n' "$embedded" "$n"
 "#,
     )?;
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
@@ -63,62 +53,59 @@ printf '{"degraded":false,"data":{"embedded":%s,"observations":{"counts":{"infer
             .chain(required.iter().chain(flags).map(Path::new));
         Args::try_parse_from(argv)
     };
-    for (name, flag) in [
-        ("bounded", "--verify-bounded-pending"),
-        ("legacy", "--all-body-baseline"),
-        ("old", "--baseline"),
-    ] {
-        let output = root.path().join(name);
-        let mut args = arguments(&output, &["--body-profile", "mixed", flag])?;
-        args.verify_reuse = name == "bounded";
-        benchmark(args)?;
-        let reports: Vec<Value> =
-            serde_json::from_reader(File::open(output.join("comparison.json"))?)?;
-        let cases: Vec<_> = reports
-            .iter()
-            .map(|r| r["case"].as_str().unwrap())
-            .collect();
-        let mut expected = vec![
+    let output = root.path().join("bounded");
+    benchmark(arguments(
+        &output,
+        &[
+            "--body-profile",
+            "mixed",
+            "--verify-bounded-pending",
+            "--verify-reuse",
+        ],
+    )?)?;
+    let reports: Vec<Value> = serde_json::from_reader(File::open(output.join("comparison.json"))?)?;
+    let cases: Vec<_> = reports
+        .iter()
+        .map(|r| r["case"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        cases,
+        [
             "initial",
             "unchanged",
             "mtime-only",
             "append-one",
             "rebuild-final",
-        ];
-        if name != "old" {
-            expected.extend(["interrupted", "resume"]);
-        }
-        assert_eq!(cases, expected);
-        assert_eq!(reports[0]["stored"]["messages"], 2);
-        assert_eq!(
-            reports[0]["stored"]["body_sha256"],
-            "cf4f667abdcddb46c360fed303d3ee60ad902e563ee73cfb88eda7eaee69fc68"
-        );
-        if name != "old" {
-            assert_eq!(reports[5]["exit_code"], -libc::SIGTERM);
-            assert_eq!(reports[5]["interruption_requested"], true);
-            assert_eq!(reports[6]["data"]["embedded"], 1);
-            let key = if name == "bounded" {
-                "pending_body_bytes_peak"
-            } else {
-                "baseline_pending_body_bytes_derived"
-            };
-            assert_eq!(reports[6][key], 7);
-        }
-    }
+            "interrupted",
+            "resume"
+        ]
+    );
+    assert_eq!(reports[0]["stored"]["messages"], 2);
+    assert_eq!(
+        reports[0]["stored"]["body_sha256"],
+        "cf4f667abdcddb46c360fed303d3ee60ad902e563ee73cfb88eda7eaee69fc68"
+    );
+    assert_eq!(reports[5]["exit_code"], -libc::SIGTERM);
+    assert_eq!(reports[5]["interruption_requested"], true);
+    assert_eq!(reports[6]["data"]["embedded"], 1);
+    assert_eq!(reports[6]["pending_body_bytes_peak"], 7);
     let altered = root.path().join("altered.db");
     fs::copy(&template, &altered)?;
     Connection::open(altered)?.execute("UPDATE messages SET text='wrong body'", [])?;
     let replace_db = r#"cp "$root/altered.db" "$RECALL_DB""#;
-    for (stage, mutation, reason) in [
+    for (i, (stage, mutation, reason)) in [
         ("mtime-only", replace_db, "mtime-only run changed"),
         ("append-one", "n=0", "prefix reuse count mismatch"),
         ("unchanged", "n=1", "inferred again"),
         ("rebuild-final", replace_db, "differ from full rebuild"),
         ("resume", replace_db, "resumed bodies"),
         ("resume", "embedded=0", "preserved partial save"),
-    ] {
-        let output = root.path().join(stage).join("bounded");
+        ("resume", "embedded=2", "preserved partial save"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let output = root.path().join(format!("{stage}-{i}"));
         fs::write(
             root.path().join("fault"),
             format!(
@@ -130,13 +117,16 @@ printf '{"degraded":false,"data":{"embedded":%s,"observations":{"counts":{"infer
             benchmark(args).unwrap_err().to_string().contains(reason),
             "{stage}: {reason}"
         );
-        fs::remove_dir_all(output)?;
     }
-    let output = root.path().join("bounded");
     let mut args = arguments(&output, &["--verify-bounded-pending"])?;
     let db = template;
     fs::write(&binary, "#!/bin/sh\ncat \"$(dirname \"$0\")/response\"\n")?;
     let good: Value = serde_json::from_reader(File::open(output.join("initial.stdout"))?)?;
+    record(&root.path().join("response"), &good)?;
+    Connection::open(&db)?.execute("INSERT INTO qa_chunks VALUES ('s','日本語',NULL,1,2)", [])?;
+    let report = args.run("resume", &db)?;
+    assert_eq!(report["corpus_body_bytes"], 16);
+    assert_eq!(report["largest_chunk_bytes"], 9);
     let rejects = |args: &Args, stage: &str, reason: &str| {
         let err = args.run(stage, &db).unwrap_err();
         assert!(
@@ -161,9 +151,6 @@ printf '{"degraded":false,"data":{"embedded":%s,"observations":{"counts":{"infer
     record(&root.path().join("response"), &response)?;
     rejects(&args, "initial", "multiple pages");
     args.verify_bounded_pending = false;
-    args.all_body_baseline = true;
-    rejects(&args, "initial", "pre-#326");
-    args.all_body_baseline = false;
     response["degraded"] = json!(true);
     record(&root.path().join("response"), &response)?;
     rejects(&args, "initial", "degraded");
