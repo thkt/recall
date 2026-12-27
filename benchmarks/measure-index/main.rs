@@ -210,13 +210,13 @@ fn benchmark(mut args: Args) -> Result<()> {
         );
         results.push(mtime);
     }
-    let first_session_chunks = || -> Result<i64> {
+    let first_session_chunks = || {
         let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        Ok(conn.query_row(
+        conn.query_row(
             "SELECT count(*) FROM qa_chunks WHERE session_id = 'session-000000'",
             [],
-            |row| row.get(0),
-        )?)
+            |row| row.get::<_, i64>(0),
+        )
     };
     let prefix = args.verify_reuse.then(first_session_chunks).transpose()?;
     turn(
