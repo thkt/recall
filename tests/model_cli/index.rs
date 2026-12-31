@@ -307,26 +307,38 @@ fn without_the_insert_trigger_different_chunks_can_share_id_and_generation() {
 
 #[test]
 fn tokenizers_upgrade_keeps_the_previous_index_readable_and_separate() {
-    let mut c = Cli::new();
-    let indexes = c.root.path().join(".local/share/recall/indexes");
-    let old = "8b6fbf433947ac982b21fa551005208af240574ee48f26bf4f63ad1538180639";
-    c.db = indexes.join(old).join("recall.db");
-    c.pairs("previous", &[("old question", "old answer")]);
-    c.run(&["index"]);
-    c.connect()
-        .execute("UPDATE embedding_identity SET fingerprint = ?", [old])
-        .unwrap();
-    let before = fs::read(&c.db).unwrap();
-    c.pairs("current", &[("new question", "new answer")]);
-    envelope(c.command(&["index"]).env_remove("RECALL_DB"));
-    let current = envelope(c.command(&["status"]).env_remove("RECALL_DB"));
-    assert_eq!(current["data"]["sessions"], 2);
-    assert_eq!(c.run(&["status"])["sessions"], 1);
-    assert_eq!(c.one(&["question"])["session_id"], "previous");
-    for command in ["index", "rebuild", "classify"] {
-        assert!(c.error(&[command], 65).contains("identity mismatch"));
+    for old in [
+        "8b6fbf433947ac982b21fa551005208af240574ee48f26bf4f63ad1538180639",
+        "bc31447bc2329503f7f52f511083234985e5f7c06fa61f8cb384298d9624b0ed",
+    ] {
+        let mut c = Cli::new();
+        let indexes = c.root.path().join(".local/share/recall/indexes");
+        c.db = indexes.join(old).join("recall.db");
+        c.pairs("previous", &[("old question", "old answer")]);
+        c.run(&["index"]);
+        c.connect()
+            .execute("UPDATE embedding_identity SET fingerprint = ?", [old])
+            .unwrap();
+        let before = fs::read(&c.db).unwrap();
+        c.pairs("current", &[("new question", "new answer")]);
+        envelope(c.command(&["index"]).env_remove("RECALL_DB"));
+        let current = envelope(c.command(&["status"]).env_remove("RECALL_DB"));
+        assert_eq!(current["data"]["sessions"], 2);
+        assert_eq!(c.run(&["status"])["sessions"], 1);
+        assert_eq!(c.one(&["question"])["session_id"], "previous");
+        for command in ["index", "rebuild", "classify"] {
+            assert!(c.error(&[command], 65).contains("identity mismatch"));
+        }
+        fs::write(c.root.path().join("archive.jsonl"), c.raw(&["export"]).0).unwrap();
+        assert!(
+            c.error(&["import", "archive.jsonl"], 65)
+                .contains("identity mismatch")
+        );
+        let report = c.run(&["doctor", "--fix"]);
+        assert_eq!(report["healthy"], false);
+        assert_eq!(report["repaired"], Value::Null);
+        assert_eq!(fs::read(&c.db).unwrap(), before);
     }
-    assert_eq!(fs::read(&c.db).unwrap(), before);
 }
 
 #[test]

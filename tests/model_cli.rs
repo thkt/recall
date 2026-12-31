@@ -261,6 +261,22 @@ fn packaged_cli_contract() {
         texts(&run(&["show", "greeting"], root)["data"]),
         ["hello", "hello"]
     );
+
+    c.sql("UPDATE embedding_identity SET fingerprint = 'previous tokenizer'");
+    let fallback = run(&query, root);
+    assert_eq!(fallback["degraded"], true);
+    assert!(
+        fallback["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| string(note).contains("identity mismatch"))
+    );
+    assert_eq!(fallback["data"]["results"], json!([]));
+    assert_eq!(
+        run(&["search", "hello"], root)["data"]["results"][0]["session_id"],
+        "greeting"
+    );
 }
 
 #[test]
