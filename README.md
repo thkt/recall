@@ -105,7 +105,7 @@ Use absolute paths. If you override the Codex sessions directory and want archiv
 - `recall rebuild` reads the logs again. Use it if `index` missed an edit that preserved the file size and modification time.
 - `recall doctor` checks the index and model. Its `--fix` option only deletes vectors without a corresponding chunk marked as embedded.
 
-If the schema is unsupported or `message_coverage` fails, keep the original database and build a new index at an unused path. Only sessions with available logs can be reindexed.
+After the upgrade to tokenizers 1.0.1, indexes with the previous model identity still support keyword search. Semantic search and index updates require a new database. In this case, or if the schema is unsupported or `message_coverage` fails, keep the original database and build a new index at an unused path. Only sessions with available logs can be reindexed.
 
 ```sh
 recall index --db-path ./fresh.db

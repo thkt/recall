@@ -93,7 +93,7 @@ impl ModelSpec {
     }
     pub fn identity(&self) -> String {
         sha256_hex(
-            serde_json::to_vec(&("tokenizers-1.0.0", self)).expect("model spec is serializable"),
+            serde_json::to_vec(&("tokenizers-1.0.1", self)).expect("model spec is serializable"),
         )
     }
 }
