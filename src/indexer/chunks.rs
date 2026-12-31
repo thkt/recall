@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use anyhow::Result;
@@ -157,8 +158,8 @@ pub(super) fn reconcile_chunks(
         let mut stmt = tx.prepare_cached(concat!(
             "SELECT content, id, NOT ",
             chunk_pending!(),
-            " AS has_vector, timestamp IS ?2, src_rowid_lo, src_rowid_hi
-             FROM qa_chunks WHERE session_id = ?1 ORDER BY has_vector, id DESC"
+            ", timestamp IS ?2, src_rowid_lo, src_rowid_hi
+             FROM qa_chunks WHERE session_id = ?1"
         ))?;
         let mut rows = stmt.query((session_id, timestamp))?;
         while let Some(row) = rows.next()? {
@@ -173,6 +174,9 @@ pub(super) fn reconcile_chunks(
                     hi: row.get_ref(5)?.as_i64().ok(),
                 });
         }
+    }
+    for group in copies.values_mut().filter(|group| group.len() > 1) {
+        group.sort_unstable_by_key(|chunk| (chunk.has_vector, Reverse(chunk.id)));
     }
     visit_chunks(messages, |text, lo, hi| {
         if let Some(saved) = copies.get_mut(text).and_then(Vec::pop) {
