@@ -141,7 +141,7 @@ fn matching_prefix(
     messages: &[Message],
 ) -> Result<Vec<i64>> {
     let last: Option<i64> = tx
-        .prepare_cached("SELECT max(rowid) FROM messages")?
+        .prepare_cached("SELECT max(id) FROM messages_content")?
         .query_row([], |row| row.get(0))?;
     let Some(last) = last else {
         return Ok(Vec::new());
@@ -151,19 +151,17 @@ fn matching_prefix(
     {
         return Ok(Vec::new());
     }
-    let mut stmt = tx.prepare_cached(
-        "SELECT rowid, role, text FROM messages WHERE rowid >= ?1 AND session_id = ?2 ORDER BY rowid",
-    )?;
-    let mut rows = stmt.query((lo, session_id))?;
+    let mut stmt = tx.prepare_cached(chunks::SESSION_MESSAGES)?;
+    let mut rows = stmt.query((session_id, lo, last))?;
     let mut ids = Vec::new();
     while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
+        let id: i64 = row.get(2)?;
         let Some(msg) = messages.get(ids.len()) else {
             return Ok(Vec::new());
         };
         if id > hi
-            || row.get_ref(1)?.as_str().ok() != Some(msg.role.as_str())
-            || row.get_ref(2)?.as_str().ok() != Some(msg.text.as_str())
+            || row.get_ref(0)?.as_str().ok() != Some(msg.role.as_str())
+            || row.get_ref(1)?.as_str().ok() != Some(msg.text.as_str())
         {
             return Ok(Vec::new());
         }

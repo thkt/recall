@@ -304,3 +304,48 @@ fn appending_to_an_old_conversation_keeps_its_range_local() {
     assert_eq!(embed_test_chunks(&mut conn), 1);
     assert_vectors_match_a_rebuild(&mut conn, &log);
 }
+
+#[test]
+fn reusing_identical_text_repairs_stale_chunk_metadata_without_replacing_vectors() {
+    let (log, mut conn) = embedded_reuse_conversation();
+    let before = conn.strings(VECTOR_IDENTITIES);
+    conn.batch(
+        "UPDATE qa_chunks SET timestamp = 42 WHERE id = 1;
+                UPDATE qa_chunks SET src_rowid_lo = NULL WHERE id = 2;
+                UPDATE qa_chunks SET src_rowid_hi = 99 WHERE id = 3;",
+    );
+    rewrite_reuse_conversation(&log.file, &ORIGINAL);
+    log.opts(false).scan_and_chunk(&mut conn, true);
+    assert_eq!(conn.strings(VECTOR_IDENTITIES), before);
+    assert_eq!(conn.strings(CHUNK_RANGES), expected_ranges(&ORIGINAL, 1..));
+    assert_eq!(
+        conn.scalar::<i64>(
+            "SELECT count(*) FROM qa_chunks WHERE timestamp IS NOT NULL",
+            []
+        ),
+        0
+    );
+}
+
+#[test]
+fn reused_chunks_follow_the_timestamp_of_the_reparsed_session() {
+    let (log, mut conn) = embedded_reuse_conversation();
+    let before = conn.strings(VECTOR_IDENTITIES);
+    for (i, millis) in [42, 43, 43].into_iter().enumerate() {
+        let metadata = format!(r#"{{"timestamp":"1970-01-01T00:00:00.{millis:03}Z"}}"#);
+        rewrite_with_mtime(
+            &log.file,
+            format!("{metadata}\n{}", conversation(&ORIGINAL)),
+            SystemTime::now() + Duration::from_secs(10 + i as u64),
+        );
+        assert_eq!(log.opts(false).scan(&mut conn, true).indexed, 1);
+        assert_eq!(
+            conn.scalar::<i64>(
+                "SELECT count(*) FROM qa_chunks WHERE timestamp = ?",
+                [millis]
+            ),
+            3
+        );
+        assert_eq!(conn.strings(VECTOR_IDENTITIES), before);
+    }
+}
