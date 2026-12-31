@@ -105,7 +105,12 @@ Use absolute paths. If you override the Codex sessions directory and want archiv
 - `recall rebuild` reads the logs again. Use it if `index` missed an edit that preserved the file size and modification time.
 - `recall doctor` checks the index and model. Its `--fix` option only deletes vectors without a corresponding chunk marked as embedded.
 
-If the schema is unsupported or `message_coverage` fails, keep the original database and build a new index at an unused path. Only sessions with available logs can be reindexed.
+Upgrading to tokenizers 1.0.1 changes the model identity. Only sessions with available source logs can be reindexed.
+
+- **Default database path** — Run `recall index` after upgrading. It builds an index in the new identity's directory and leaves the old database intact. For keyword searches against the old index, pass its path with `--db-path`. The old database is at `$XDG_DATA_HOME/recall/indexes/<old-identity>/recall.db`. If `XDG_DATA_HOME` is unset, the base directory is `~/.local/share`.
+- **Fixed path via `--db-path` or `RECALL_DB`** — Keyword search still works on the old database. Index updates and semantic search require a new database.
+
+If you use a fixed path, the schema is unsupported, or `message_coverage` fails, keep the original database and build a new index at an unused path.
 
 ```sh
 recall index --db-path ./fresh.db

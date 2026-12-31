@@ -31,16 +31,19 @@ fn opening_an_index_whose_parent_directory_cannot_be_created_fails_naming_the_da
 }
 
 #[test]
-fn opening_an_index_for_another_model_for_writing_fails_before_changing_its_schema_or_journal_mode()
-{
+fn writing_an_index_from_tokenizers_1_0_0_fails_before_changing_its_schema_or_journal_mode() {
     let dir = tempfile::TempDir::new().unwrap();
     let db_path = dir.path().join("recall.db");
     let other_model = Connection::open(&db_path).unwrap();
     other_model.batch("CREATE TABLE embedding_identity (singleton INTEGER PRIMARY KEY, fingerprint TEXT, manifest TEXT);
-             INSERT INTO embedding_identity VALUES (1, 'another model', '{}');");
+             INSERT INTO embedding_identity VALUES (1, 'bc31447bc2329503f7f52f511083234985e5f7c06fa61f8cb384298d9624b0ed', '{}');");
     drop(other_model);
 
-    open_or_create_db(&db_path).unwrap_err();
+    let error = open_or_create_db(&db_path).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<RecallError>(),
+        Some(RecallError::DataError(message)) if message.contains("identity mismatch")
+    ));
 
     let conn = Connection::open(&db_path).unwrap();
     let tables = conn.strings("SELECT name FROM sqlite_master ORDER BY name");

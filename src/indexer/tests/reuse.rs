@@ -304,3 +304,72 @@ fn appending_to_an_old_conversation_keeps_its_range_local() {
     assert_eq!(embed_test_chunks(&mut conn), 1);
     assert_vectors_match_a_rebuild(&mut conn, &log);
 }
+
+#[test]
+fn changing_only_the_role_replaces_the_stored_message() {
+    let (log, mut conn) = indexed_reuse_log();
+    index_chunks(&mut conn).unwrap();
+    rewrite_reuse_conversation(&log.file, &["duplicate", "same answer", DUPLICATE, TAIL]);
+    assert_eq!(log.opts(false).scan(&mut conn, true).indexed, 1);
+    conn.assert_strings(
+        "SELECT role FROM messages ORDER BY rowid",
+        &["user", "user", "user", "assistant", "user", "assistant"],
+    );
+}
+
+#[test]
+fn matching_text_beyond_the_owned_range_is_not_reused() {
+    let (log, mut conn) = indexed_reuse_log();
+    index_chunks(&mut conn).unwrap();
+    conn.set_message_range("reuse", Some(1), Some(5));
+    rewrite_reuse_conversation(&log.file, &ORIGINAL);
+    assert_eq!(log.opts(false).scan(&mut conn, true).indexed, 1);
+    conn.assert_strings(
+        "SELECT text FROM messages WHERE rowid = 6",
+        &["tail answer"],
+    );
+    assert_eq!(conn.strings(CHUNK_RANGES), expected_ranges(&ORIGINAL, 7..));
+}
+
+#[test]
+fn reusing_identical_text_repairs_only_stale_ranges_without_replacing_vectors() {
+    let (log, mut conn) = embedded_reuse_conversation();
+    let before = conn.strings(VECTOR_IDENTITIES);
+    conn.batch(
+        "UPDATE qa_chunks SET src_rowid_lo = NULL WHERE id = 2;
+         UPDATE qa_chunks SET src_rowid_hi = 99 WHERE id = 3;
+         CREATE TEMP TRIGGER reject_unchanged BEFORE UPDATE ON qa_chunks
+         WHEN OLD.id = 1 BEGIN SELECT RAISE(ABORT, 'unchanged chunk updated'); END;",
+    );
+    rewrite_reuse_conversation(&log.file, &ORIGINAL);
+    assert_eq!(log.opts(false).scan(&mut conn, true).indexed, 1);
+    assert_eq!(conn.strings(VECTOR_IDENTITIES), before);
+    assert_eq!(conn.strings(CHUNK_RANGES), expected_ranges(&ORIGINAL, 1..));
+}
+
+#[test]
+fn reused_chunks_follow_the_timestamp_of_the_reparsed_session() {
+    let (log, mut conn) = embedded_reuse_conversation();
+    let before = conn.strings(VECTOR_IDENTITIES);
+    conn.batch(
+        "CREATE TEMP TRIGGER reject_repeated_timestamp BEFORE UPDATE ON qa_chunks
+         WHEN OLD.timestamp IS NEW.timestamp BEGIN SELECT RAISE(ABORT, 'unchanged timestamp updated'); END;",
+    );
+    for (i, millis) in [42, 43, 43].into_iter().enumerate() {
+        let metadata = format!(r#"{{"timestamp":"1970-01-01T00:00:00.{millis:03}Z"}}"#);
+        rewrite_with_mtime(
+            &log.file,
+            format!("{metadata}\n{}", conversation(&ORIGINAL)),
+            SystemTime::now() + Duration::from_secs(10 + i as u64),
+        );
+        assert_eq!(log.opts(false).scan(&mut conn, true).indexed, 1);
+        assert_eq!(
+            conn.scalar::<i64>(
+                "SELECT count(*) FROM qa_chunks WHERE timestamp = ?",
+                [millis]
+            ),
+            3
+        );
+        assert_eq!(conn.strings(VECTOR_IDENTITIES), before);
+    }
+}

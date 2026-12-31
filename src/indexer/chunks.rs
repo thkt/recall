@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use anyhow::Result;
@@ -145,32 +146,57 @@ pub(super) fn reconcile_chunks(
     stats: &mut ReuseStats,
 ) -> Result<()> {
     let start = Instant::now();
-    let mut copies = HashMap::<String, Vec<(i64, bool)>>::new();
+    struct SavedChunk {
+        id: i64,
+        has_vector: bool,
+        same_timestamp: bool,
+        lo: Option<i64>,
+        hi: Option<i64>,
+    }
+    let mut copies = HashMap::<String, Vec<SavedChunk>>::new();
     {
         let mut stmt = tx.prepare_cached(concat!(
             "SELECT content, id, NOT ",
             chunk_pending!(),
-            " AS has_vector FROM qa_chunks WHERE session_id = ?1 ORDER BY has_vector, id DESC"
+            ", timestamp IS ?2, src_rowid_lo, src_rowid_hi
+             FROM qa_chunks WHERE session_id = ?1"
         ))?;
-        for row in stmt.query_map([session_id], |r| r.try_into())? {
-            let (text, id, has_vector): (_, _, bool) = row?;
-            copies.entry(text).or_default().push((id, has_vector));
+        let mut rows = stmt.query((session_id, timestamp))?;
+        while let Some(row) = rows.next()? {
+            copies
+                .entry(row.get(0)?)
+                .or_insert_with(|| Vec::with_capacity(1))
+                .push(SavedChunk {
+                    id: row.get(1)?,
+                    has_vector: row.get(2)?,
+                    same_timestamp: row.get(3)?,
+                    lo: row.get_ref(4)?.as_i64().ok(),
+                    hi: row.get_ref(5)?.as_i64().ok(),
+                });
         }
     }
+    for group in copies.values_mut().filter(|group| group.len() > 1) {
+        group.sort_unstable_by_key(|chunk| (chunk.has_vector, Reverse(chunk.id)));
+    }
     visit_chunks(messages, |text, lo, hi| {
-        if let Some((id, has_vector)) = copies.get_mut(text).and_then(Vec::pop) {
-            tx.prepare_cached("UPDATE qa_chunks SET timestamp = ?1, src_rowid_lo = ?2, src_rowid_hi = ?3
-                WHERE id = ?4 AND (timestamp IS NOT ?1 OR src_rowid_lo IS NOT ?2 OR src_rowid_hi IS NOT ?3)")?.execute(
-                rusqlite::params![timestamp, lo, hi, id])?;
+        if let Some(saved) = copies.get_mut(text).and_then(Vec::pop) {
+            if !saved.same_timestamp || saved.lo != Some(lo) || saved.hi != Some(hi) {
+                tx.prepare_cached("UPDATE qa_chunks SET timestamp = ?1, src_rowid_lo = ?2, src_rowid_hi = ?3 WHERE id = ?4")?
+                    .execute((timestamp, lo, hi, saved.id))?;
+            }
             stats.matched += 1;
-            stats.embedded += usize::from(has_vector);
+            stats.embedded += usize::from(saved.has_vector);
         } else {
             insert_chunk(tx, session_id, timestamp, text, lo, hi)?;
             stats.created += 1;
         }
         Ok(())
     })?;
-    let mut unused = copies.into_values().flatten().map(|(id, _)| id).peekable();
+    let mut unused = copies
+        .into_values()
+        .flatten()
+        .map(|saved| saved.id)
+        .peekable();
     if unused.peek().is_some() {
         stats.removed += ChunkRemoval::Unmatched(&json_ids(unused)).execute(tx)?;
     }
